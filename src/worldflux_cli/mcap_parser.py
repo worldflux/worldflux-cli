@@ -845,7 +845,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
         except ImportError as exc:
             raise UnsupportedCompressionError(
                 "MCAP chunk uses 'zstd' compression, which requires 'zstandard' on Python < 3.14. "
-                "Install with: pip install zstandard"
+                "Install with: pip install 'worldflux-cli[zstd]' (or 'worldflux-cli[all]')"
             ) from exc
 
     if comp == "lz4":
@@ -853,7 +853,8 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
             import lz4.frame  # type: ignore[import-not-found]
         except ImportError as exc:
             raise UnsupportedCompressionError(
-                "MCAP chunk uses 'lz4' compression, which requires 'lz4'. Install with: pip install lz4"
+                "MCAP chunk uses 'lz4' compression, which requires 'lz4'. "
+                "Install with: pip install 'worldflux-cli[lz4]' (or 'worldflux-cli[all]')"
             ) from exc
 
         # python-lz4 owns the native context through a Python capsule.
@@ -1430,7 +1431,10 @@ def _walk_mcap_records(
                 raise ValueError("Truncated MCAP Chunk records buffer.")
             rem_budget = MAX_TOTAL_UNCOMPRESSED_BYTES - state["total_inflated"]
             if uncompressed_size > MAX_CHUNK_BYTES or uncompressed_size > rem_budget:
-                raise ValueError("MCAP chunk header uncompressed_size exceeds 64 MiB/chunk or 256 MiB total quota.")
+                raise ValueError(
+                    "MCAP chunk header uncompressed_size exceeds 64 MiB/chunk or 256 MiB total quota. "
+                    "Pre-filter large recordings with `mcap filter` (topic/time window) or skip camera/TF payloads with `--ignore-non-kinematic`."
+                )
             chunk_bytes = bytes(payload[rec_start : rec_start + rec_len])
             inflated = _decompress_chunk(compression, chunk_bytes, max_bytes=min(MAX_CHUNK_BYTES, rem_budget))
             if (uncompressed_size > 0 or len(inflated) > 0) and len(inflated) != uncompressed_size:
@@ -1439,7 +1443,10 @@ def _walk_mcap_records(
                 raise ValueError(f"MCAP chunk CRC32 verification failed at byte {record_at}.")
             state["total_inflated"] += len(inflated)
             if state["total_inflated"] > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                raise ValueError("MCAP total uncompressed volume exceeds 256 MiB safety limit.")
+                raise ValueError(
+                    "MCAP total uncompressed volume exceeds 256 MiB safety limit. "
+                    "Pre-filter large recordings with `mcap filter` (topic/time window) or skip camera/TF payloads with `--ignore-non-kinematic`."
+                )
             integrity.begin_chunk(inflated)
             _walk_mcap_records(
                 memoryview(inflated),
@@ -1584,7 +1591,10 @@ def parquet_total_rows(raw_bytes: bytes) -> int:
     try:
         import pyarrow.parquet as pq  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise ValueError("LeRobot .parquet requires pyarrow to determine coverage.") from exc
+        raise ValueError(
+            "LeRobot .parquet requires 'pyarrow' to determine coverage. "
+            "Install with: pip install 'worldflux-cli[parquet]' (or 'worldflux-cli[all]')"
+        ) from exc
     return int(pq.ParquetFile(io.BytesIO(raw_bytes)).metadata.num_rows)
 
 
@@ -1595,7 +1605,10 @@ def parquet_cut_splits_episode(raw_bytes: bytes, loaded_rows: int) -> bool | Non
     try:
         import pyarrow.parquet as pq  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise ValueError("LeRobot .parquet requires pyarrow to inspect the cutoff.") from exc
+        raise ValueError(
+            "LeRobot .parquet requires 'pyarrow' to inspect the cutoff. "
+            "Install with: pip install 'worldflux-cli[parquet]' (or 'worldflux-cli[all]')"
+        ) from exc
     parquet = pq.ParquetFile(io.BytesIO(raw_bytes))
     if "episode_index" not in parquet.schema_arrow.names or loaded_rows >= parquet.metadata.num_rows:
         return None
@@ -1619,7 +1632,8 @@ def _parse_parquet_bytes(raw_bytes: bytes, warnings: list[str]) -> list[dict[str
         import pyarrow.parquet as pq  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ValueError(
-            "LeRobot .parquet container detected, which requires 'pyarrow'. Install with: pip install pyarrow"
+            "LeRobot .parquet container detected, which requires 'pyarrow'. "
+            "Install with: pip install 'worldflux-cli[parquet]' (or 'worldflux-cli[all]')"
         ) from exc
 
     pf = pq.ParquetFile(io.BytesIO(raw_bytes))

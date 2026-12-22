@@ -21,8 +21,8 @@ from worldflux_cli.cli import main as cli_main  # noqa: E402
 from worldflux_cli.samples import PRESETS, build_warehouse_mcap_bytes  # noqa: E402
 
 
-def test_version_bumped_to_2_6_0() -> None:
-    assert __version__ == "2.6.0"
+def test_version_bumped_to_2_6_1() -> None:
+    assert __version__ == "2.6.1"
 
 
 def test_mod_gate_non_substantial_improvement() -> None:
@@ -273,7 +273,7 @@ def test_client_deliverable_bundle_and_verify(tmp_path: Path, capsys) -> None:
             "client-deliverable",
             str(cand_jsonl),
             "--company",
-            "Example Robotics",
+            "Figure AI",
             "--baseline",
             str(base_mcap),
             "--out-dir",
@@ -285,7 +285,7 @@ def test_client_deliverable_bundle_and_verify(tmp_path: Path, capsys) -> None:
     assert rc == 0
     manifest = json.loads(capsys.readouterr().out)
     assert manifest["schema_id"] == "worldflux.client_deliverable.v1"
-    assert manifest["company"] == "Example Robotics"
+    assert manifest["company"] == "Figure AI"
     assert manifest["bytes_uploaded"] == 0
     for fname in (
         "01_EXECUTIVE_SUMMARY.md",

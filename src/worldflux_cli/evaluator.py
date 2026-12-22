@@ -17,7 +17,7 @@ from typing import Any, Sequence
 
 from .comparison import Clock, IDENTITY_FIELDS, RecordingContext, gate_overlap, summarize_clock, timestamp
 from .mcap_parser import ParsedContainer, parse_container_bytes
-from .redaction import telemetry_only
+from .redaction import scrub_text, sensitive_category, telemetry_only
 
 PERTURBATIONS: tuple[str, ...] = ("blind-corner", "wet-floor", "sun-glare", "stale-lag")
 
@@ -2217,8 +2217,42 @@ def localize_regression(
     )
 
 
+_REPRO_SAMPLE_KEYS: frozenset[str] = frozenset({
+    "sec",
+    "tick",
+    "clearance_m",
+    "speed_mps",
+    "glare",
+    "collision",
+})
+
+
+def _validate_repro_sample_row(row: dict[str, Any]) -> None:
+    """Enforce allowlisted keys and strictly numeric/boolean scalar values on repro samples."""
+    if not set(row).issubset(_REPRO_SAMPLE_KEYS):
+        raise ValueError("Repro slice sample contains disallowed non-allowlisted keys.")
+    for key in ("sec", "tick", "clearance_m", "speed_mps"):
+        val = row.get(key)
+        if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            raise ValueError(f"Repro slice field '{key}' must be numeric or null, got {type(val).__name__}.")
+    for key in ("glare", "collision"):
+        val = row.get(key)
+        if val is not None and not isinstance(val, (bool, int, float)):
+            raise ValueError(f"Repro slice field '{key}' must be boolean, numeric, or null, got {type(val).__name__}.")
+
+
+def _sanitize_repro_topic(topic: str) -> str:
+    """Apply recognized-pattern redaction to topic names; unknown custom names may survive."""
+    if not topic:
+        return topic
+    cleaned, _ = scrub_text(topic)
+    if sensitive_category(topic) is not None or sensitive_category(cleaned) is not None:
+        return "[REDACTED_TOPIC]"
+    return cleaned
+
+
 def build_minimal_repro_slice(diff: ReportDiff, pad_sec: float = 1.0) -> dict[str, Any]:
-    """Export a compact slice with timing, measurements and affected topic names."""
+    """Export a compact fixed-schema numeric slice with pattern-filtered topic names."""
     loc = diff.localization
     if diff.verdict == "INCOMPARABLE":
         return {
@@ -2241,7 +2275,7 @@ def build_minimal_repro_slice(diff: ReportDiff, pad_sec: float = 1.0) -> dict[st
         picked = [(t, s) for t, s in series if lo <= t <= hi]
         if not picked:
             picked = series[:40]
-        return [
+        rows = [
             {
                 "sec": round(t, 4),
                 "tick": s.tick,
@@ -2252,15 +2286,23 @@ def build_minimal_repro_slice(diff: ReportDiff, pad_sec: float = 1.0) -> dict[st
             }
             for t, s in picked[:120]
         ]
+        for row in rows:
+            _validate_repro_sample_row(row)
+        return rows
 
+    loc_dict = asdict(loc) if loc is not None else None
+    if loc_dict is not None:
+        loc_dict["affected_topics"] = [_sanitize_repro_topic(t) for t in loc_dict["affected_topics"]]
+        loc_dict["explanation"] = scrub_text(str(loc_dict.get("explanation", "")))[0]
+    raw_topics = list(loc.affected_topics) if loc is not None else list(diff.candidate.evaluated_topics)
     return {
         "schema": "worldflux.minimal_repro.v1",
         "verdict": diff.verdict,
         "comparability": asdict(diff.comparability) if diff.comparability is not None else None,
-        "localization": asdict(loc) if loc is not None else None,
+        "localization": loc_dict,
         "regressed_axioms": list(diff.regressed_axioms),
         "coverage_lost_axioms": list(diff.coverage_lost_axioms),
-        "affected_topics": list(loc.affected_topics) if loc is not None else list(diff.candidate.evaluated_topics),
+        "affected_topics": [_sanitize_repro_topic(t) for t in raw_topics],
         "slice_window_sec": [round(lo, 3) if math.isfinite(lo) else 0.0, round(hi, 3) if math.isfinite(hi) else round(diff.candidate.end_tick, 3)],
         "baseline_samples": _slice(b_series),
         "candidate_samples": _slice(c_series),

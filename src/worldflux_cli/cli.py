@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import asdict
+import errno
 import hashlib
 import hmac
 import json
@@ -606,6 +607,50 @@ def _guard_report_destinations(args: argparse.Namespace) -> None:
         inputs.append(target)
 
 
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text via temp file + fsync + replace; refuse directories."""
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"Destination path is a directory, expected a file path: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+            except OSError as exc:
+                if exc.errno == errno.EXDEV:
+                    raise OSError(
+                        errno.EXDEV,
+                        f"Atomic replace crossed filesystem boundaries for '{path}'; "
+                        "place destination on a single filesystem volume (existing file kept intact).",
+                    ) from exc
+                raise
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
     _guard_report_destinations(args)
     policy = _resolve_policy(args)
@@ -661,34 +706,28 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     payload = diff.to_dict()
 
     if getattr(args, "sarif", None) is not None:
-        args.sarif.parent.mkdir(parents=True, exist_ok=True)
-        args.sarif.write_text(json.dumps(render_diff_sarif_report(diff, fail_on=args.fail_on), indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.sarif, json.dumps(render_diff_sarif_report(diff, fail_on=args.fail_on), indent=2) + "\n")
         payload["sarif_path"] = str(args.sarif)
 
     if getattr(args, "junit", None) is not None:
-        args.junit.parent.mkdir(parents=True, exist_ok=True)
-        args.junit.write_text(render_junit_xml([baseline_rep, candidate_rep]), encoding="utf-8")
+        _atomic_write_text(args.junit, render_junit_xml([baseline_rep, candidate_rep]))
         payload["junit_path"] = str(args.junit)
 
     if getattr(args, "export_fixes", None) is not None:
-        args.export_fixes.parent.mkdir(parents=True, exist_ok=True)
         content = candidate_rep.hard_negatives_jsonl + ("\n" if candidate_rep.hard_negatives_jsonl else "")
-        args.export_fixes.write_text(content, encoding="utf-8")
+        _atomic_write_text(args.export_fixes, content)
         payload["export_fixes"] = str(args.export_fixes)
 
     if getattr(args, "export_repro", None) is not None:
-        args.export_repro.parent.mkdir(parents=True, exist_ok=True)
         repro_payload = build_minimal_repro_slice(diff)
-        args.export_repro.write_text(json.dumps(repro_payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.export_repro, json.dumps(repro_payload, indent=2) + "\n")
         payload["export_repro"] = str(args.export_repro)
 
     if args.json is not None:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2))
 
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(render_diff_html_report(diff), encoding="utf-8")
+        _atomic_write_text(args.report, render_diff_html_report(diff))
 
     if args.format == "text":
         print(render_diff_terminal_report(diff))

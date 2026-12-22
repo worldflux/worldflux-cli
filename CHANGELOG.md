@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.6.1 (2026-12-22)
 
+- Atomic diff file exports via `_atomic_write_text()` (`NamedTemporaryFile` + `flush` + `os.fsync` + `os.replace`, directory refusal, Windows `PermissionError` retry, actionable `EXDEV` message, and temp-file cleanup) across `wflux diff` outputs (`--sarif`, `--junit`, `--export-fixes`, `--export-repro`, `--json`, `--report`).
+- Hardened `build_minimal_repro_slice()` with a strict allowlisted sample schema (`_REPRO_SAMPLE_KEYS` + scalar type validation), recognized-pattern topic redaction (`_sanitize_repro_topic()`), and `scrub_text()` filtering on localization explanations.
+- Added actionable `mcap filter` / `--ignore-non-kinematic` guidance to MCAP `64 MiB` / `256 MiB` quota errors and extra-specific codec install hints (`worldflux-cli[zstd]`, `[lz4]`, `[parquet]`, `[all]`).
 - Chunk audit v2 checks recording gaps independently of measured inference, counts simultaneous overruns once and retains the source row for boundary spikes and stale commands. CSV and Parquet ingestion preserve timing and chunk metadata.
 - Inspect standard ONNX subgraphs, functions and constants. Separate malformed tensor storage from nonfinite values, report incomplete numeric coverage, and verify external slices and supplied checksums with bounded reads.
 - Separate review-only statistical outliers and matched constant coordinates from quarantine. Report named joint offsets, frozen command or state channels, sampling jitter, feature widths and normalization drift. Use `curate --fail-on-review` for the stricter gate.

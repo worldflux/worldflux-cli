@@ -1,6 +1,6 @@
 # worldflux-cli
 
-Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage.
+Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage. Built-in limits: `7` standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`) and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags with `mcap filter` or `--ignore-non-kinematic`.
 
 ## Try a passing run
 
@@ -84,7 +84,7 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ## Installation and release differences
 
-The walkthrough above works with the [published 2.6.0 wheel](https://pypi.org/project/worldflux-cli/2.6.0/#files) and this revised source. **The rest of this guide describes the revised build.** Both can report `2.6.0`. To use this source, install it with `python -m pip install .` from the directory containing this README in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
+The walkthrough above works with the [published 2.6.0 wheel](https://pypi.org/project/worldflux-cli/2.6.0/#files) and `2.6.1`. **This source targets `worldflux-cli` `2.6.1`** (atomic diff writes, topic-name pattern filtering in `--export-repro`, actionable MCAP quota hints, and extra-specific codec errors). Upgrade with `python -m pip install "worldflux-cli>=2.6.1,<3.0.0"` once published, or install this checkout directly with `python -m pip install .` in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
 
 **If you installed the original 2.6.0 wheel**, its strict export can retain nested labels in the data and file paths in the receipt. It can also replace a previous export after reading a damaged row. Keep inputs and outputs private and use a new destination for every run. Its generated CI templates and MCAP demo also differ.
 
@@ -144,7 +144,7 @@ Review the YAML and change the paths to your **repository-relative** filenames. 
 * The generated comparison uses `iso15066` and `regression-or-incomparable` by default. Passing `--fail-on none` makes findings advisory. Input and tool errors still matter. This workflow compares recordings. Use `gate` to enforce absolute limits too.
 * The default token has `contents: read`. The job writes a summary and runner-local files under `worldflux-out/`. Publishing SARIF requires explicit `--publish-sarif`, which grants `security-events: write` and adds an upload step for same-repository pull requests. Review logs, summaries and reports for sensitive filenames and labels.
 * The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
-* Both workflows install the **published** package version. The version in this source currently selects the earlier PyPI 2.6.0 behavior. Use a reviewed build of this source in your runner if you need the revised checks. Update the installer or constraint accordingly.
+* Both workflows install the **published** package version. Pin `worldflux-cli>=2.6.1,<3.0.0` (rather than the earlier `2.6.0` wheel) when you require atomic diff writes, repro topic filtering, and the revised `sanitize` checks. Update the installer or constraint accordingly.
 
 ## Check the recording format
 
@@ -318,7 +318,7 @@ For nanosecond clocks, provide integer `timestamp_ns` or `log_time_ns`. The CLI 
 
 ## Connect an MCP client
 
-Configure a trusted client to start the installed `wflux` executable with the single argument `mcp` over stdio. This command waits for a client. It can read local files accessible to your account. Review what your client sends to its service.
+Configure a trusted client to start the installed `wflux` executable with `mcp` over stdio. **Always pass `--root DIR` in production or agent setups.** Omitting `--root` lets the MCP client read any file accessible to your user account. This command waits for a client and reviews local files without uploading telemetry. Review what your client sends to its service.
 
 Use `wflux quickstart --mcp` to preview a client configuration or `wflux quickstart --write-mcp-config .mcp.json` to save it. The generated snippet uses `uvx` and the published package. To use this source, set `command` to the installed executable path and `args` to `["mcp"]` instead.
 
