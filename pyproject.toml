@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel>=0.42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worldflux-cli"
+version = "2.6.0"
+description = "Inspect ROS and LeRobot recordings locally, compare runs in CI and check ONNX policy files with wflux."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "WorldFlux", email = "yoshi@worldflux.ai" },
+]
+keywords = [
+  "robotics",
+  "ros2",
+  "mcap",
+  "vla",
+  "lerobot",
+  "physical-ai",
+  "safety",
+  "ci",
+  "evaluation",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+zstd = ["zstandard>=0.22; python_version < '3.14'"]
+lz4 = ["lz4>=4.0"]
+parquet = ["pyarrow>=14.0"]
+all = [
+  "zstandard>=0.22; python_version < '3.14'",
+  "lz4>=4.0",
+  "pyarrow>=14.0",
+]
+
+[project.urls]
+Homepage = "https://worldflux.ai"
+Source = "https://github.com/worldflux/worldflux-cli"
+Issues = "https://github.com/worldflux/worldflux-cli/issues"
+"GitHub Action" = "https://github.com/worldflux/safety-gate-action"
+"Action issues" = "https://github.com/worldflux/safety-gate-action/issues"
+"Release history" = "https://pypi.org/project/worldflux-cli/#history"
+Documentation = "https://worldflux.ai/docs"
+"WorldFlux Inspect" = "https://worldflux.ai/audit"
+"WF-512 Benchmark" = "https://worldflux.ai/benchmark"
+"CI Gate Docs" = "https://worldflux.ai/docs"
+"Security & Compliance" = "https://worldflux.ai/security"
+
+[project.scripts]
+wflux = "worldflux_cli.cli:main"
+worldflux = "worldflux_cli.cli:main"
+worldflux-cli = "worldflux_cli.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

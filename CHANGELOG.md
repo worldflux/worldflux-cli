@@ -1,0 +1,231 @@
+# Changelog
+
+## Unreleased
+
+- Chunk audit v2 checks recording gaps independently of measured inference, counts simultaneous overruns once and retains the source row for boundary spikes and stale commands. CSV and Parquet ingestion preserve timing and chunk metadata.
+- Inspect standard ONNX subgraphs, functions and constants. Separate malformed tensor storage from nonfinite values, report incomplete numeric coverage, and verify external slices and supplied checksums with bounded reads.
+- Separate review-only statistical outliers and matched constant coordinates from quarantine. Report named joint offsets, frozen command or state channels, sampling jitter, feature widths and normalization drift. Use `curate --fail-on-review` for the stricter gate.
+- Check LeRobot v3 shard references, ranges and shared video intervals. Incomplete checks or inconsistent layout metadata prevent clean exports and deletion suggestions.
+- Added MCP 2026-07-28 discovery alongside earlier clients, typed tool inputs, structured JSON results, and bounded stdio handling with cancellation support.
+- Validate MCAP structure, declared checksums, repeated definitions, message indexes and summary counts before scoring. `check-input` now releases decoded frame objects as it counts them.
+- Corrected the MCAP v0 Data End record and profile in JSON demos. The [indexed warehouse recording](https://worldflux.ai/samples/warehouse_shift_04.mcap) retains all 20 original messages. Use the [archived recording](https://worldflux.ai/samples/legacy/warehouse_shift_04.mcap) to reproduce receipts made with the earlier file.
+
+## 2.6.0 (2026-12-20)
+
+- Added field-validated LeRobot dataset checks (`LR01-LR08`), runtime telemetry checks (`RT00-RT05` via `wflux runtime-audit`), and `SS TR 130` pre-screening support.
+- Added `wflux check-input` to validate per-channel MCAP recording contracts before downstream audits, plus native LZ4 MCAP decompression parity.
+- Fixed multi-topic MCAP gap/sequence analysis so missing drops are caught per channel and valid non-zero sequence origins no longer trigger false alarms.
+- Disclosed curation coverage boundaries explicitly and separated P02 contact flags from proximity gaps below 0.25 m without altering legacy canonical audit digests.
+- Training examples now include `frame_index_in_audit` and `p02_hit` with decoded contact flags (`null` when missing); low speed inside blind-corner regions no longer adds spurious P03 violations.
+- Hardened `wflux mod-gate` silent-failure screening to require observed speed, clearance, and action values (excluding carried-forward ROS kinematics) and complete timestamps for acceleration/jerk checks. Existing `worldflux.substantial_modification.v1` receipts continue to verify cleanly.
+
+## 2.4.0 (2026-12-09)
+
+- Added Regulation (EU) 2023/1230 Substantial Modification Gate (`wflux mod-gate`), 10-year technical file digest verification (`wflux verify-mod-gate`), and 48h client deliverable pack (`wflux client-deliverable`).
+- Hardened MCAP v0 CDR binary decoding (`Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`), streaming `zstd`/`lz4`/`zlib` decompression limits, Fail-Closed handling on empty/undecoded inputs, algorithm-pinned HMAC/Ed25519 signature verification (`--algorithm`), and 1:1 browser `/audit` SHA-256 parity.
+
+## 2.3.0 (2026-12-08)
+
+- Unified 92 regulatory telemetry pre-screening packs (`TELEMETRY_PRECHECK_PASS` / `FAIL`, pre-screening Scope Notice) and 98 zero-egress CI/runtime scaffolds across `wflux`.
+
+## 2.2.0 (2026-12-08)
+
+- Added `wflux ss-624`, `wflux init-choco`, `wflux gso-iso-10218`, `wflux init-scoop`, `wflux bis-is-16818`, `wflux init-winget`, and `wflux nom-004-stps-2020`.
+
+## 2.1.2 (2026-12-08)
+
+- Fixed PyPI metadata to include the standard OSI `Apache Software License` classifier (`License-Expression: Apache-2.0`) alongside `GitHub` (`https://github.com/worldflux`) and `Documentation` (`https://worldflux.ai/docs`) project URLs.
+- Added 3-minute offline quickstart recipes for **Hugging Face LeRobot** (`SO-100` / `ALOHA` `.jsonl`) and **ROS 2 Nav2** (`.mcap`) safety regression gating.
+- Documented alignment with **ISO/IEC TS 22440**, **ANSI/RIA R15.08**, and **Regulation (EU) 2023/1230** (enforced January 20, 2027).
+
+## 1.28.0 (2026-12-07)
+
+- Added `worldflux ansi-r1508-pack <input> --out ./ANSI_R1508_PACK.md` mapping P01-P12 safety verification directly to **ANSI/A3 R15.08-1 & R15.08-2 Industrial Mobile Robot (IMR) Clauses 5.3, 5.5, 5.6, and 6.2** (`TELEMETRY_PRECHECK_PASS`, `74` doctor capabilities).
+- Added `worldflux init-concourse --profile <profile>` scaffolding Concourse CI `concourse-worldflux-pipeline.yml` running `ansi-r1508-pack` and `audit-gate` on Linux containers.
+
+## 1.27.0 (2026-12-07)
+
+- Added `worldflux iso42001-aims <input> --out ./ISO42001_AIMS_PACK.md` mapping P01-P12 safety verification directly to **ISO/IEC 42001:2023 AI Management System (AIMS) Annex A Controls (`A.6.2.6`, `A.7.4`, `A.8.2`, `A.9.3`)** (`TELEMETRY_PRECHECK_PASS`, `72` doctor capabilities).
+- Added `worldflux init-semaphore --profile <profile>` scaffolding Semaphore CI `.semaphore/semaphore.yml` (`version: v1.0`) running `iso42001-aims` and `audit-gate` with artifact push.
+
+## 1.26.0 (2026-12-07)
+
+- Added `worldflux cmmc-l2-pack <input> --out ./CMMC_L2_ASSESSMENT.md` mapping P01-P12 safety verification directly to **DoD CMMC 2.0 Level 2 / NIST SP 800-171 (`AC.L2-3.1.22`, `CM.L2-3.4.3`, `SC.L2-3.13.11`, `SI.L2-3.14.6`)** (`TELEMETRY_PRECHECK_PASS`, `70` doctor capabilities).
+- Added `worldflux init-teamcity --profile <profile>` scaffolding JetBrains TeamCity Kotlin DSL `.teamcity/settings.kts` running `cmmc-l2-pack` and `audit-gate` offline.
+
+## 1.25.0 (2026-12-07)
+
+- Added `worldflux eu-cra-pack <input> --out ./EU_CRA_ANNEX_I_PACK.md` mapping P01-P12 safety verification directly to **Regulation (EU) 2024/2847 (EU Cyber Resilience Act) Annex I Part I & II** (`TELEMETRY_PRECHECK_PASS`, `68` doctor capabilities).
+- Added `worldflux init-drone --profile <profile>` scaffolding `.drone.yml` (Docker container-native pipeline running `eu-cra-pack` and `audit-gate`).
+
+## 1.24.0 (2026-12-07)
+
+- Added `worldflux iec62443-pack <input> --out ./IEC62443_SL3_PACK.md` mapping P01-P12 safety verification directly to **IEC 62443-4-2 (SL-3) OT Security Controls CR 1.2, CR 3.4, CR 4.1, and CR 7.1** (`TELEMETRY_PRECHECK_PASS`, `66` doctor capabilities).
+- Added `worldflux init-tekton --profile <profile>` scaffolding `worldflux-tekton-task.yaml` (`tekton.dev/v1` non-root Task running `iec62443-pack` and `audit-gate`).
+
+## 1.23.0 (2026-12-07)
+
+- Added `worldflux eu-machinery-pack <input> --out ./EU_MACHINERY_2023_1230_PACK.md` mapping P01-P12 safety verification directly to **Regulation (EU) 2023/1230 Annex III EHSRs 1.1.9, 1.2.1, 1.3.7, and 1.5.16** (`TELEMETRY_PRECHECK_PASS`, **`64` doctor capabilities milestone**).
+- Added `worldflux init-cloudbuild --profile <profile>` scaffolding `cloudbuild.worldflux.yaml` (Google Cloud Build private-pool pipeline running `eu-machinery-pack` and `audit-gate`).
+
+## 1.22.0 (2026-12-07)
+
+- Added `worldflux iso13482-pack <input> --out ./ISO3691_13482_PACK.md` mapping P01-P12 safety verification directly to **ISO 3691-4 / ISO 13482 Clauses 4.4, 4.6, 5.2, and 6.1** (`TELEMETRY_PRECHECK_PASS`, `62` doctor capabilities).
+- Added `worldflux init-codebuild --profile <profile>` scaffolding `buildspec.worldflux.yml` (`version: 0.2` AWS CodeBuild private-VPC buildspec running `iso13482-pack` and `audit-gate`).
+
+## 1.21.0 (2026-12-07)
+
+- Added `worldflux iso26262-asil <input> --out ./ISO26262_ASIL_PACK.md` mapping P01-P12 safety verification directly to **ISO 26262-6:2018 Clauses 6, 9, 10, and 11** (`TELEMETRY_PRECHECK_PASS`, **`60` doctor capabilities milestone**).
+- Added `worldflux init-bitbucket --profile <profile>` scaffolding `bitbucket-pipelines.yml` running `iso26262-asil` and `audit-gate` with `ISO26262_ASIL_PACK.md` + `worldflux-junit.xml` artifact archival.
+
+## 1.20.0 (2026-12-07)
+
+- Added `worldflux do178c-dal <input> --out ./DO178C_VERIFICATION_PACK.md` mapping P01-P12 safety verification directly to **RTCA DO-178C / ED-12C Tables A-3, A-4, A-7, and A-8** (`TELEMETRY_PRECHECK_PASS`, `58` doctor capabilities).
+- Added `worldflux init-bazel --profile <profile>` scaffolding `BUILD.worldflux.bazel` (`sh_test` rule `worldflux_do178c_safety_gate` for `bazel test //safety:worldflux_do178c_safety_gate`).
+
+## 1.19.0 (2026-12-07)
+
+- Added `worldflux fedramp-oscal <input> --out ./FEDRAMP_OSCAL_ASSESSMENT.md` mapping P01-P12 safety verification directly to **FedRAMP / NIST SP 800-53 Rev. 5 (`CM-3`, `SA-11`, `SC-7`, `SI-7`)** in OSCAL 1.1.2 format (`56` doctor capabilities).
+- Added `worldflux init-nix --profile <profile>` scaffolding `flake.nix` (hermetic Nix Flake safety runner executing `fedramp-oscal` and `audit-gate`).
+
+## 1.18.0 (2026-12-07)
+
+- Added `worldflux iec61508-sil <input> --out ./IEC61508_SIL_DOSSIER.md` mapping P01-P12 safety verification directly to **IEC 61508-3 / ISO 13849-1 Clauses 7.4, 7.5, 7.7, and 7.8** (`TELEMETRY_PRECHECK_PASS`, `54` doctor capabilities).
+- Added `worldflux init-dagger --profile <profile>` scaffolding `worldflux_dagger.py` (reproducible Dagger Python SDK non-root container gate running `iec61508-sil` and `audit-gate`).
+
+## 1.17.0 (2026-12-07)
+
+- Added `worldflux sotif-pack <input> --out ./ISO21448_SOTIF_PACK.md` mapping P01-P12 safety verification directly to **ISO 21448:2022 (SOTIF) Clauses 7, 10, 11, and 12** (`52` doctor capabilities).
+- Added `worldflux init-flux --profile <profile>` scaffolding `flux-worldflux-kustomization.yaml` (`kustomize.toolkit.fluxcd.io/v1` Kustomization + non-root `batch/v1` pre-reconcile Job running `sotif-pack` and `audit-gate`).
+
+## 1.16.0 (2026-12-07)
+
+- Added `worldflux fda-pccp-pack <input> --out ./FDA_PCCP_DOSSIER.md` mapping P01-P12 safety verification and HIPAA Safe Harbor biometric stripping to **FDA Predetermined Change Control Plan (PCCP) Sections 1–4** (`50` doctor capabilities).
+- Added `worldflux init-argocd --profile <profile>` scaffolding `argocd-worldflux-app.yaml` (`argoproj.io/v1alpha1`, automated prune/selfHeal GitOps).
+
+## 1.15.0 (2026-12-07)
+
+- Added `worldflux iso27001-annex-a <input> --out ./ISO27001_ANNEX_A.md` mapping P01-P12 safety gates and PII stripping directly to **ISO/IEC 27001:2022 Annex A (`A.8.25`, `A.8.29`, `A.8.11`, `A.8.15`)**.
+- Added `worldflux init-terraform --profile <profile>` scaffolding a hardened non-root `kubernetes_job_v1` HCL file (`worldflux_gate.tf`).
+
+## 1.14.0 (2026-12-07)
+
+- Added `worldflux soc2-evidence <input> --out ./SOC2_EVIDENCE.md` mapping P01-P12 safety gates and PII stripping directly to **AICPA SOC 2 Type II Trust Services Criteria (`CC6.1`, `CC7.2`, `CC8.1`, `P4.1`)**.
+- Added `worldflux init-helm --out-dir ./charts/worldflux-gate --profile <profile>` scaffolding a hardened Helm v2 chart (`Chart.yaml`, `values.yaml`, `templates/job.yaml`).
+
+## 1.13.0 (2026-12-07)
+
+- Added `worldflux nist-rmf-map <input> --out ./NIST_AI_RMF_PROFILE.md` mapping P01-P12 safety gates and SHA-256 verification receipts directly to **NIST AI RMF 1.0 (`GOVERN`, `MAP`, `MEASURE`, `MANAGE`)**.
+- Added `worldflux init-k8s-job --profile <profile>` scaffolding a hardened Kubernetes `batch/v1` `Job` manifest (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `drop: ["ALL"]`).
+
+## 1.12.0 (2026-12-07)
+
+- Added `worldflux iso10218-check <input> --out ./ISO10218_CHECKLIST.md` mapping P01-P12 safety gates directly to **ISO 10218-1:2025 / ISO/TS 15066 Clauses 5.5.4 (SSM), 5.5.5 (PFL), 5.7, and 5.4 / 5.10** with cryptographic SHA-256 receipts.
+- Added `worldflux init-docker --profile <profile>` scaffolding a non-root (`USER 10001:10001`), zero-egress `Dockerfile.worldflux` container image for air-gapped robotics CI runners.
+
+## 1.11.0 (2026-12-07)
+
+- Added `worldflux ul4600-case <input> --out ./UL4600_SAFETY_CASE.md` mapping P01-P12 safety gates and biometric PII stripping to **ANSI/UL 4600** Goal Structuring Notation claims `C1–C4` and Safety Performance Indicators (SPIs).
+- Added `worldflux init-azure --profile <profile>` scaffolding `azure-pipelines.yml` wired with `audit-gate`, `risk-score`, `ul4600-case`, `compliance-pack`, `sbom`, `attest`, and Azure `PublishTestResults@2` / `PublishBuildArtifacts@1`.
+
+## 1.10.0 (2026-12-07)
+
+- Added `worldflux eu-ai-act-pack <input> --out ./ANNEX_IV_DOSSIER.md` mapping P01-P12 safety gates, biometric PII stripping, and SHA-256 traceability directly to **EU AI Act Annex IV Articles 9, 10, 12, and 15**.
+- Added `worldflux init-circleci --profile <profile>` scaffolding `.circleci/config.yml` with `audit-gate`, `risk-score`, `eu-ai-act-pack`, `compliance-pack`, `sbom`, `attest`, and CircleCI `store_test_results` / `store_artifacts`.
+
+## 1.9.0 (2026-12-07)
+
+- Added `worldflux risk-score <inputs...> --fail-above 15` computing a deterministic `0.0–100.0` Actuarial Fleet Safety Risk Score (`LOW_RISK`, `MODERATE_RISK`, `HIGH_RISK`, `CRITICAL_RISK`) for insurance underwriting and release gating.
+- Added `worldflux init-jenkins --profile <profile>` scaffolding a declarative Enterprise `Jenkinsfile` wired with `audit-gate`, `risk-score`, `compliance-pack`, `sbom`, `attest`, and JUnit XML reporting.
+
+## 1.8.0 (2026-12-07)
+
+- Added `worldflux cert-card <input> --out ./SAFETY_CARD.md` emitting YAML front-matter Hugging Face / GitHub Safety Model Cards stamped with P01-P12 receipts and `worldflux verify` reproduction commands.
+- Added `worldflux init-buildkite --profile <profile>` scaffolding `.buildkite/pipeline.yml` wired with `audit-gate`, `compliance-pack`, `sbom`, and `attest`.
+
+## 1.7.0 (2026-12-07)
+
+- Added `worldflux verify-attest <statement_json> <bundle_dir>` offline verifier checking in-toto v1.0 SHA-256 subjects and canonical `bundle_sha256` integrity (exits `2` on any tampered artifact).
+- Added `worldflux init-precommit --profile <profile>` scaffolding `.pre-commit-config.yaml` with local git hooks for `worldflux policy-diff` and `worldflux audit`.
+
+## 1.6.0 (2026-12-07)
+
+- Added `worldflux attest <bundle_dir> --out ./worldflux.intoto.jsonl` emitting an **in-toto v1.0 / SLSA provenance** statement with verified SHA-256 subjects ready for Sigstore / cosign signing.
+- Added `worldflux benchmark-compare <baseline.onnx> <candidate.onnx> --hardware thor-humanoid --hz 200 --fail-on slower` catching edge control-loop ONNX latency regressions offline before OTA fleet release.
+
+## 1.5.0 (2026-12-07)
+
+- Added `worldflux summary-md <inputs...>` generating an executive Fleet Release Summary Markdown report with P01-P12 failure histogram and cryptographic `worldflux verify` reproduction links.
+- Added `worldflux check-onnx-budget <model.onnx> --hardware thor-humanoid|orin-agx|orin-nano|l4-cloud|x86-cpu --hz 200 --fail-on over-budget` for offline real-time edge control-loop latency gating.
+
+## 1.4.0 (2026-12-07)
+
+- Added `worldflux sbom <bundle_dir> --out ./worldflux-sbom.cdx.json` generating verifiable **CycloneDX 1.5** JSON SBOMs (`Apache-2.0`, zero transitive dependencies) from any `compliance-pack` bundle with SHA-256 tamper verification.
+- Added `worldflux audit-gate <candidate> [--baseline ...] [--policy-base ... --policy-cand ...]` single-command Enterprise Release Gate combining P01-P12 rollout audit, PR regression diff, counterfactual sweep telemetry, and `worldflux.toml` relaxation guard.
+
+## 1.3.0 (2026-12-07)
+
+- Added `worldflux harden-plan <input>` sweeping nominal + all 4 counterfactual regimes (`blind-corner`, `wet-floor`, `sun-glare`, `stale-lag`) to rank VLA hard-negative training priorities (`PRODUCTION_READY` vs `NEEDS_HARD_NEGATIVE_TRAINING`), clearance deficits, and exact re-verification commands.
+- Added `worldflux sarif-summary <sarif_json> --fail-on error|warning` to aggregate SARIF 2.1.0 severity counts (`error`, `warning`, `note`) offline in CI pipelines.
+
+## 1.2.0 (2026-12-07)
+
+- Added `worldflux pr-comment <baseline> <candidate>` rendering a clean GitHub/GitLab PR review Markdown comment with score deltas, clearance change, fixed/regressed gates, and `worldflux verify` command.
+- Added `worldflux policy-diff <baseline.toml> <candidate.toml> --fail-on relaxed` to catch stealth safety threshold loosening across `worldflux.toml` PRs before merge.
+
+## 1.1.0 (2026-12-07)
+
+- Added RFC-4180 **Fleet CSV Export** via `worldflux export-csv <inputs...> --out ./fleet.csv`, `--csv` flag on `worldflux batch`, and automatic `fleet_summary.csv` inclusion inside `worldflux compliance-pack` (7 signed compliance artifacts + `manifest.json`).
+
+## 1.0.0 (2026-12-07)
+
+- **1.0.0 Production/Stable Release** (`Apache-2.0`, zero runtime dependencies across `audit`, `diff`, `batch`, `compliance-pack`, `verify-pack`, `watch`, `badge`, `verify`, `sanitize`, `inspect-onnx`, `init-action`, `init-gitlab`, `init-policy`, `explain`, `sample`, `doctor`).
+- Added `worldflux init-gitlab --output .gitlab-ci.yml` to scaffold zero-config GitLab CI pipelines exporting compliance bundles + JUnit XML.
+- Added `worldflux explain [P01..P12]` offline inspector detailing exact thresholds, ISO/ANSI/EU AI Act/UL 4600 mappings, and remediation fixes for all 12 gates.
+
+## 0.9.0 (2026-12-07)
+
+- Added `worldflux verify-pack <bundle_dir>` offline tamper-detection command verifying every artifact's byte size and SHA-256 checksum plus canonical `bundle_sha256` against `manifest.json` (exits `2` on any missing or modified file).
+
+## 0.8.0 (2026-12-07)
+
+- Added `worldflux compliance-pack <inputs...> --out-dir ./compliance_bundle` exporting a regulator-ready SHA-256 manifest bundle containing `fleet_heatmap.html`, `worldflux.sarif`, `worldflux-junit.xml`, `worldflux.toml`, `safety_badge.svg`, `hard_negatives.jsonl`, and `manifest.json` mapped to ISO/TS 15066, ANSI/RIA R15.06/R15.08, EU AI Act Annex III, and UL 4600.
+
+## 0.7.0 (2026-12-07)
+
+- Added `worldflux badge <input> --out ./worldflux-safety.svg` to emit a self-contained P01–P12 SVG compliance badge for model cards and READMEs.
+- Added `worldflux verify <input> --receipt <sha256|wf1.token|receipt.json>` to cryptographically verify deterministic parity across local CLI and browser `#receipt=wf1...` URLs (exits `2` on mismatch).
+
+## 0.6.0 (2026-12-07)
+
+- Added `worldflux watch <dir> [--once] [--interval 2.0]` zero-dependency directory spool watcher to continuously audit newly dropped `.mcap`, `.jsonl`, and `.json` robot logs in warehouse edge servers and HIL test rigs.
+
+## 0.5.0 (2026-12-07)
+
+- Added `worldflux sanitize <input> --out <clean.jsonl|.json>` offline GDPR/BIPA/EU-AI-Act scrubber removing all `face_mesh`, `iris_scan`, `voiceprint`, `fingerprint`, `biometric_id`, `raw_face_crop`, `pii`, `ssn`, and `email` keys with a deterministic output SHA-256 receipt.
+
+## 0.4.0 (2026-12-07)
+
+- Added native **JUnit XML** output (`--junit ./worldflux-junit.xml`) to `audit`, `test`, and `batch` for zero-config GitLab CI, Jenkins, Buildkite, and Azure DevOps test reporting.
+- Added `worldflux init-policy --profile {iso15066,warehouse-amr,hospital-sidewalk} --out ./worldflux.toml` to scaffold version-controlled threshold files directly from CLI.
+
+## 0.3.0 (2026-12-07)
+
+- Added `worldflux batch <dirs/files...>` subcommand for fleet-wide multi-shift auditing, producing a monochrome **Fleet Compliance Heatmap** HTML report (`--report`), combined `--export-fixes` `.jsonl`, and exit gating (`--fail-on any-failure`).
+- Added native **SARIF 2.1.0** export (`--sarif`) for GitHub Code Scanning / Security tab integration in both `audit` and `batch`.
+- Added configurable **Safety Policy Profiles** (`--profile {iso15066,warehouse-amr,hospital-sidewalk}`) and custom `.toml` thresholds (`--policy ./worldflux.toml`) while preserving 100% SHA-256 bit-parity on the default `iso15066` profile.
+
+## 0.2.0 (2026-12-07)
+
+- Added `worldflux diff <baseline> <candidate>` subcommand & `diff_reports()` Python API to compare baseline vs. PR candidate robot rollouts/MCAPs side by side across all **P01–P12** gates.
+- Surfaces `FIXED`, `REGRESSED`, and `UNCHANGED` transitions, minimum pedestrian clearance delta, collision delta, `--fail-on regression` CI gate (exit code `2`), `--github-summary` Markdown output, and dual-curve monochrome standalone PR Diff HTML reports (`--report`).
+
+## 0.1.0 (2026-12-07)
+
+- Initial open-core Apache-2.0 release of `worldflux-cli` (`worldflux` & `worldflux-cli` entrypoints).
+- Pure-Python stdlib binary **MCAP v0** (`zlib` and uncompressed chunks), **LeRobot `.jsonl`**, and **`.json` episode** parser with zero external runtime dependencies.
+- Pure-Python stdlib **`.onnx` Protobuf wire-format inspector** (`worldflux inspect-onnx` and auto-routing in `worldflux audit *.onnx`).
+- **Counterfactual "What-If" perturbation engine** (`--perturb blind-corner,wet-floor,sun-glare,stale-lag`) with nominal-vs-counterfactual overlay in HTML reports and JSON/text diffs.
+- Automatic recursive biometric & PII field stripping (`face_mesh`, `iris_scan`, `voiceprint`, `fingerprint`, `biometric_id`, `raw_face_crop`, `pii`, `ssn`, `email`) prior to scoring.
+- Deterministic **P01–P12** human-robot physical safety gate evaluator matching `https://worldflux.ai/audit`.
+- Hard-negative `.jsonl` exporter (`--export-fixes`), monochrome standalone HTML trajectory report (`--report`), `--format {json,text}`, CI exit codes (`--fail-on`), GitHub Step Summary output (`--github-summary`), `sample` (incl. binary `warehouse-mcap`), `init-action`, and `doctor` subcommands.

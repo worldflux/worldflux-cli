@@ -1,0 +1,18 @@
+# Include only reviewed examples. Local recordings may also be stored in this directory.
+include examples/amr-input-contract.json
+include examples/curation-results.json
+include examples/curation.md
+include examples/encoded-mail-holdout.json
+include examples/encoded-mail-regressions.json
+include examples/input-contract-vectors.json
+include examples/mcap-interop.md
+include examples/mcap_interop.py
+include examples/mcp_interop.py
+include examples/verify_alignment.py
+include examples/verify_comparison.py
+include examples/verify_curation.py
+include examples/verify_episode_stats.py
+include examples/verify_questionnaire.py
+include examples/verify_redaction.py
+include examples/verify_sim_contract.py
+include examples/verify_tracking.py

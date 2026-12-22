@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "wf-mcap-input-contract-v1",
+  "required": {
+    "/odom": {
+      "schema": "nav_msgs/msg/Odometry",
+      "encoding": "cdr",
+      "clock": "log_time",
+      "min_messages": 20,
+      "min_rate_hz": 10,
+      "max_gap_ms": 250
+    }
+  },
+  "optional": {
+    "/joint_states": {
+      "schema": "sensor_msgs/msg/JointState",
+      "encoding": "cdr",
+      "clock": "log_time",
+      "min_messages": 1
+    }
+  }
+}

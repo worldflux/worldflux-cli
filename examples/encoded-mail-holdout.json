@@ -1,0 +1,866 @@
+[
+  {
+    "name": "layered-17",
+    "source": "sensor.metadata['%25252554%25252572%25252561%25252563%25252565%2525252E%25252551%2525252B%25252542%25252578%25252532%25252533%25252540%25252573%25252575%25252562%2525252d%25252573%25252575%25252569%25252574%25252565%2525252E%25252545%25252558%25252541%2525254D%25252550%2525254c%25252545%2525252e%25252569%2525256e%25252576%25252561%2525256C%25252569%25252564'].state = ready",
+    "expected": "sensor.metadata['[REDACTED_PII]'].state = ready",
+    "kind": "email"
+  },
+  {
+    "name": "layered-36",
+    "source": "{\"labels\":{\"%41%252E%2530%2538%2540%75%6ei%2574-%256Ca%62%252E%2554%2545S%2554\":\"review\"},\"temperature\":1.20}",
+    "expected": "{\"labels\":{\"[REDACTED_PII]\":\"review\"},\"temperature\":1.20}",
+    "kind": "email"
+  },
+  {
+    "name": "control-09",
+    "source": "u=A%40B",
+    "expected": "u=A%40B",
+    "kind": "control"
+  },
+  {
+    "name": "layered-48",
+    "source": "https://example.invalid/load?contact=%2525252525252562ox_%2525252525252571%252525252525252E%25252525252533%2525252525252540ab%63%25252525252534%252525252525252e%25252525252571%25252525252561%252525252525252e%49%252525252525254E%25252525252556AL%25252525252549%44&stage=phase2&rate=20%25#status",
+    "expected": "https://example.invalid/load?contact=[REDACTED_PII]&stage=phase2&rate=20%25#status",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-6",
+    "source": "phone=+1 202-555-0135\towner=%4ai%2567%252bM%2533%25252540z%25256f%256ee%25252D%25252536%25252E%2564%72y%2E%2569n%2576%252561l%252569%2564\tstatus=unchanged",
+    "expected": "phone=[REDACTED_PII]\towner=[REDACTED_PII]\tstatus=unchanged",
+    "kind": "mixed"
+  },
+  {
+    "name": "control-03",
+    "source": "FRONT%2Frear 100%2F100%20OK",
+    "expected": "FRONT%2Frear 100%2F100%20OK",
+    "kind": "control"
+  },
+  {
+    "name": "control-and-linebreak",
+    "source": "\towner: bench%2540stage%252eexample\r\nelapsed=0.25 s",
+    "expected": "\towner: [REDACTED_PII]\r\nelapsed=0.25 s",
+    "kind": "email"
+  },
+  {
+    "name": "escaped-hyphen",
+    "source": "owner: unit%252D05%2540test%252Dbed%252eexample!",
+    "expected": "owner: [REDACTED_PII]!",
+    "kind": "email"
+  },
+  {
+    "name": "layered-52",
+    "source": "{ \"owner\": \"%25252541%2525252E%25252530%25252538%25252540%25252575%2525256e%25252569%25252574%2525252d%2525256C%25252561%25252562%2525252E%25252554%25252545%25252553%25252554\", \"v\": 2 }",
+    "expected": "{ \"owner\": \"[REDACTED_PII]\", \"v\": 2 }",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-7",
+    "source": "metadata=%70l%6F%74-%2531%2540v%2569%257a%2E%74%2565s%2574; phone=+1 202-555-0136; existing=[REDACTED_PII]",
+    "expected": "metadata=[REDACTED_PII]; phone=[REDACTED_PII]; existing=[REDACTED_PII]",
+    "kind": "mixed"
+  },
+  {
+    "name": "layered-55",
+    "source": "stage=( %25252525252570%2525252525256C%252525252525256Ft%2d1%2525252525252540%2525252525252576%69%2525252525257a%252525252525252E%25252525252574%25252525252565%2525252525252573%74 ) → ended; loss=0.15%",
+    "expected": "stage=( [REDACTED_PII] ) → ended; loss=0.15%",
+    "kind": "email"
+  },
+  {
+    "name": "unicode-surround",
+    "source": "対象：calib%2540lab%252Etest。終了",
+    "expected": "対象：[REDACTED_PII]。終了",
+    "kind": "email"
+  },
+  {
+    "name": "layered-24",
+    "source": "report: <%25252562%2525256F%25252578%2525255f%25252571%2525252E%25252533%25252540%25252561%25252562%25252563%25252534%2525252e%25252571%25252561%2525252e%25252549%2525254E%25252556%25252541%2525254c%25252549%25252544 > ⚙ version=3.14.9",
+    "expected": "report: <[REDACTED_PII] > ⚙ version=3.14.9",
+    "kind": "email"
+  },
+  {
+    "name": "control-25",
+    "source": "simulated%2Duser%2Bname; no address supplied",
+    "expected": "simulated%2Duser%2Bname; no address supplied",
+    "kind": "control"
+  },
+  {
+    "name": "layered-43",
+    "source": "input=%2G%3   trace=%51%75%2565%2575%65%252E%58%71%2540%64%65%256D%256f%37%252En%65%73t%2565%64%252e%65x%2561m%2570%6c%65 # %% keep%FF",
+    "expected": "input=%2G%3   trace=[REDACTED_PII] # %% keep%FF",
+    "kind": "email"
+  },
+  {
+    "name": "control-40",
+    "source": "token=130%25_1e-5, event=22%2A81, temp=18.5",
+    "expected": "token=130%25_1e-5, event=22%2A81, temp=18.5",
+    "kind": "control"
+  },
+  {
+    "name": "layered-50",
+    "source": "job%3Dsun%2Bglare%26user%3DR%69%2567%2d%5a%2539%5f%256F%70%73%2540%256Ca%6E%65%252d1%35%252e%2574e%73%74%26done%3D1",
+    "expected": "job%3Dsun%2Bglare%26user%3D[REDACTED_PII]%26done%3D1",
+    "kind": "email"
+  },
+  {
+    "name": "control-29",
+    "source": "cam.0204: fps=29.970; SI=1e-07",
+    "expected": "cam.0204: fps=29.970; SI=1e-07",
+    "kind": "control"
+  },
+  {
+    "name": "control-37",
+    "source": "mailto:unassigned",
+    "expected": "mailto:unassigned",
+    "kind": "control"
+  },
+  {
+    "name": "layered-37",
+    "source": "https://example.invalid/load?contact=%252551A%25255F%257az%252E%252570r%25256f%252562e%2B%68o%25256C%252564%252540%72%256fu%252574%252565%25252E%252558%257a9%25252E%69n%2576%2561l%2569%252564&stage=phase2&rate=20%25#status",
+    "expected": "https://example.invalid/load?contact=[REDACTED_PII]&stage=phase2&rate=20%25#status",
+    "kind": "email"
+  },
+  {
+    "name": "bad-escape-context",
+    "source": "frame=%2G%4 ; probe%2540robot%252Etest | keep=%zz%",
+    "expected": "frame=%2G%4 ; [REDACTED_PII] | keep=%zz%",
+    "kind": "email"
+  },
+  {
+    "name": "layered-11",
+    "source": "測定／担当＝Queue.Xq%2525252540%2525252564%2525252565%252525256D%252525256f%2525252537%252525252E%252525256e%2525252565%2525252573%2525252574%2525252565%2525252564%252525252e%2525252565%2525252578%2525252561%252525256D%2525252570%252525256c%2525252565／完了",
+    "expected": "測定／担当＝[REDACTED_PII]／完了",
+    "kind": "email"
+  },
+  {
+    "name": "intl-2",
+    "source": "sensor < m%2525C3%2525A9%74%2572%252569%2571%252575e%25252e%2537%252540%2525C3%2525A9%74%2525C3%2525A9%25252E%2574%65%2573%2574 > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "layered-20",
+    "source": "unit%252FA%252525252525252E0%38%2525252525252540u%252525252525256e%69%2525252525252574%2d%6C%2525252525252561%25252525252562%252525252525252ET%2525252525252545S%25252525252554%252Fline%2523c",
+    "expected": "unit%252F[REDACTED_PII]%252Fline%2523c",
+    "kind": "email"
+  },
+  {
+    "name": "layered-30",
+    "source": "stage=( %4ai%2567%252bM%33%252540z%256f%256ee%252D%2536%2E%252564%2572y%25252E%2569n%252576%2561l%69%252564 ) → ended; loss=0.15%",
+    "expected": "stage=( [REDACTED_PII] ) → ended; loss=0.15%",
+    "kind": "email"
+  },
+  {
+    "name": "raw-boundary",
+    "source": "event=unit.alpha+1@sample.invalid; phase=ok",
+    "expected": "event=[REDACTED_PII]; phase=ok",
+    "kind": "email"
+  },
+  {
+    "name": "layered-42",
+    "source": "sensor.metadata['%2552i%252567%2dZ%39%25255fo%2570%73%252540%25256C%2561n%65%2d1%252535%2et%65%2573t'].state = ready",
+    "expected": "sensor.metadata['[REDACTED_PII]'].state = ready",
+    "kind": "email"
+  },
+  {
+    "name": "raw-upper",
+    "source": "source=<DryRun_42@QA.TEST> done",
+    "expected": "source=<[REDACTED_PII]> done",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-2",
+    "source": "from: %252552i%67%2dZ%2539%255fo%2570%2573%252540%256C%252561n%2565%25252d1%2535%252et%252565%2573t via phone +1 202-555-0131\nOK",
+    "expected": "from: [REDACTED_PII] via phone [REDACTED_PII]\nOK",
+    "kind": "mixed"
+  },
+  {
+    "name": "control-34",
+    "source": "https://example.invalid/route%2Flogs?status=ok&tick=0012",
+    "expected": "https://example.invalid/route%2Flogs?status=ok&tick=0012",
+    "kind": "control"
+  },
+  {
+    "name": "layered-31",
+    "source": "unit%252F%25252570%2525256C%2525256F%25252574%2525252d%25252531%25252540%25252576%25252569%2525257a%2525252E%25252574%25252565%25252573%25252574%252Fline%2523c",
+    "expected": "unit%252F[REDACTED_PII]%252Fline%2523c",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-4",
+    "source": "caller=+1 202-555-0133; mail=%41%252E%2530%38%2540%75%256ei%74%252dl%2561%2562%2E%2554%2545S%54, score=0.1",
+    "expected": "caller=[REDACTED_PII]; mail=[REDACTED_PII], score=0.1",
+    "kind": "mixed"
+  },
+  {
+    "name": "control-04",
+    "source": "status%3D200%26fraction%3D40%2525",
+    "expected": "status%3D200%26fraction%3D40%2525",
+    "kind": "control"
+  },
+  {
+    "name": "layered-22",
+    "source": "測定／担当＝%4a%2569%67%2bM3%2540%7A%6fn%2565%252D%36%252Edr%2579%252E%2569nv%2561%6Ci%64／完了",
+    "expected": "測定／担当＝[REDACTED_PII]／完了",
+    "kind": "email"
+  },
+  {
+    "name": "control-31",
+    "source": "ADC: 255.125.42 mV; degrees=0.5",
+    "expected": "ADC: 255.125.42 mV; degrees=0.5",
+    "kind": "control"
+  },
+  {
+    "name": "control-01",
+    "source": "velocity=32% target=65% EMA=72.4%",
+    "expected": "velocity=32% target=65% EMA=72.4%",
+    "kind": "control"
+  },
+  {
+    "name": "layered-51",
+    "source": "sensors/2026/actor-[%252551u%252565%252575e%2E%58q%252540%2564e%6D%6f7%252E%25256ee%73%74e%252564%25252ee%78%2561m%252570%6ce]_R3.7.jsonl",
+    "expected": "sensors/2026/actor-[[REDACTED_PII]]_R3.7.jsonl",
+    "kind": "email"
+  },
+  {
+    "name": "layered-23",
+    "source": "traceID=7f|alias=%252570l%256F%2574-%31%252540v%252569%25257a%2E%2574%252565s%252574|power=77.5%",
+    "expected": "traceID=7f|alias=[REDACTED_PII]|power=77.5%",
+    "kind": "email"
+  },
+  {
+    "name": "layered-26",
+    "source": "https://example.invalid/load?contact=%252525252552%252525252569%252525252567%25252525252d%25252525255a%252525252539%25252525255f%25252525256F%252525252570%252525252573%252525252540lane-15.test&stage=phase2&rate=20%25#status",
+    "expected": "https://example.invalid/load?contact=[REDACTED_PII]&stage=phase2&rate=20%25#status",
+    "kind": "email"
+  },
+  {
+    "name": "separate-8",
+    "source": "first=b%256Fx_%71%25252E%252533%252540%2561%252562c%2534%25252eq%61%25252e%252549NV%41%254cI%252544=>%252525252554%252525252572%252525252561%252525252563%252525252565%25252525252E%252525252551%25252525252B%252525252542%252525252578%252525252532%252525252533%252525252540%252525252573%252525252575%252525252562%25252525252d%252525252573%252525252575%252525252569%252525252574%252525252565%25252525252E%252525252545%252525252558%252525252541%25252525254D%252525252550%25252525254c%252525252545%25252525252e%252525252569%25252525256e%252525252576%252525252561%25252525256C%252525252569%252525252564;done",
+    "expected": "first=[REDACTED_PII]=>[REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "layered-44",
+    "source": "測定／担当＝%2541%2E%30%38%252540%75%256ei%252574%25252dl%61%2562%252E%2554%252545S%54／完了",
+    "expected": "測定／担当＝[REDACTED_PII]／完了",
+    "kind": "email"
+  },
+  {
+    "name": "intl-8",
+    "source": "sensor < %2525e9%25259f%2525b3%252540%252573%2561m%2570l%252565%25252e%252565%78%252561%25256dp%6C%2565 > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "control-13",
+    "source": "camera%2540%252eexample",
+    "expected": "camera%2540%252eexample",
+    "kind": "control"
+  },
+  {
+    "name": "intl-6",
+    "source": "sensor < %252525ce%252525b4%252525CE%252525B5%252525CE%252525AF%252525ce%252525b3%252525ce%252525bc%252525CE%252525B1%25252540%25252564%65%25256do%2525252E%25252569n%25252576%25252561%25256c%69%64 > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "hex-with-numbers",
+    "source": "agent=%254B%2569%2574%2539%2540%2570%256C%2561%256E%2574%252E%2574%2565%2573%2574&run=003",
+    "expected": "agent=[REDACTED_PII]&run=003",
+    "kind": "email"
+  },
+  {
+    "name": "layered-25",
+    "source": "{\"labels\":{\"Trace.Q+Bx23%2525252540%2525252573%2525252575%2525252562%252525252d%2525252573%2525252575%2525252569%2525252574%2525252565%252525252E%2525252545%2525252558%2525252541%252525254D%2525252550%252525254c%2525252545%252525252e%2525252569%252525256e%2525252576%2525252561%252525256C%2525252569%2525252564\":\"review\"},\"temperature\":1.20}",
+    "expected": "{\"labels\":{\"[REDACTED_PII]\":\"review\"},\"temperature\":1.20}",
+    "kind": "email"
+  },
+  {
+    "name": "layered-12",
+    "source": "traceID=7f|alias=%252525252541%25252525252E%252525252530%252525252538%252525252540unit-lab.TEST|power=77.5%",
+    "expected": "traceID=7f|alias=[REDACTED_PII]|power=77.5%",
+    "kind": "email"
+  },
+  {
+    "name": "control-28",
+    "source": "stamp_ns=1798685500123456879",
+    "expected": "stamp_ns=1798685500123456879",
+    "kind": "control"
+  },
+  {
+    "name": "control-30",
+    "source": "grpc code=0x40, retry=240, queue=404",
+    "expected": "grpc code=0x40, retry=240, queue=404",
+    "kind": "control"
+  },
+  {
+    "name": "control-17",
+    "source": "trace%4Gzone%2Etest",
+    "expected": "trace%4Gzone%2Etest",
+    "kind": "control"
+  },
+  {
+    "name": "layered-15",
+    "source": "sensors/2026/actor-[p%256C%256F%74%2d%2531%2540%76%69%7a%252E%2574%65%73%74]_R3.7.jsonl",
+    "expected": "sensors/2026/actor-[[REDACTED_PII]]_R3.7.jsonl",
+    "kind": "email"
+  },
+  {
+    "name": "layered-18",
+    "source": "state=0\tassignee: Rig-Z9_ops%2525252540%252525256C%2525252561%252525256E%2525252565%252525252d%2525252531%2525252535%252525252e%2525252574%2525252565%2525252573%2525252574\tmodel=λ-test\n",
+    "expected": "state=0\tassignee: [REDACTED_PII]\tmodel=λ-test\n",
+    "kind": "email"
+  },
+  {
+    "name": "inside-key",
+    "source": "{\"unit%2540test%252Einvalid\":{\"seq\":30}}",
+    "expected": "{\"[REDACTED_PII]\":{\"seq\":30}}",
+    "kind": "email"
+  },
+  {
+    "name": "layered-08",
+    "source": "stage=( %62%6F%78%5f%71%252E3%2540%2561%62c%2534%252e%2571%61%252e%49%4E%56%41%4c%2549%2544 ) → ended; loss=0.15%",
+    "expected": "stage=( [REDACTED_PII] ) → ended; loss=0.15%",
+    "kind": "email"
+  },
+  {
+    "name": "layered-04",
+    "source": "sensors/2026/actor-[A.08%2525252540%2525252575%252525256e%2525252569%2525252574%252525252d%252525256C%2525252561%2525252562%252525252E%2525252554%2525252545%2525252553%2525252554]_R3.7.jsonl",
+    "expected": "sensors/2026/actor-[[REDACTED_PII]]_R3.7.jsonl",
+    "kind": "email"
+  },
+  {
+    "name": "control-39",
+    "source": "e-mail=example.test; tel-status=ok; route=alpha%40",
+    "expected": "e-mail=example.test; tel-status=ok; route=alpha%40",
+    "kind": "control"
+  },
+  {
+    "name": "control-38",
+    "source": "email: (unset) phone: n/a",
+    "expected": "email: (unset) phone: n/a",
+    "kind": "control"
+  },
+  {
+    "name": "separate-4",
+    "source": "first=A%252E%30%38%2540%75n%2569t%252d%6C%2561%62%252ET%45%2553T%2C%51%41%5F%7a%7a%2E%70%72%6f%62%65%2B%68%6F%6C%64%40%72%6f%75%74%65%2E%58%7a%39%2E%69%6e%76%61%6C%69%64;done",
+    "expected": "first=[REDACTED_PII]%2C[REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "layered-07",
+    "source": "state=0\tassignee: %70l%6F%74-%2531%252540v%252569%257a%252E%252574%252565s%252574\tmodel=λ-test\n",
+    "expected": "state=0\tassignee: [REDACTED_PII]\tmodel=λ-test\n",
+    "kind": "email"
+  },
+  {
+    "name": "file-uri",
+    "source": "file:///archive/q%2540pass%252etest/001.jsonl",
+    "expected": "file:///archive/[REDACTED_PII]/001.jsonl",
+    "kind": "email"
+  },
+  {
+    "name": "layered-46",
+    "source": "report: <Jig+M3%2525252540%252525257A%252525256f%252525256e%2525252565%252525252D%2525252536%252525252E%2525252564%2525252572%2525252579%252525252E%2525252569%252525256E%2525252576%2525252561%252525256C%2525252569%2525252564 > ⚙ version=3.14.9",
+    "expected": "report: <[REDACTED_PII] > ⚙ version=3.14.9",
+    "kind": "email"
+  },
+  {
+    "name": "separate-5",
+    "source": "first=%51%2541%255F%25257a%257a%25252E%70%252572%6f%2562e%252Bh%25256F%25256C%252564%252540%252572%6fu%2574%252565%25252E%252558%25257a%39%25252E%69n%2576%2561%6C%252569%2564%252c%25254a%252569%252567%25252b%25254d%252533%252540%25257A%25256f%25256e%252565%25252D%252536%25252E%252564%252572%252579%25252E%252569%25256E%252576%252561%25256C%252569%252564;done",
+    "expected": "first=[REDACTED_PII]%252c[REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "layered-34",
+    "source": "traceID=7f|alias=Ri%67%252525252525252d%252525252525255a%25252525252539%2525252525255f%2525252525256Fp%73%2525252525252540%2525252525256C%25252525252561%2525252525256E%2525252525252565-%25252525252531%35%252525252525252e%25252525252574e%25252525252573t|power=77.5%",
+    "expected": "traceID=7f|alias=[REDACTED_PII]|power=77.5%",
+    "kind": "email"
+  },
+  {
+    "name": "domain-first-escape",
+    "source": "src=unit%2540%257A%256fne.test;job=7",
+    "expected": "src=[REDACTED_PII];job=7",
+    "kind": "email"
+  },
+  {
+    "name": "layered-38",
+    "source": "https://archive.test/v2/%2525254a%25252569%25252567%2525252b%2525254d%25252533%25252540%2525257A%2525256f%2525256e%25252565%2525252D%25252536%2525252E%25252564%25252572%25252579%2525252E%25252569%2525256E%25252576%25252561%2525256C%25252569%25252564/meta%2F03.json?mode=local",
+    "expected": "https://archive.test/v2/[REDACTED_PII]/meta%2F03.json?mode=local",
+    "kind": "email"
+  },
+  {
+    "name": "control-26",
+    "source": "not-a-contact [REDACTED_PII] already masked",
+    "expected": "not-a-contact [REDACTED_PII] already masked",
+    "kind": "control"
+  },
+  {
+    "name": "control-12",
+    "source": "late=%40example.invalid",
+    "expected": "late=%40example.invalid",
+    "kind": "control"
+  },
+  {
+    "name": "layered-33",
+    "source": "測定／担当＝%252525252554%252525252572%252525252561%252525252563%252525252565%25252525252E%252525252551%25252525252B%252525252542%252525252578%252525252532%252525252533%252525252540sub-suite.EXAMPLE.invalid／完了",
+    "expected": "測定／担当＝[REDACTED_PII]／完了",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-3",
+    "source": "[%252551u%252565%252575e%2E%252558q%25252540%252564e%6D%256f7%2E%256ee%25252573%252574e%2564%2525252ee%252578%2561m%2570%6ce], call (+1 202-555-0132)",
+    "expected": "[[REDACTED_PII]], call ([REDACTED_PII])",
+    "kind": "mixed"
+  },
+  {
+    "name": "control-06",
+    "source": "power=45.6% / pid=0.03 / test=73%",
+    "expected": "power=45.6% / pid=0.03 / test=73%",
+    "kind": "control"
+  },
+  {
+    "name": "escaped-query",
+    "source": "https://sample.invalid/?actor%253Drover%2540ops%252einvalid%2526tick%253D007",
+    "expected": "https://sample.invalid/?actor%253D[REDACTED_PII]%2526tick%253D007",
+    "kind": "email"
+  },
+  {
+    "name": "url-segment",
+    "source": "https://sample.invalid/reports/q%2540telemetry%252Etest/frames/12?format=json",
+    "expected": "https://sample.invalid/reports/[REDACTED_PII]/frames/12?format=json",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-1",
+    "source": "e=%54r%2561%63e%252E%51%2B%42%782%2533%2540s%2575%62-%2573%75i%74%2565%2E%2545%58A%254D%2550L%2545%252ei%6e%2576a%6C%69d; tel=+1 202-555-0130 | id=K5",
+    "expected": "e=[REDACTED_PII]; tel=[REDACTED_PII] | id=K5",
+    "kind": "mixed"
+  },
+  {
+    "name": "layered-47",
+    "source": "{\"labels\":{\"%252525252570%25252525256C%25252525256F%252525252574%25252525252d%252525252531%252525252540viz.test\":\"review\"},\"temperature\":1.20}",
+    "expected": "{\"labels\":{\"[REDACTED_PII]\":\"review\"},\"temperature\":1.20}",
+    "kind": "email"
+  },
+  {
+    "name": "control-19",
+    "source": "trace%252540zone%252Gtest",
+    "expected": "trace%252540zone%252Gtest",
+    "kind": "control"
+  },
+  {
+    "name": "layered-45",
+    "source": "traceID=7f|alias=%25252551%25252541%2525255F%2525257a%2525257a%2525252E%25252570%25252572%2525256f%25252562%25252565%2525252B%25252568%2525256F%2525256C%25252564%25252540%25252572%2525256f%25252575%25252574%25252565%2525252E%25252558%2525257a%25252539%2525252E%25252569%2525256e%25252576%25252561%2525256C%25252569%25252564|power=77.5%",
+    "expected": "traceID=7f|alias=[REDACTED_PII]|power=77.5%",
+    "kind": "email"
+  },
+  {
+    "name": "layered-27",
+    "source": "https://archive.test/v2/%51u%65%75%25252525252565%252525252525252E%58%25252525252571%2525252525252540%2525252525252564%25252525252565%6D%2525252525256f%25252525252537%252525252525252En%25252525252565%25252525252573%25252525252574%65%2525252525252564%252525252525252ee%25252525252578%2525252525252561%2525252525256D%25252525252570%2525252525256ce/meta%2F03.json?mode=local",
+    "expected": "https://archive.test/v2/[REDACTED_PII]/meta%2F03.json?mode=local",
+    "kind": "email"
+  },
+  {
+    "name": "layered-09",
+    "source": "unit%252F%252554r%252561%2563e%252E%252551%25252B%252542%2525782%2533%252540s%75%62-%73%75i%74%2565%252E%45%252558A%4D%252550L%252545%25252ei%6e%252576a%25256C%252569d%252Fline%2523c",
+    "expected": "unit%252F[REDACTED_PII]%252Fline%2523c",
+    "kind": "email"
+  },
+  {
+    "name": "filename-envelope",
+    "source": "dir/run-(pilot%2540telemetry%252etest)-draft.mcap",
+    "expected": "dir/run-([REDACTED_PII])-draft.mcap",
+    "kind": "email"
+  },
+  {
+    "name": "two-domain",
+    "source": "owner=pulse%2540track%252Einvalid;ok",
+    "expected": "owner=[REDACTED_PII];ok",
+    "kind": "email"
+  },
+  {
+    "name": "layered-41",
+    "source": "{ \"owner\": \"T%2525252525252572ac%65%252525252525252E%51+Bx%25252525252532%25252525252533%2525252525252540su%62%2525252525252d%2525252525252573%25252525252575%69%74e%252525252525252E%25252525252545X%25252525252541%4DP%252525252525254c%25252525252545%252525252525252e%69%2525252525256ev%2525252525252561%2525252525256C%69%25252525252564\", \"v\": 2 }",
+    "expected": "{ \"owner\": \"[REDACTED_PII]\", \"v\": 2 }",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-8",
+    "source": "phone: +1 202-555-0137 contact=%2562o%252578%25255fq%2E%252533%252540%252561%252562c%34%2eq%2561%252eI%4E%252556A%25254c%49D | mail=plot-1@viz.test",
+    "expected": "phone: [REDACTED_PII] contact=[REDACTED_PII] | mail=[REDACTED_PII]",
+    "kind": "mixed"
+  },
+  {
+    "name": "control-10",
+    "source": "tag = key%2540local",
+    "expected": "tag = key%2540local",
+    "kind": "control"
+  },
+  {
+    "name": "layered-29",
+    "source": "state=0\tassignee: %51%2541%5F%7az%252Ep%72obe%252B%68o%256C%64%2540r%6f%75%2574e%252E%2558%7a9%252Ei%6e%2576a%6C%69%64\tmodel=λ-test\n",
+    "expected": "state=0\tassignee: [REDACTED_PII]\tmodel=λ-test\n",
+    "kind": "email"
+  },
+  {
+    "name": "control-33",
+    "source": "source=dev%252Fzone%252Etest%253Fx%253D23",
+    "expected": "source=dev%252Fzone%252Etest%253Fx%253D23",
+    "kind": "control"
+  },
+  {
+    "name": "intl-7",
+    "source": "sensor < %6ea%25C3%25AF%76e%2Bt%65%73%74%2540d%256f%6D%2561%2569n%252Et%65%2573%2574 > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "intl-3",
+    "source": "sensor < %73%25252569%6D%25252575la%74%25256F%72%25252540%78%2525256E%25252d%25252Dxa%2525256d%70%2525256c%65%2525252d%25252539%75%25252561%2525252e%69%25256E%252576%252561l%69d > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "control-05",
+    "source": "lock=20%40Hz and axis=8%2540rad",
+    "expected": "lock=20%40Hz and axis=8%2540rad",
+    "kind": "control"
+  },
+  {
+    "name": "layered-10",
+    "source": "input=%2G%3   trace=%25252552%25252569%25252567%2525252d%2525255a%25252539%2525255f%2525256F%25252570%25252573%25252540%2525256C%25252561%2525256E%25252565%2525252d%25252531%25252535%2525252e%25252574%25252565%25252573%25252574 # %% keep%FF",
+    "expected": "input=%2G%3   trace=[REDACTED_PII] # %% keep%FF",
+    "kind": "email"
+  },
+  {
+    "name": "nested-percent-digits",
+    "source": "src=unit%2525%2534%2530zone%2525%2532%2545test;job=7",
+    "expected": "src=[REDACTED_PII];job=7",
+    "kind": "email"
+  },
+  {
+    "name": "separate-6",
+    "source": "first=%2525254a%69g%25252bM3%25252540%2525257A%6f%6e%65%25252D6%2525252E%64%252572y%2525252E%252569%25256E%25252576a%25256C%69d and stash=%25252570%2525256C%2525256F%25252574%2525252d%25252531%25252540%25252576%25252569%2525257a%2525252E%25252574%25252565%25252573%25252574;done",
+    "expected": "first=[REDACTED_PII] and stash=[REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "layered-28",
+    "source": "job%3Dsun%2Bglare%26user%3D%252541%2E%30%252538%252540%75%6ei%252574%2dl%252561%252562%252E%54%45S%252554%26done%3D1",
+    "expected": "job%3Dsun%2Bglare%26user%3D[REDACTED_PII]%26done%3D1",
+    "kind": "email"
+  },
+  {
+    "name": "control-14",
+    "source": "unit%40.example",
+    "expected": "unit%40.example",
+    "kind": "control"
+  },
+  {
+    "name": "control-21",
+    "source": "%(codec)s = unchanged / metadata[\"%\"]",
+    "expected": "%(codec)s = unchanged / metadata[\"%\"]",
+    "kind": "control"
+  },
+  {
+    "name": "separate-2",
+    "source": "first=%2552i%252567-%255a%252539%25255fop%2573%252540%6C%252561%25256E%65%2d15%25252e%2574%65%252573t | %2551%2575%2565%2575%2565%252E%2558%2571%2540%2564%2565%256D%256f%2537%252E%256e%2565%2573%2574%2565%2564%252e%2565%2578%2561%256D%2570%256c%2565;done",
+    "expected": "first=[REDACTED_PII] | [REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "three-domain",
+    "source": "owner=pulse%252540track%25252einvalid;ok",
+    "expected": "owner=[REDACTED_PII];ok",
+    "kind": "email"
+  },
+  {
+    "name": "normal-phone-label",
+    "source": "phone=off; mail=probe%2540robot%252Etest; ext=N/A",
+    "expected": "phone=off; mail=[REDACTED_PII]; ext=N/A",
+    "kind": "email"
+  },
+  {
+    "name": "separate-1",
+    "source": "first=%54r%61%63%65%252E%51%252B%42x%32%33%2540s%75%62-%73%75i%74e%252E%2545%58%2541%4D%2550%254c%45%252ei%256ev%2561%6C%2569d; Rig-Z9_ops@lane-15.test;done",
+    "expected": "first=[REDACTED_PII]; [REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "intl-1",
+    "source": "sensor < bôite@atelier.invalid > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "layered-05",
+    "source": "{ \"owner\": \"%252525252551%252525252541%25252525255F%25252525257a%25252525257a%25252525252E%252525252570%252525252572%25252525256f%252525252562%252525252565%25252525252B%252525252568%25252525256F%25252525256C%252525252564%252525252540route.Xz9.invalid\", \"v\": 2 }",
+    "expected": "{ \"owner\": \"[REDACTED_PII]\", \"v\": 2 }",
+    "kind": "email"
+  },
+  {
+    "name": "decoded-local",
+    "source": "ref=a_b%2Bx%2540audit%2Einvalid,ok",
+    "expected": "ref=[REDACTED_PII],ok",
+    "kind": "email"
+  },
+  {
+    "name": "one-domain",
+    "source": "owner=pulse%40track.invalid;ok",
+    "expected": "owner=[REDACTED_PII];ok",
+    "kind": "email"
+  },
+  {
+    "name": "layered-21",
+    "source": "input=%2G%3   trace=%2551A%25255F%25257az%252E%252570r%25256f%252562e%2B%252568o%6C%252564%252540%2572%256fu%74%65%252E%58%257a9%2E%252569n%252576%61l%69%2564 # %% keep%FF",
+    "expected": "input=%2G%3   trace=[REDACTED_PII] # %% keep%FF",
+    "kind": "email"
+  },
+  {
+    "name": "layered-56",
+    "source": "unit%252F%2562o%252578%255fq%2E%2533%252540%61%2562c%252534%2eq%61%2eI%4E%56A%25254c%252549D%252Fline%2523c",
+    "expected": "unit%252F[REDACTED_PII]%252Fline%2523c",
+    "kind": "email"
+  },
+  {
+    "name": "layered-35",
+    "source": "report: <%51u%65%75e%25252E%58q%252540%252564e%256D%256f7%2E%256ee%2573%2574e%252564%2ee%78%252561m%2570%6ce > ⚙ version=3.14.9",
+    "expected": "report: <[REDACTED_PII] > ⚙ version=3.14.9",
+    "kind": "email"
+  },
+  {
+    "name": "unequal-depth",
+    "source": "tag pulse%2540track%2einvalid *",
+    "expected": "tag [REDACTED_PII] *",
+    "kind": "email"
+  },
+  {
+    "name": "control-32",
+    "source": "vout=+12.75; current=-0.15 A; ERROR_65535",
+    "expected": "vout=+12.75; current=-0.15 A; ERROR_65535",
+    "kind": "control"
+  },
+  {
+    "name": "control-08",
+    "source": "cost=0.15; loss=1.000; move=+1.08; tick=1",
+    "expected": "cost=0.15; loss=1.000; move=+1.08; tick=1",
+    "kind": "control"
+  },
+  {
+    "name": "byte-encoded-token",
+    "source": "src=unit%25%34%30zone%25%32%45test;job=7",
+    "expected": "src=[REDACTED_PII];job=7",
+    "kind": "email"
+  },
+  {
+    "name": "control-15",
+    "source": "start%2540r%252E4",
+    "expected": "start%2540r%252E4",
+    "kind": "control"
+  },
+  {
+    "name": "control-27",
+    "source": "2026-12-21T10:22:41.123Z frame=001",
+    "expected": "2026-12-21T10:22:41.123Z frame=001",
+    "kind": "control"
+  },
+  {
+    "name": "four-domain",
+    "source": "owner=pulse%25252540track%2525252Einvalid;ok",
+    "expected": "owner=[REDACTED_PII];ok",
+    "kind": "email"
+  },
+  {
+    "name": "control-24",
+    "source": "値=１００％　状態=停止",
+    "expected": "値=１００％　状態=停止",
+    "kind": "control"
+  },
+  {
+    "name": "separate-3",
+    "source": "first=%25252551%252575%25252565%252575%25252565%2525252E%58%71%25252540%64e%6D%25256f%37%2525252En%252565s%25252574%252565%64%2525252e%25252565%78%252561%25256Dpl%25252565,%2525252541%252525252E%2525252530%2525252538%2525252540%2525252575%252525256e%2525252569%2525252574%252525252d%252525256C%2525252561%2525252562%252525252E%2525252554%2525252545%2525252553%2525252554;done",
+    "expected": "first=[REDACTED_PII],[REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "control-02",
+    "source": "battery=99%25; encoded=99%2525; packet=10%252525",
+    "expected": "battery=99%25; encoded=99%2525; packet=10%252525",
+    "kind": "control"
+  },
+  {
+    "name": "control-07",
+    "source": "release=v2.6.0; sensor=XYZ_0.0.12; gate=P09",
+    "expected": "release=v2.6.0; sensor=XYZ_0.0.12; gate=P09",
+    "kind": "control"
+  },
+  {
+    "name": "control-18",
+    "source": "trace%25G0zone%252Etest",
+    "expected": "trace%25G0zone%252Etest",
+    "kind": "control"
+  },
+  {
+    "name": "control-23",
+    "source": "%FF%FE STATUS=UNDECODABLE; μ=0.40",
+    "expected": "%FF%FE STATUS=UNDECODABLE; μ=0.40",
+    "kind": "control"
+  },
+  {
+    "name": "intl-5",
+    "source": "sensor < %2525e8%2525a9%2525a6%2525E9%2525A8%252593%25252E%2533%252540%2525E6%2525A9%25259F%2525e6%2525a2%2525b0%25252Et%2565%73%252574 > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "control-22",
+    "source": "label % | %1 | %GZ | %ZZ | %2_ | %−4 | %f",
+    "expected": "label % | %1 | %GZ | %ZZ | %2_ | %−4 | %f",
+    "kind": "control"
+  },
+  {
+    "name": "mail-uri",
+    "source": "mailto:q%25401%252etest?subject=Dry%20Run",
+    "expected": "mailto:[REDACTED_PII]?subject=Dry%20Run",
+    "kind": "email"
+  },
+  {
+    "name": "control-11",
+    "source": "phase %40 120Hz",
+    "expected": "phase %40 120Hz",
+    "kind": "control"
+  },
+  {
+    "name": "layered-14",
+    "source": "{\"labels\":{\"%254ai%252567%2bM%2533%252540z%25256f%256ee%25252D%252536%25252E%252564%252572y%2E%69n%252576%61l%69%2564\":\"review\"},\"temperature\":1.20}",
+    "expected": "{\"labels\":{\"[REDACTED_PII]\":\"review\"},\"temperature\":1.20}",
+    "kind": "email"
+  },
+  {
+    "name": "separate-7",
+    "source": "first=%70%6C%6F%74%252d%2531%2540%76%69%257a%252E%74e%2573%74\nnext: box_q.3@abc4.qa.INVALID;done",
+    "expected": "first=[REDACTED_PII]\nnext: [REDACTED_PII];done",
+    "kind": "multi"
+  },
+  {
+    "name": "control-36",
+    "source": "logs/dev@example/metrics.csv",
+    "expected": "logs/dev@example/metrics.csv",
+    "kind": "control"
+  },
+  {
+    "name": "layered-39",
+    "source": "job%3Dsun%2Bglare%26user%3Dplot-1%2525252540%2525252576%2525252569%252525257a%252525252E%2525252574%2525252565%2525252573%2525252574%26done%3D1",
+    "expected": "job%3Dsun%2Bglare%26user%3D[REDACTED_PII]%26done%3D1",
+    "kind": "email"
+  },
+  {
+    "name": "control-20",
+    "source": "trace%2 zone.test %40",
+    "expected": "trace%2 zone.test %40",
+    "kind": "control"
+  },
+  {
+    "name": "layered-40",
+    "source": "sensors/2026/actor-[%252525252562%25252525256F%252525252578%25252525255f%252525252571%25252525252E%252525252533%252525252540abc4.qa.INVALID]_R3.7.jsonl",
+    "expected": "sensors/2026/actor-[[REDACTED_PII]]_R3.7.jsonl",
+    "kind": "email"
+  },
+  {
+    "name": "layered-06",
+    "source": "sensor.metadata['%4a%69g%252525252525252bM%2525252525252533%2525252525252540%7A%2525252525256f%252525252525256ee%252525252525252D%36%252525252525252E%64%2525252525252572%79%252525252525252E%25252525252569%252525252525256Ev%61%252525252525256C%25252525252569%2525252525252564'].state = ready",
+    "expected": "sensor.metadata['[REDACTED_PII]'].state = ready",
+    "kind": "email"
+  },
+  {
+    "name": "layered-03",
+    "source": "job%3Dsun%2Bglare%26user%3D%25252551%25252575%25252565%25252575%25252565%2525252E%25252558%25252571%25252540%25252564%25252565%2525256D%2525256f%25252537%2525252E%2525256e%25252565%25252573%25252574%25252565%25252564%2525252e%25252565%25252578%25252561%2525256D%25252570%2525256c%25252565%26done%3D1",
+    "expected": "job%3Dsun%2Bglare%26user%3D[REDACTED_PII]%26done%3D1",
+    "kind": "email"
+  },
+  {
+    "name": "layered-13",
+    "source": "report: <%51%25252525252541%252525252525255F%7a%7a%252525252525252E%70%25252525252572%2525252525256f%2525252525252562%65%2B%68%252525252525256F%2525252525256C%25252525252564%2525252525252540%2525252525252572o%25252525252575%25252525252574e%252525252525252E%58z%39%252525252525252E%69%2525252525256e%76a%2525252525256C%25252525252569%2525252525252564 > ⚙ version=3.14.9",
+    "expected": "report: <[REDACTED_PII] > ⚙ version=3.14.9",
+    "kind": "email"
+  },
+  {
+    "name": "layered-01",
+    "source": "https://example.invalid/load?contact=%54ra%2563%2565%252E%2551%252B%42x%25323%2540%73%75b%252ds%75%2569t%65%252E%2545%58%2541%254DP%254c%45%252e%69%256e%76%2561%6C%69%64&stage=phase2&rate=20%25#status",
+    "expected": "https://example.invalid/load?contact=[REDACTED_PII]&stage=phase2&rate=20%25#status",
+    "kind": "email"
+  },
+  {
+    "name": "intl-4",
+    "source": "sensor < корпус@лаб.invalid > log",
+    "expected": "sensor < [REDACTED_PII] > log",
+    "kind": "international"
+  },
+  {
+    "name": "layered-02",
+    "source": "https://archive.test/v2/%52i%252567%2dZ%39%5fo%70%252573%252540%25256C%252561n%2565%252d1%2535%25252et%252565%73t/meta%2F03.json?mode=local",
+    "expected": "https://archive.test/v2/[REDACTED_PII]/meta%2F03.json?mode=local",
+    "kind": "email"
+  },
+  {
+    "name": "control-35",
+    "source": "http://localhost:8000/session?id=345&quality=75%25",
+    "expected": "http://localhost:8000/session?id=345&quality=75%25",
+    "kind": "control"
+  },
+  {
+    "name": "layered-19",
+    "source": "stage=( %252525252551%252525252575%252525252565%252525252575%252525252565%25252525252E%252525252558%252525252571%252525252540demo7.nested.example ) → ended; loss=0.15%",
+    "expected": "stage=( [REDACTED_PII] ) → ended; loss=0.15%",
+    "kind": "email"
+  },
+  {
+    "name": "layered-49",
+    "source": "https://archive.test/v2/%2554r%252561%2563e%2E%252551%25252B%42%25782%2533%252540s%252575%62-%2573%75i%74%252565%252E%252545%252558A%25254D%252550L%2545%2ei%256e%76a%6C%252569d/meta%2F03.json?mode=local",
+    "expected": "https://archive.test/v2/[REDACTED_PII]/meta%2F03.json?mode=local",
+    "kind": "email"
+  },
+  {
+    "name": "encoded-uri",
+    "source": "mailto%253Aunit%2540sample%252etest%253Ftag%253Doffline",
+    "expected": "mailto%253A[REDACTED_PII]%253Ftag%253Doffline",
+    "kind": "email"
+  },
+  {
+    "name": "layered-53",
+    "source": "sensor.metadata['QA_zz.probe+hold%2525252540%2525252572%252525256f%2525252575%2525252574%2525252565%252525252E%2525252558%252525257a%2525252539%252525252E%2525252569%252525256e%2525252576%2525252561%252525256C%2525252569%2525252564'].state = ready",
+    "expected": "sensor.metadata['[REDACTED_PII]'].state = ready",
+    "kind": "email"
+  },
+  {
+    "name": "control-16",
+    "source": "raw %4@ zone and data=xx%GG.7",
+    "expected": "raw %4@ zone and data=xx%GG.7",
+    "kind": "control"
+  },
+  {
+    "name": "layered-16",
+    "source": "{ \"owner\": \"%62o%78%25255fq%25252E%33%252540%2561%62c%252534%2eq%252561%252eI%25254E%56A%254c%2549D\", \"v\": 2 }",
+    "expected": "{ \"owner\": \"[REDACTED_PII]\", \"v\": 2 }",
+    "kind": "email"
+  },
+  {
+    "name": "layered-32",
+    "source": "input=%2G%3   trace=box_q.3%2525252540%2525252561%2525252562%2525252563%2525252534%252525252e%2525252571%2525252561%252525252e%2525252549%252525254E%2525252556%2525252541%252525254c%2525252549%2525252544 # %% keep%FF",
+    "expected": "input=%2G%3   trace=[REDACTED_PII] # %% keep%FF",
+    "kind": "email"
+  },
+  {
+    "name": "mixed-5",
+    "source": "tel:+1 202-555-0134 / mailto:%2551A%5F%7az%252E%2570r%25256f%62e%25252B%252568o%256C%2564%252540%72%6fu%74%2565%252E%2558%7a9%252E%252569n%252576%61l%2569%64?run=98",
+    "expected": "tel:[REDACTED_PII] / mailto:[REDACTED_PII]?run=98",
+    "kind": "mixed"
+  },
+  {
+    "name": "layered-54",
+    "source": "state=0\tassignee: %25252525254a%252525252569%252525252567%25252525252b%25252525254d%252525252533%252525252540zone-6.dry.invalid\tmodel=λ-test\n",
+    "expected": "state=0\tassignee: [REDACTED_PII]\tmodel=λ-test\n",
+    "kind": "email"
+  }
+]

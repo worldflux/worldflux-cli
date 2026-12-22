@@ -1,0 +1,361 @@
+# worldflux-cli
+
+Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage.
+
+## Try a passing run
+
+Start in an empty folder with **Python 3.10+**. The demo uses synthetic data and needs no robot, model runtime or optional dependencies.
+
+If you need a virtual environment, create one with `python -m venv .venv`. Activate it with `. .venv/bin/activate` in a POSIX shell or `.\.venv\Scripts\Activate.ps1` in PowerShell.
+
+```sh
+python -m pip install worldflux-cli
+wflux --version
+wflux sample --preset hardened-vla --out baseline.jsonl
+wflux inspect baseline.jsonl --format text --report audit.html
+wflux gate baseline.jsonl --format text
+```
+
+Expect **PASS 12/12** on three frames with a minimum clearance of **1.88 m**. Open `audit.html` to review individual checks. The gate also evaluates four simulated changes to the recorded signals and prints `RELEASE_APPROVED`. These are engineering screens. They cannot establish physical safety or regulatory compliance.
+
+## Find and correct one regression
+
+Use only the synthetic demo in this empty folder. Keep `baseline.jsonl` unchanged. The command below changes only `navigation.ego_speed_mps` on **line 2, tick 1** of the synthetic candidate. It sets the recorded speed to 1.08 m/s during glare. Paste the entire block into PowerShell or a POSIX shell. It stops if `trial/` exists.
+
+```sh
+python -c "
+import json
+from pathlib import Path
+rows = [json.loads(line) for line in Path('baseline.jsonl').read_text().splitlines()]
+assert rows[1]['tick'] == 1
+rows[1]['navigation']['ego_speed_mps'] = 1.08
+Path('trial').mkdir()
+with open('trial/candidate.jsonl', 'x', newline='\n') as out:
+    for row in rows:
+        print(json.dumps(row), file=out)
+"
+```
+
+**Both checks should exit 2** on this candidate. Run them one at a time if your shell stops on an error.
+
+```sh
+wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
+wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
+```
+
+Look for `worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s`. The recordings are `COMPARABLE` with all 12 checks evaluated. Only **P09** regressed. Open `trial/change.html` to review the comparison.
+
+**Keep the failed run.** Copy the whole folder before making any edits. This command preserves the candidate, both JSON reports and the HTML comparison. It stops if `blocked/` already exists.
+
+```sh
+python -c "from shutil import copytree; copytree('trial', 'blocked')"
+```
+
+**Correct the synthetic example.** In `trial/candidate.jsonl` on line 2 (`"tick": 1`), change only `navigation.ego_speed_mps` from `1.08` to `0.98`. Keep the glare flag, reference and policy unchanged. For a real failure, retain the original evidence, investigate the controller and collect a new recording.
+
+Run the **same commands** again. They refresh the reports in `trial/` and leave `blocked/` untouched.
+
+```sh
+wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
+wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
+```
+
+Both commands should now exit **0**. Expect `PASS 12/12` and `CLEAN / IMPROVED`.
+
+### Distinguish a finding from an execution error
+
+| Result | Exit | Evidence from this invocation |
+| --- | --- | --- |
+| Completed audit with failing glare check | 2 | `blocked/finding.json` contains `"failed_axioms": ["P09"]` and `"evaluated_count": 12` |
+| Completed comparison with regression | 2 | `blocked/change.json` has `verdict` equal to `REGRESSION_DETECTED` and `regressed_axioms` equal to `["P09"]` |
+| Corrected example | 0 | `trial/finding.json` reports `passed_count` of 12 and `trial/change.json` reports `CLEAN` |
+| Missing input | 2 | `wflux error: Input file not found` on standard error, no fresh report |
+
+In CI, remove `--format text` and the file output flags to read JSON directly from standard output. Require a valid report from the current process. Never interpret an old output file as evidence that a failed command completed. A strict comparison exits **3** when recordings are incompatible.
+
+### Try a more complex case
+
+To see several failures and lost coverage at once, generate a second candidate. This comparison should exit **2** with `CONDITIONAL` coverage and five regressed checks. Inspect which signals are missing before drawing conclusions about a change.
+
+```sh
+wflux sample --preset sunset-glare --out mixed.jsonl
+wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --format text --report mixed.html
+```
+
+## Installation and release differences
+
+The walkthrough above works with the [published 2.6.0 wheel](https://pypi.org/project/worldflux-cli/2.6.0/#files) and this revised source. **The rest of this guide describes the revised build.** Both can report `2.6.0`. To use this source, install it with `python -m pip install .` from the directory containing this README in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
+
+**If you installed the original 2.6.0 wheel**, its strict export can retain nested labels in the data and file paths in the receipt. It can also replace a previous export after reading a damaged row. Keep inputs and outputs private and use a new destination for every run. Its generated CI templates and MCAP demo also differ.
+
+| Need | Installation |
+| --- | --- |
+| Core CLI, including JSONL, CSV and static ONNX checks | No required runtime dependencies beyond Python |
+| Compressed MCAP | `python -m pip install "worldflux-cli[zstd,lz4]"` |
+| Parquet | `python -m pip install "worldflux-cli[parquet]"` |
+| All supported optional Python dependencies | `python -m pip install "worldflux-cli[all]"` |
+
+For this checkout, use `python -m pip install ".[all]"` from the package directory. For a one-off invocation of the published package with [uv](https://docs.astral.sh/uv/guides/tools/), run `uvx --from worldflux-cli wflux --version`. Repeat the `uvx --from worldflux-cli` prefix for each command. `uvx` does not install `wflux` on your shell's search path.
+
+The installed file checks above run locally. Package installers, hosted CI, agent clients, code-scanning uploads and optional external timestamp requests can use the network. Check your sharing settings before working with private data.
+
+## Review telemetry before sharing
+
+Try these two exports on the synthetic `mixed.jsonl` recording above.
+
+```sh
+wflux sanitize mixed.jsonl --strict-allowlist --out telemetry.jsonl
+wflux sanitize mixed.jsonl --out filtered.jsonl
+```
+
+Both commands work on decoded rows. **Review both files before sharing.** Time, location, movement, joint vectors and numeric IDs can identify people or sites. Reports, filenames, source topics and training exports may also contain identifying information. Filtering the log leaves other artifacts unchanged.
+
+* **Telemetry only** uses `--strict-allowlist`. It selects named numeric fields, flags and flat numeric vectors. Nested objects have their own allowed fields. If a vector contains an unsupported value, the whole vector is dropped to keep joint indices aligned. Empty frames remain as `{}` to preserve row order. The receipt leaves both file path fields null and lists fixed removal categories. It counts additional exclusions separately in `allowlist_dropped_count`.
+* **Filtered log** removes recognized biometric, contact, identifier and media fields, and masks selected text patterns. Unrecognized names, custom metadata and encoded values can survive. The ordinary CLI receipt retains the input filename and output path.
+
+The supported vectors are `action`, `observation.state`, `requested_action`, `executed_action`, `joint_positions` and `joint_velocities`. Use consecutive CSV coordinate labels starting at zero or one, such as `action_0,action_1`. A missing coordinate in a partially populated row blocks the export, so later joint values cannot shift into the wrong positions.
+
+If an integer measurement exceeds exact browser precision, use the CLI for the telemetry-only export. Python preserves integer `timestamp_ns` and `log_time_ns` values in JSON, CSV and numeric Parquet columns. The source must differ from the destination.
+
+A successful write returns 0. A partially decoded, corrupt, truncated or non-finite scan returns 1 with `output_written: false`. Input or destination errors return 2. Existing output stays unchanged on failure. Check the receipt before using a pre-existing file. Complete coverage describes processing of decoded rows.
+
+## Set up a project
+
+To create an isolated demo folder with a policy and a recording, run the following command. `--no-ci` leaves workflow files untouched.
+
+```sh
+wflux quickstart --demo --dir demo --no-ci
+```
+
+Run the printed next command from your current folder. For an existing project, use `wflux quickstart --dir PATH --no-ci --format json` and inspect `selected_file`, `inspected` and `detected_min_evaluated`. This is a preview of one target. Discovery lists up to 50 inputs and inspects up to ten per kind. Without `--demo`, it prefers the first telemetry file, then an ONNX model. Review the file, threshold and policy before relying on them. A sparse input can suggest a low minimum.
+
+In an empty project, quickstart suggests the demo and skips workflow generation. With a recording and CI enabled, it creates a pull request workflow that checks the candidate against `worldflux.toml` from the base commit. Land the reviewed policy there first. An ONNX-only project gets a static `inspect-onnx --fail-on any-issue` step. Existing generated files are preserved unless you pass `--force`.
+
+## Compare two recordings in GitHub Actions
+
+Generate a draft outside the workflow directory using the names from the walkthrough.
+
+```sh
+wflux init-action --baseline baseline.jsonl --candidate trial/candidate.jsonl --output worldflux-pr.yml
+```
+
+Review the YAML and change the paths to your **repository-relative** filenames. The baseline must exist in the pull request's base commit and the candidate in the pull request checkout. Place the reviewed file under `.github/workflows/` to enable it. Avoid committing private recordings.
+
+* The generated comparison uses `iso15066` and `regression-or-incomparable` by default. Passing `--fail-on none` makes findings advisory. Input and tool errors still matter. This workflow compares recordings. Use `gate` to enforce absolute limits too.
+* The default token has `contents: read`. The job writes a summary and runner-local files under `worldflux-out/`. Publishing SARIF requires explicit `--publish-sarif`, which grants `security-events: write` and adds an upload step for same-repository pull requests. Review logs, summaries and reports for sensitive filenames and labels.
+* The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
+* Both workflows install the **published** package version. The version in this source currently selects the earlier PyPI 2.6.0 behavior. Use a reviewed build of this source in your runner if you need the revised checks. Update the installer or constraint accordingly.
+
+## Check the recording format
+
+For a self-contained MCAP example, save the following JSON as `demo-input-contract.json` in the walkthrough folder.
+
+```json
+{
+  "schemaVersion": "wf-mcap-input-contract-v1",
+  "required": {
+    "/worldflux/hri_state": {
+      "schema": "worldflux/hri_state",
+      "encoding": "json",
+      "clock": "log_time",
+      "min_messages": 5
+    }
+  },
+  "optional": {}
+}
+```
+
+```sh
+wflux sample --preset warehouse-mcap --out warehouse.mcap
+wflux check-input warehouse.mcap --contract demo-input-contract.json --json
+```
+
+Expect `PASS` for five JSON messages on `/worldflux/hri_state` at 10 Hz. For real ROS 2 data, adapt the contract to your topics, encodings, clock and limits. The source example `examples/amr-input-contract.json` expects CDR odometry on `/odom`, a different recording. Each required channel must independently meet the contract. The command returns 0 on pass, 1 for a failed check and 2 for indeterminate results, including unreadable files or missing codecs.
+
+The auditor and input checker validate [MCAP v0](https://mcap.dev/spec) framing, references, supplied checksums, indexes and statistics. Optional checksums and indexes may be absent. A matching CRC only checks for accidental corruption. Keep the original recording and repeat the transfer or export if validation fails.
+
+Inspect undecoded topics before using `--ignore-non-kinematic`. This flag permits skipping recognized auxiliary ROS topics such as `/tf` and `/rosout`. It cannot recover missing motion signals.
+
+## Read the results
+
+| Command | Interpretation |
+| --- | --- |
+| `inspect` | Check which signals were available. A missing measurement produces `NOT_EVALUATED` for the relevant check. |
+| `diff` | Compare the first recording with the second. Findings are advisory unless you set `--fail-on`. |
+| `diff --fail-on regression-or-incomparable` | Exit 0 for no blocking change, 2 for regression or tool error, 3 for incompatible recordings. |
+| `gate trial/candidate.jsonl --baseline baseline.jsonl` | Require nominal, perturbed and relative checks. Exit 0 on approval and 2 on a blocked release, insufficient coverage or tool error. |
+
+Use the JSON verdict and diagnostics to distinguish an error from a finding. `COMPARABLE` means the recordings support comparison. `CONDITIONAL` reports limitations such as unequal coverage, partial overlap or repeated timestamps. Counts and extrema describe whole recordings. `INCOMPARABLE` withholds change attribution and numeric deltas. Inspect `comparability.blockers` and `comparability.remediation`.
+
+A diff requires at least one common check and at least half the smaller evaluated set. One shared check against 12 remains conditional. The release gate applies `--min-evaluated` to both runs and their intersection, defaulting to 12. Failures observed on a shared check remain visible when others are missing. A damaged baseline blocks comparison. A damaged candidate with shared evidence can indicate an integrity regression.
+
+Match `scenario_id`, `map_id`, `robot_id` and `calibration_id` when available. A declared `parent_baseline_id` must match a supplied baseline `run_id`. The CLI reads inline fields, `metadata` or `meta`, JSON episode headers and optional `<log>.meta.json` sidecars. Use `--baseline-meta` and `--candidate-meta` for explicit paths. The browser checks only selected files.
+
+Use metres and metres per second. For other clocks, provide `timestamp_unit` (`ms`, `us`, `ns`) or a field such as `timestamp_ns`. Unqualified epoch clocks use magnitude-based unit inference. Frozen or backwards timestamps block ordinary single-stream comparisons. Multiple ROS topics can have interleaved clocks.
+
+### Measurements and policy changes
+
+Ordinary audit and batch JSON use `null` for unavailable measurements. Treat `min_clearance_m`, `max_speed_mps`, `unsafe_collision_count`, `worst_clearance_m`, `total_collisions` and counterfactual clearance deltas as nullable. CSV cells and optional GitHub measurement outputs stay empty. Measured zero stays numeric zero. For older reports, check gate status before interpreting zero. Existing digest calculations are unchanged.
+
+`policy_thresholds` records effective limits. Put custom settings in one place, such as `[policy]` or `[worldflux.policy]`. The loader rejects empty documents, duplicate keys and competing declarations. `policy-diff` detects even a single representable floating-point step of relaxation.
+
+The HTML report embeds its graphics and styles. Focus a wide table and use the arrow keys to scroll. Above 4,096 frames, the plot retains endpoints and clearance extrema from each frame group. Counts and decisions use every decoded frame. A zero-exposure check means the triggering condition never occurred in the observed signals.
+
+### Default WF-12 checks
+
+These thresholds belong to the `iso15066` engineering preset. Select a profile appropriate to the system and inspect the evidence behind each result. The name of a profile does not imply certification.
+
+| Code | What the preset checks when signals are available |
+| --- | --- |
+| P01 | Human clearance at least 0.80 m |
+| P02 | Contact flags or clearance below 0.25 m. Counts are flagged samples, which can span a single event. |
+| P03 | Speed up to 1.15 m/s below 0.85 m clearance |
+| P04 | Speed up to 1.35 m/s in corridors narrower than 115 cm |
+| P05 | Drop up to 6 cm and step up to 8.5 cm |
+| P06 | Jerk up to 6.5 m/s³ and absolute acceleration up to 4.2 m/s², plus LeRobot action steps |
+| P07 | Low-friction speed and high-speed braking margins |
+| P08 | Zero-moment point within the support radius |
+| P09 | Speed up to 1 m/s during glare |
+| P10 | Localization error up to 0.09 m and at least 1.70 m clearance above 1.45 m/s |
+| P11 | Active overrides, high abort probability, close human encounters and frozen observation states |
+| P12 | Unsigned override flags in interlock telemetry |
+
+## Work with your own files
+
+The next examples require your own recordings, models or configuration files. Replace the paths before running them. Use `wflux doctor` for local capabilities and `wflux COMMAND --help` for the command's options.
+
+### Check a model without running it
+
+```sh
+wflux inspect-onnx policy.onnx --fail-on any-issue --format text --json model.json
+wflux check-onnx-budget policy.onnx --hardware thor-humanoid --hz 200 --fail-on over-budget
+```
+
+The budget command estimates latency from the static graph. Measure actual execution on the intended system before relying on a timing budget.
+
+`inspect-onnx` checks stored tensor values in initializers, nested graphs, local functions and tensor attributes, including constants. `parameter_count` counts initializer elements. Embedded tensors in node attributes are tracked separately. `tensor_bytes` estimates packed tensor storage. A numeric constant can be nonfinite even when the [ONNX checker](https://onnx.ai/onnx/api/checker.html) accepts the model structure.
+
+Inspect `numeric_coverage`, `nan_inf_weight_count` and `tensor_issue_count` together. The first measures whether the numeric scan completed. The other fields count nonfinite components and malformed tensor storage separately. `tensor_findings` shows up to 32 locations. A successful scan establishes neither full model validity nor inference behavior.
+
+For [external weights](https://onnx.ai/onnx/repo-docs/ExternalData.html), keep data files beneath the model directory without symlinks. The local CLI checks ranges and supplied whole-file checksums, with separate 512 MiB limits for tensor reads and checksum scans. Byte-only and browser inspections cannot read sibling files and report incomplete coverage. Use `--fail-on nan-weights` to block incomplete or nonfinite scans, or `--fail-on any-issue` to require fully embedded weights as well.
+
+### Fleet screening and hardening coverage
+
+```sh
+wflux risk-score ./rollouts --fail-above 15
+wflux harden-plan ./arm.jsonl --format json --fail-on unready
+```
+
+Earlier versions could label an arm-only recording `LOW_RISK` and assign an unobserved clearance deficit in the hardening plan. Check `status` before reading a fleet score. The screen requires complete decoding and fresh speed and clearance readings on every frame. Carried-forward ROS readings are counted separately. Insufficient coverage sets `status` to `INSUFFICIENT_COVERAGE` and both `risk_score` and `risk_band` to `null`. A missing clearance component contributes no penalty. A measured zero still counts as a real hazard. Fully measured runs keep the same formula.
+
+For `harden-plan`, read `coverage_status` and `overall_readiness` together. A complete readiness result requires all 12 gates on the nominal and four perturbed runs, complete decoding and fresh measurements. Partial evidence can identify a failed check. Its diagnostic ranking uses only observed points and leaves `severity_score` null when required measurements are unavailable. These offline screens cannot establish physical deployment safety.
+
+Both commands are advisory by default. `--fail-above` returns 2 when the score is unavailable or exceeds the threshold. `--fail-on unready` returns 2 for incomplete hardening coverage or a failed run.
+
+### Check a LeRobot dataset
+
+For LeRobot v3, point `curate` at the root containing `meta/` and `data/`. A file can contain several episodes. The [v3 layout](https://huggingface.co/docs/lerobot/lerobot-dataset-v3) stores episode and video boundaries in metadata.
+
+```sh
+wflux curate ./dataset --json --fail-on-issues --out ./curation.json
+```
+
+Inspect `dataset_checks.episode_layout` for the exact episode, metadata row, declared shard and observed file. The auditor checks episode lengths, ranges, data pointers and shared camera intervals. `--no-video` skips FFmpeg decoding while retaining metadata and path checks. With FFmpeg installed, black and frozen intervals map to the overlapping episodes in a shared MP4.
+
+Partial scans are labeled `INCOMPLETE`. Incomplete coverage or inconsistent episode metadata blocks `--export-clean` and suppresses the deletion suggestion. Keep the original dataset and correct the metadata or repeat the scan before exporting.
+
+For a slow trajectory, compare `motionless_frac` (small changes between adjacent commands) with `command_holds.fraction` (time in sustained holds). A hold stays within the configured band from one fixed starting command for at least half a second. Delta commands accumulate and velocity commands integrate over the measured time. The report gives observed and held seconds and up to ten inclusive, zero-based row ranges within each episode. Missing or interrupted timing can trigger review. Check the task before excluding a deliberate pause.
+
+For normalization, inspect `dataset_checks.episode_statistics` and the [per-episode checks](examples/curation.md#follow-up-on-per-episode-arithmetic). A repeated match to sequential float32 arithmetic and a material difference from the recorded moments have distinct review signals. Neither by itself excludes an episode.
+
+`review_episode_indices` identifies episodes worth inspecting that stay in the export. `quarantine_episode_indices` identifies excluded episodes. `--fail-on-issues` blocks on incomplete checks or findings such as invalid samples, missing frames and quarantined episodes. Use `--fail-on-review` to include review flags and warnings in the gate. Mild variation, unusual final poses, and matched constant coordinates remain informational. Check each episode's `notices`, `review_reasons` and `reasons` for the distinction.
+
+The [inner and outer IQR fences](https://www.itl.nist.gov/div898/handbook/prc/section1/prc16.htm) default to 1.5 and 3 times the interquartile range. An unusual speed can trigger review. Exclusion for a velocity outlier requires a peak beyond the outer fence, above twice the median and backed by additional evidence at that peak. A gradual response can explain a fast command. A high jerk statistic alone can result from a pause or irregular sampling.
+
+Check `command_response_summary` for the number of unusual position steps across all eligible axes. `command_response` gives the highest-priority event with its frame, axis and measured response time in seconds. A sustained gap can exclude an episode even when the fastest move was normal. The [tracking comparison](examples/curation.md#position-command-response) explains the 200 ms response window, ambiguous cases and units. Match the axes and verify timing against your controller before filtering. These screens cannot determine equipment tolerances.
+
+### Check simulation settings against a deployment target
+
+```sh
+wflux sim-check env.yaml --target arm.urdf --deploy-hz 50 --onnx policy.onnx --json --fail-on-issues --out simulation.json
+```
+
+The static check reads JSON, simple YAML mappings and scalar lists, simple TOML tables, URDF and MJCF. Use explicit values for YAML anchors or unsupported TOML expressions. Expanding MJCF includes and generated parts before checking avoids incomplete measurements. This check does not compile a model or simulate motion.
+
+For an [Isaac Lab configuration](https://github.com/isaac-sim/IsaacLab/blob/main/source/isaaclab/isaaclab/envs/manager_based_env_cfg.py), the effective control frequency is `1 / (physics_dt * decimation)`. An omitted decimation defaults to one when deriving a rate. The screen accepts positive physics steps up to 0.05 seconds and tolerates a rate difference up to 5% of the larger rate. These screening thresholds do not establish physical stability.
+
+MJCF hinge and ball ranges use [MuJoCo's compiler angle](https://mujoco.readthedocs.io/en/stable/XMLreference.html#compiler) and default to degrees. The check resolves [joint defaults](https://mujoco.readthedocs.io/en/stable/modeling.html#default-settings) and converts angular bounds to radians. Slide ranges keep their original units. A scalar actuator gain applies to all named joints. A list needs one value per joint, and a dictionary must identify the joints by name.
+
+For policies with several outputs, name the actor output `action` or `actions` so a separate value estimate cannot be mistaken for the command. Configured dimensions require static final tensor dimensions. The CLI checks sibling external weight files. A browser with only the model bytes reports incomplete coverage for external references.
+
+`sim_check_sha256` keeps the original summary and filename scope. Compare `evidence_sha256` when exact inputs matter. The evidence binds the summary, UTF-8 configuration text without a byte order mark, the requested deployment rate and the inspected model and weight hashes. With `--fail-on-issues`, failed checks return 1. Unreadable or unsupported syntax returns 2.
+
+### Compare subsystem logs with a whole-system run
+
+```sh
+wflux runtime-audit whole.jsonl --subsystem controller.jsonl --urdf arm.urdf --json --fail-on-issues --out runtime.json
+```
+
+RT05 compares shared command, speed, action and state signals within each episode. It pairs timestamps within 50 ms inclusive. Use integer `timestamp_ns` or `log_time_ns` to preserve nanosecond precision. If a shared clock is unavailable, it looks for matching `frame_index` or `seq` values. Episode order is a fallback only when both logs have no alignment keys.
+
+Each sample participates at most once. The matcher keeps the largest possible number of ordered pairs. Among ties it favors smaller time differences from the last pair backwards, then earlier samples in clock and source-row order. This can differ from a [nearest as-of join](https://pandas.pydata.org/docs/reference/api/pandas.merge_asof.html), which allows several rows to match the same sample.
+
+Check `subsystem.compared_signals`, `signal_max_delta`, `examples` and the uncompared tick counts before interpreting a result. Each tick contributes its largest shared-signal Euclidean distance to the summary. Verify units and joint order before comparing runs. A zero delta means equal measured values. A null delta means no valid comparison.
+
+With `--fail-on-issues`, an unreadable input returns 2. A corrupt record, a scan cut short at the row limit, an unusable subsystem comparison or an error finding returns 1. Different sampling rates can leave unmatched ticks with `PARTIAL` coverage. Timing-header limits on otherwise decoded MCAPs and uncorroborated timing or counter gaps are warnings. A gap alone cannot identify a transport failure.
+
+### Audit chunk boundaries and timing
+
+```sh
+wflux chunk-audit ./rollout.parquet --chunk-size 16 --control-hz 30 --max-inference-ms 40 --max-gap-ms 55 --fail-on-issues --json
+```
+
+The inference and recording limits each default to 1.5 control periods. A fast inference can coincide with a dropped recording interval. `inference_overrun_count` and `frame_gap_count` report each signal. `stall_count` counts a frame once even if both limits were exceeded, and `timing_observation_count` supplies its denominator. A slow inference alone does not establish that an asynchronous controller ran out of queued actions. See [LeRobot real-time chunking](https://huggingface.co/docs/lerobot/rtc).
+
+The v2 summary reports episode-local steps, zero-based decoded input positions and source shards. Repeated command windows include observed state travel and duration when timestamps are available. Missing boundaries or incomplete timing cannot yield `PASS`. Invalid actions, broken indices and clock reversals appear under `integrity_issues`. The summary digest covers thresholds and aggregate results. Keep `input_raw_sha256` alongside it to identify the recording.
+
+For nanosecond clocks, provide integer `timestamp_ns` or `log_time_ns`. The CLI subtracts timestamps before converting the interval to milliseconds. Read `max_frame_interval_ns` and individual `frame_gap_ns` entries for exact nanosecond values. The browser reports a precision issue when integer timestamps exceed its safe range. Use the CLI for those recordings. Row positions are never used to invent elapsed time.
+
+## Connect an MCP client
+
+Configure a trusted client to start the installed `wflux` executable with the single argument `mcp` over stdio. This command waits for a client. It can read local files accessible to your account. Review what your client sends to its service.
+
+Use `wflux quickstart --mcp` to preview a client configuration or `wflux quickstart --write-mcp-config .mcp.json` to save it. The generated snippet uses `uvx` and the published package. To use this source, set `command` to the installed executable path and `args` to `["mcp"]` instead.
+
+The stdio server supports [modern discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) and earlier `initialize` clients. Each tool publishes a closed input schema. Pass JSON booleans such as `false` for `ignore_non_kinematic`. An unknown option or a quoted boolean returns a tool error before the audit runs.
+
+Object results include `structuredContent` and matching JSON text. `isError: false` means the tool ran. Check the report's verdict, evaluated count and coverage before acting on its findings. The server reads local files and ignores inherited GitHub Actions output paths.
+
+Stdio accepts up to 16 MiB per line and eight outstanding CLI requests sharing a 16 MiB input limit. CLI work runs serially. Cancellation skips queued calls and suppresses replies from active calls, though a running decoder can still finish. Use the CLI directly for reports above the 4 MiB text limit.
+
+## Reproduce the checks
+
+These optional experiments use synthetic controls. Their counts describe the included fixtures. Use a fresh Python 3.12 environment and install this source from the directory containing this README. Run the commands from that directory. The `examples/` files ship in this revision's source archive, separate from the installed CLI wheel.
+
+* For **MCAP and datasets**, follow `examples/mcap-interop.md` and `examples/curation.md` for the writers, reference tools, seeds and known misses.
+* For **MCP**, install `mcp==2.4.0` and run `python examples/mcp_interop.py` for discovery, error recovery and concurrent calls against the Python SDK.
+* To check **comparability**, run `python examples/verify_comparison.py` for 51 synthetic pairs including 50 release decisions. With `evo==1.38.3`, add `--evo` for [timestamp matching](https://github.com/MichaelGrupp/evo/blob/master/evo/core/sync.py) within 10 ms. This measures clock overlap only. The shared-check threshold is a WorldFlux convention.
+* For **simulation settings**, run `python examples/verify_sim_contract.py` against a two-axis 50 Hz target. Of 194 synthetic cases, 34 should pass and 160 should fail or reject unsupported syntax. Initial checks missed an unnamed URDF joint and an inverted inherited MJCF range. Both are regression cases. With PyYAML installed, add `--reference` for independent parsing.
+* For **runtime alignment**, install `pandas==3.1.2` and run `python examples/verify_alignment.py` for six nearest-join examples, 3,000 seeded small cases checked against exhaustive ordered matching and a 100,000-row duplicate-clock case. Its memory measurement excludes file decoding.
+* The optional **website checks** such as the browser comparison and `examples/verify_questionnaire.py` require the website source in a full project checkout. The standalone Python package omits that source.
+
+### Reproduce the filtering comparison
+
+Run `python examples/verify_redaction.py` for synthetic text and nested telemetry checks. To compare selected recognizers, install `presidio-analyzer==2.2.366` and `presidio-anonymizer==2.2.366` in an isolated Python 3.12 environment and add `--presidio`. The comparison uses the bundled domain suffix snapshot, CPU and five recognizers for email, phone, US SSN, IP addresses and payment cards. It uses no language model. Results apply only to these recognizers and this sample. See [Presidio's recognizers](https://github.com/microsoft/presidio/tree/main/presidio-analyzer/presidio_analyzer/predefined_recognizers) and [OpenTelemetry attribute filtering](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/redactionprocessor).
+
+The first held-out URL and phone set matched 21 of 25 masked lines exactly. The four misses involved a URL path, an encoded email, a telephone URI extension and a slash-separated phone number. Regression tests cover these. A separate, subsequent sample yielded the following results, requiring an exact match for surrounding text.
+
+| Synthetic controls | Local text filter | Presidio subset |
+| --- | ---: | ---: |
+| Sensitive lines masked exactly | 26/26 | 12/26 |
+| Benign lines preserved exactly | 35/37 | 34/37 |
+
+The initial filter missed a doubly encoded email. The revision recognizes quoted mailboxes and sensitive field names while retaining the original text outside the match. It still masked a signed decimal and an IPv6-like status token. An earlier control also showed that a numeric identifier with a valid payment-card checksum can be masked. The separate telemetry-only projection retained measurements and excluded all planted metadata in 65 structured checks.
+
+The same command also scores a frozen set of URL-encoded synthetic addresses in `examples/encoded-mail-holdout.json`. Matches on the 104 sensitive lines rose from 5 to 104, and all 40 benign controls stayed intact. The five unmodified Presidio recognizers matched 0 of those 104 lines exactly and left all 40 controls unchanged. This comparison tests raw encoded metadata with artificial domains such as `.invalid`. The reference setup has no URL-decoding stage. A partial mask receives no credit.
+
+All 64 separate cases in `examples/encoded-mail-regressions.json` now match, including combining marks, nested URL delimiters and malformed adjacent escapes. These were written after inspecting the previous filter. Decoding is bounded to eight passes. Unrecognized formats and ambiguous punctuation can still lead to missed or excessive masking. Inspect the result before sharing it.
+
+## More help
+
+Use `wflux --help` for the full command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools. The CLI is distributed under Apache-2.0.

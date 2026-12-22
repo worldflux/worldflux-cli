@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Lint with ruff
+        run: uvx 'ruff>=0.11,<1' check src tests
+      - name: Run pytest
+        run: uv run --python ${{ matrix.python-version }} --with-editable . --with 'pytest>=8,<10' --with 'PyYAML>=6,<7' --extra all pytest tests -q
+      - name: Build wheel and sdist (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: uv build --out-dir dist
+      - name: Upload dist artifact
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldflux-cli-dist
+          path: dist/*

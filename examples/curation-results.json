@@ -1,0 +1,117 @@
+{
+  "schema": "worldflux.curation.synthetic.v1",
+  "environment": {
+    "python": "3.12.15",
+    "kinema": "0.2.1",
+    "pyarrow": "27.0.0",
+    "numpy": "2.5.5",
+    "video_decode": false
+  },
+  "cohorts": {
+    "0": [
+      1018609607,
+      823532514,
+      328371988,
+      770092906,
+      74314496,
+      1256878111,
+      849741163,
+      1110648324,
+      1017121059,
+      1104684094
+    ],
+    "1": [
+      1301680184,
+      487806913,
+      983576711,
+      1962785289,
+      475151274,
+      2100730228,
+      1097583665,
+      1731067559,
+      649296698,
+      768895874
+    ]
+  },
+  "runs": [
+    {
+      "commit": "b768dd6",
+      "cohort": 0,
+      "role": "first unseen seeds",
+      "writers": {
+        "kinema": {
+          "controls": 50,
+          "blocked_controls": 28,
+          "reviewed_controls": 1,
+          "injections": 150,
+          "matched_injections": 140,
+          "exceptions_by_case": {
+            "clean": 7,
+            "clean-camera": 7,
+            "clean-velocity": 8,
+            "clean-action-only": 7,
+            "f32-naive-episode-stats": 10
+          }
+        },
+        "arrow": {
+          "controls": 80,
+          "blocked_controls": 0,
+          "reviewed_controls": 0,
+          "injections": 180,
+          "matched_injections": 180,
+          "exceptions_by_case": {}
+        }
+      }
+    },
+    {
+      "commit": "e13a2e8",
+      "cohort": 0,
+      "role": "replay after correction",
+      "writers": {
+        "kinema": {
+          "controls": 50,
+          "blocked_controls": 0,
+          "reviewed_controls": 0,
+          "injections": 150,
+          "matched_injections": 140,
+          "exceptions_by_case": {
+            "f32-naive-episode-stats": 10
+          }
+        },
+        "arrow": {
+          "controls": 80,
+          "blocked_controls": 0,
+          "reviewed_controls": 0,
+          "injections": 180,
+          "matched_injections": 180,
+          "exceptions_by_case": {}
+        }
+      }
+    },
+    {
+      "commit": "e13a2e8",
+      "cohort": 1,
+      "role": "second unseen seeds",
+      "writers": {
+        "kinema": {
+          "controls": 50,
+          "blocked_controls": 0,
+          "reviewed_controls": 0,
+          "injections": 150,
+          "matched_injections": 140,
+          "exceptions_by_case": {
+            "f32-naive-episode-stats": 10
+          }
+        },
+        "arrow": {
+          "controls": 80,
+          "blocked_controls": 0,
+          "reviewed_controls": 0,
+          "injections": 180,
+          "matched_injections": 180,
+          "exceptions_by_case": {}
+        }
+      }
+    }
+  ]
+}

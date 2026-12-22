@@ -1,0 +1,386 @@
+[
+  {
+    "name": "literal-mailbox-06",
+    "source": "actor=pilot!run@route.test; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "url-context-04",
+    "source": "https://example.invalid/run#pilot3%2540qa%252etest:status=ready",
+    "expected": "https://example.invalid/run#[REDACTED_PII]:status=ready",
+    "kind": "url-context"
+  },
+  {
+    "name": "fullwidth-05",
+    "source": "from: trace.run%eF%bc%A0crew%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "control-06",
+    "source": "group=rollout&k=9#sample",
+    "expected": "group=rollout&k=9#sample",
+    "kind": "control"
+  },
+  {
+    "name": "url-context-07",
+    "source": "https%3A%2F%2Fexample.invalid%2Fnotes%23pilot6%2540qa%252etest%3Fid%3D2",
+    "expected": "https%3A%2F%2Fexample.invalid%2Fnotes%23[REDACTED_PII]%3Fid%3D2",
+    "kind": "url-context"
+  },
+  {
+    "name": "independent-octets-04",
+    "source": "qa-person=%25%32%35%25%33%37%25%36%31%25%32%35%25%33%33%25%33%31%25%32%35%25%33%34%25%33%30%25%32%35%25%33%36%25%34%36%25%32%35%25%33%37%25%33%30%25%32%35%25%33%37%25%33%33%25%32%35%25%33%32%25%36%34%25%32%35%25%33%36%25%33%31%25%32%35%25%33%32%25%36%35%25%32%35%25%33%37%25%33%34%25%32%35%25%33%36%25%33%35%25%32%35%25%33%37%25%33%33%25%32%35%25%33%37%25%33%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "control-15",
+    "source": "unit%40node%2E1; to=42",
+    "expected": "unit%40node%2E1; to=42",
+    "kind": "control"
+  },
+  {
+    "name": "fullwidth-06",
+    "source": "from: unit%Ef%bc%A0crew%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "independent-octets-08",
+    "source": "qa-person=%25%32%35%25%33%37%25%33%30%25%32%35%25%33%37%25%33%32%25%32%35%25%33%36%25%36%36%25%32%35%25%33%37%25%33%34%25%32%35%25%33%36%25%36%36%25%32%35%25%33%35%25%33%37%25%32%35%25%33%34%25%33%30%25%32%35%25%33%36%25%33%31%25%32%35%25%33%37%25%33%38%25%32%35%25%33%36%25%33%35%25%32%35%25%33%37%25%33%33%25%32%35%25%33%32%25%34%35%25%32%35%25%33%36%25%33%39%25%32%35%25%33%36%25%36%35%25%32%35%25%33%37%25%33%36%25%32%35%25%33%36%25%33%31%25%32%35%25%33%36%25%36%33%25%32%35%25%33%36%25%33%39%25%32%35%25%33%36%25%33%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "combining-06",
+    "source": "note «%252525CE%252525BC%252525CC%25252581%25252540%252525CE%252525BB.test»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "control-02",
+    "source": "set_value%25%32%65dev",
+    "expected": "set_value%25%32%65dev",
+    "kind": "control"
+  },
+  {
+    "name": "combining-04",
+    "source": "note «trace%2540a%25CC%2582gile.invalid»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "combining-08",
+    "source": "note «%2525E0%2525A4%2525B0%2525E0%2525A4%2525BF%2525E0%2525A4%252597%252540unit.test»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "fullwidth-01",
+    "source": "from: sample%eF%bc%A0stage%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "combining-02",
+    "source": "note «qa@unité.invalid»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "literal-mailbox-08",
+    "source": "actor=probe#dry@zone.invalid; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "control-07",
+    "source": "user: nobody @ example.test",
+    "expected": "user: nobody @ example.test",
+    "kind": "control"
+  },
+  {
+    "name": "fullwidth-03",
+    "source": "from: unit%eF%bc%A0demo%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "literal-mailbox-04",
+    "source": "actor=o'qa@ops.test; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "control-09",
+    "source": "MIXED %eF%BC%A0 %Ef%BC%a0 missing",
+    "expected": "MIXED %eF%BC%A0 %Ef%BC%a0 missing",
+    "kind": "control"
+  },
+  {
+    "name": "independent-octets-10",
+    "source": "qa-person=%25%32%35%25%33%35%25%33%32%25%32%35%25%33%33%25%33%32%25%32%35%25%33%32%25%34%35%25%32%35%25%33%36%25%33%34%25%32%35%25%33%34%25%33%30%25%32%35%25%33%36%25%33%34%25%32%35%25%33%36%25%33%35%25%32%35%25%33%36%25%36%34%25%32%35%25%33%36%25%34%36%25%32%35%25%33%32%25%34%35%25%32%35%25%33%37%25%33%30%25%32%35%25%33%36%25%36%33%25%32%35%25%33%37%25%33%35%25%32%35%25%33%37%25%33%33%25%32%35%25%33%32%25%36%35%25%32%35%25%33%37%25%33%34%25%32%35%25%33%36%25%33%35%25%32%35%25%33%37%25%33%33%25%32%35%25%33%37%25%33%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "control-12",
+    "source": "state_%2523idle%2526quality%253DOK",
+    "expected": "state_%2523idle%2526quality%253DOK",
+    "kind": "control"
+  },
+  {
+    "name": "control-13",
+    "source": "bad=%EF%BC%GGowner.unknown",
+    "expected": "bad=%EF%BC%GGowner.unknown",
+    "kind": "control"
+  },
+  {
+    "name": "malformed-neighbor-06",
+    "source": "v=%ZZZZ [robot%2540lab%252etest] %F0 result: OK",
+    "expected": "v=%ZZZZ [[REDACTED_PII]] %F0 result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "malformed-neighbor-04",
+    "source": "v=%C3%28 [robot%2540lab%252etest] %CC result: OK",
+    "expected": "v=%C3%28 [[REDACTED_PII]] %CC result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "control-01",
+    "source": "asset%25%34%30zone",
+    "expected": "asset%25%34%30zone",
+    "kind": "control"
+  },
+  {
+    "name": "malformed-neighbor-08",
+    "source": "v=%254 [robot%2540lab%252etest] %40 result: OK",
+    "expected": "v=%254 [[REDACTED_PII]] %40 result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "control-03",
+    "source": "meta%2526gain%253D5%2525",
+    "expected": "meta%2526gain%253D5%2525",
+    "kind": "control"
+  },
+  {
+    "name": "control-08",
+    "source": "time=2026-12-21T09:03:11Z",
+    "expected": "time=2026-12-21T09:03:11Z",
+    "kind": "control"
+  },
+  {
+    "name": "independent-octets-09",
+    "source": "qa-person=%25%37%38%25%34%30%25%37%31%25%36%31%25%32%45%25%37%34%25%36%35%25%37%33%25%37%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "fullwidth-02",
+    "source": "from: trace.run%Ef%bc%A0stage%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "url-context-05",
+    "source": "https://example.invalid/?fmt=json&pilot4%2540qa%252etest=y&v=8",
+    "expected": "https://example.invalid/?fmt=json&[REDACTED_PII]=y&v=8",
+    "kind": "url-context"
+  },
+  {
+    "name": "malformed-neighbor-02",
+    "source": "v=%GZ [robot%2540lab%252etest] % result: OK",
+    "expected": "v=%GZ [[REDACTED_PII]] % result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "control-10",
+    "source": "version = 1.28.0 / span=0.70 m",
+    "expected": "version = 1.28.0 / span=0.70 m",
+    "kind": "control"
+  },
+  {
+    "name": "url-context-08",
+    "source": "https%253A%252F%252Fexample.invalid%252F%253Fk%253D3%2526pilot7%2540qa%252etest%253Dyes",
+    "expected": "https%253A%252F%252Fexample.invalid%252F%253Fk%253D3%2526[REDACTED_PII]%253Dyes",
+    "kind": "url-context"
+  },
+  {
+    "name": "url-context-02",
+    "source": "https://example.invalid/?x=2&pilot1%2540qa%252etest=allow",
+    "expected": "https://example.invalid/?x=2&[REDACTED_PII]=allow",
+    "kind": "url-context"
+  },
+  {
+    "name": "control-11",
+    "source": "70%+Δ; ratio%25%32%35",
+    "expected": "70%+Δ; ratio%25%32%35",
+    "kind": "control"
+  },
+  {
+    "name": "independent-octets-03",
+    "source": "qa-person=%25%35%30%25%36%63%25%36%31%25%36%45%25%32%65%25%34%32%25%34%30%25%36%34%25%37%32%25%37%39%25%32%45%25%36%35%25%37%38%25%36%31%25%36%44%25%37%30%25%36%43%25%36%35; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "combining-05",
+    "source": "note «%2525E3%252581%25258B%2525E3%252582%252599%2525E3%252581%252584%2525E3%252581%2525A8%2525E3%252582%252599%252540lab.invalid»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "malformed-neighbor-01",
+    "source": "v=%A [robot%2540lab%252etest] %zz result: OK",
+    "expected": "v=%A [[REDACTED_PII]] %zz result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "malformed-neighbor-05",
+    "source": "v=⚙ [robot%2540lab%252etest] Δ result: OK",
+    "expected": "v=⚙ [[REDACTED_PII]] Δ result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "combining-01",
+    "source": "note «équip@lane.test»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "control-05",
+    "source": "test%2525example.invalid",
+    "expected": "test%2525example.invalid",
+    "kind": "control"
+  },
+  {
+    "name": "url-context-03",
+    "source": "https://example.invalid/n?stage=home#pilot2%2540qa%252etest",
+    "expected": "https://example.invalid/n?stage=home#[REDACTED_PII]",
+    "kind": "url-context"
+  },
+  {
+    "name": "literal-mailbox-07",
+    "source": "actor=sensor&lab@unit.example; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "malformed-neighbor-07",
+    "source": "v=%252G [robot%2540lab%252etest] %% result: OK",
+    "expected": "v=%252G [[REDACTED_PII]] %% result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "url-context-01",
+    "source": "https://example.invalid/notes#pilot0%2540qa%252etest?state=ok",
+    "expected": "https://example.invalid/notes#[REDACTED_PII]?state=ok",
+    "kind": "url-context"
+  },
+  {
+    "name": "independent-octets-01",
+    "source": "qa-person=%25%34%43%25%36%31%25%36%64%25%37%30%25%32%45%25%35%31%25%33%37%25%34%30%25%37%35%25%36%45%25%36%39%25%37%34%25%32%65%25%36%39%25%36%65%25%37%36%25%36%31%25%36%63%25%36%39%25%36%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "literal-mailbox-02",
+    "source": "actor=unit#4@sample.invalid; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "control-04",
+    "source": "0.6%25 CPU %3C 10.2%25",
+    "expected": "0.6%25 CPU %3C 10.2%25",
+    "kind": "control"
+  },
+  {
+    "name": "combining-07",
+    "source": "note «%25E0%25A4%25AE%25E0%25A4%25BE%25E0%25A4%25AA%25E0%25A4%2595%2540fixture.invalid»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "control-14",
+    "source": "queue%2Fdev%40localhost",
+    "expected": "queue%2Fdev%40localhost",
+    "kind": "control"
+  },
+  {
+    "name": "malformed-neighbor-03",
+    "source": "v=%ff [robot%2540lab%252etest] %fe result: OK",
+    "expected": "v=%ff [[REDACTED_PII]] %fe result: OK",
+    "kind": "malformed-neighbor"
+  },
+  {
+    "name": "literal-mailbox-03",
+    "source": "actor=A+B@sample.invalid; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "url-context-06",
+    "source": "https://example.invalid/notes%23pilot5%2540qa%252etest%3Fid%3D2",
+    "expected": "https://example.invalid/notes%23[REDACTED_PII]%3Fid%3D2",
+    "kind": "url-context"
+  },
+  {
+    "name": "fullwidth-04",
+    "source": "from: sample%Ef%bc%A0demo%2etest end",
+    "expected": "from: [REDACTED_PII] end",
+    "kind": "fullwidth"
+  },
+  {
+    "name": "independent-octets-02",
+    "source": "qa-person=%25%32%35%25%33%35%25%33%33%25%32%35%25%33%37%25%33%34%25%32%35%25%33%36%25%33%31%25%32%35%25%33%36%25%33%37%25%32%35%25%33%36%25%33%35%25%32%35%25%33%32%25%36%34%25%32%35%25%33%33%25%33%37%25%32%35%25%33%34%25%33%30%25%32%35%25%33%37%25%33%33%25%32%35%25%33%36%25%33%31%25%32%35%25%33%36%25%34%34%25%32%35%25%33%37%25%33%30%25%32%35%25%33%36%25%36%33%25%32%35%25%33%36%25%33%35%25%32%35%25%33%32%25%34%35%25%32%35%25%33%35%25%33%34%25%32%35%25%33%34%25%33%35%25%32%35%25%33%35%25%33%33%25%32%35%25%33%35%25%33%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "combining-03",
+    "source": "note «de%252525CC%25252588mo%25252540lab.test»; rev=4",
+    "expected": "note «[REDACTED_PII]»; rev=4",
+    "kind": "combining"
+  },
+  {
+    "name": "literal-mailbox-01",
+    "source": "actor=marker&probe@zone.test; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "independent-octets-05",
+    "source": "qa-person=%25%35%35%25%36%45%25%36%39%25%37%34%25%32%65%25%35%34%25%36%35%25%37%33%25%37%34%25%34%30%25%36%34%25%36%35%25%36%64%25%36%66%25%32%45%25%36%39%25%36%45%25%37%36%25%36%31%25%36%43%25%36%39%25%36%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "independent-octets-06",
+    "source": "qa-person=%25%32%35%25%33%35%25%33%31%25%32%35%25%33%33%25%33%31%25%32%35%25%33%33%25%33%37%25%32%35%25%33%34%25%33%31%25%32%35%25%33%34%25%33%30%25%32%35%25%33%35%25%33%31%25%32%35%25%33%34%25%33%31%25%32%35%25%33%32%25%34%35%25%32%35%25%33%37%25%33%34%25%32%35%25%33%36%25%33%35%25%32%35%25%33%37%25%33%33%25%32%35%25%33%37%25%33%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "independent-octets-07",
+    "source": "qa-person=%25%34%31%25%36%63%25%36%39%25%36%31%25%37%33%25%32%62%25%36%34%25%37%32%25%37%39%25%34%30%25%37%32%25%36%46%25%37%34%25%32%65%25%37%34%25%36%35%25%37%33%25%37%34; status=offline",
+    "expected": "qa-person=[REDACTED_PII]; status=offline",
+    "kind": "independent-octets"
+  },
+  {
+    "name": "literal-mailbox-05",
+    "source": "actor=A%test@sample.invalid; id=37",
+    "expected": "actor=[REDACTED_PII]; id=37",
+    "kind": "literal-mailbox"
+  },
+  {
+    "name": "control-16",
+    "source": "π=3.14159; température=−1.5",
+    "expected": "π=3.14159; température=−1.5",
+    "kind": "control"
+  }
+]
