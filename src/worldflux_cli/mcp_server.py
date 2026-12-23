@@ -219,7 +219,7 @@ MCP_RESOURCES: tuple[dict[str, str], ...] = (
 
 def build_mcp_config_snippet(command: str = "uvx", args: Sequence[str] | None = None) -> dict[str, Any]:
     """Return a copy-pasteable .mcp.json snippet for Claude Code, Cursor, Codex, and Antigravity."""
-    resolved_args = list(args) if args is not None else ["--from", "worldflux-cli", "wflux", "mcp"]
+    resolved_args = list(args) if args is not None else ["--from", "worldflux-cli", "wflux", "mcp", "--root", "."]
     return {
         "mcpServers": {
             "worldflux": {
@@ -655,6 +655,10 @@ def serve_mcp_stdio(
     allowed_root: Path | None = None,
 ) -> int:
     """Serve requests until EOF. Serialize CLI work, keeping control messages responsive."""
+    if allowed_root is None:
+        sys.stderr.write(
+            "wflux mcp warning: --root not set; pass --root DIR to confine file access.\n"
+        )
     if allowed_root is not None and tool_executor is _execute_tool:
         def _scoped_executor(
             name: str, arguments: dict[str, Any]

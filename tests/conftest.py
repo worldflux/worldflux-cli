@@ -8,6 +8,18 @@ import pytest
 _MONOREPO_ROOT = Path(__file__).resolve().parents[2]
 _HAS_MONOREPO_ASSETS = (_MONOREPO_ROOT / "landing-page" / "app" / "audit" / "mcap-browser-parser.ts").is_file()
 
+collect_ignore: list[str] = []
+if not _HAS_MONOREPO_ASSETS:
+    collect_ignore.extend([
+        "test_action_execution.py",
+        "test_adversarial_tri_round3.py",
+        "test_adversarial_tri_round4.py",
+        "test_adversarial_tri_round5.py",
+        "test_ci_workflow_templates.py",
+        "test_contact_explanations.py",
+        "test_mcap_integrity.py",
+    ])
+
 _MONOREPO_ONLY_TESTS = frozenset({
     "test_recording_formats_and_browser_share_chunk_evidence",
     "test_triage_digest_matches_browser_with_static_joints_and_clock_reset",
@@ -20,6 +32,7 @@ _MONOREPO_ONLY_TESTS = frozenset({
     "test_pstack_round14_security_hardening",
     "test_pstack_round15_cli_browser_parity_fixes",
     "test_wflux_agent_manifest_json_and_skill_files",
+    "test_action_yml_supports_offline_and_wheelhouse_dir",
 })
 
 

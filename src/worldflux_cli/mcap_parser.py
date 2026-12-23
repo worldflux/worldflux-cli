@@ -45,10 +45,30 @@ ROSBAG1_MAGIC = b"#ROSBAG V2.0\n"
 
 MAX_CHUNK_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_RAW_INPUT_BYTES = 512 * 1024 * 1024
 MAX_CHUNK_DEPTH = 1
 MAX_FRAMES = 250_000
 MAX_MCAP_TIMING_MESSAGES = MAX_FRAMES * 4
 MAX_PARQUET_ROWS = MAX_FRAMES
+
+
+def read_bounded_input_bytes(path: Path, max_bytes: int | None = None) -> bytes:
+    """Reject oversized files before loading bytes into memory to prevent CI runner OOM.
+
+    Evaluation order:
+    1. Raw file size guard (`MAX_RAW_INPUT_BYTES`, 512 MiB default) via `stat().st_size`
+       before calling `read_bytes()`.
+    2. Decompressed volume guard (`MAX_TOTAL_UNCOMPRESSED_BYTES`, 256 MiB default;
+       `MAX_CHUNK_BYTES`, 64 MiB/chunk) inside MCAP/DB3/Parquet decoders.
+    """
+    limit = MAX_RAW_INPUT_BYTES if max_bytes is None else max_bytes
+    file_size = path.stat().st_size
+    if file_size > limit:
+        raise ValueError(
+            f"Input file size ({file_size} bytes) exceeds {limit} byte in-memory safety limit. "
+            "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux."
+        )
+    return path.read_bytes()
 
 NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
     {
@@ -1433,7 +1453,8 @@ def _walk_mcap_records(
             if uncompressed_size > MAX_CHUNK_BYTES or uncompressed_size > rem_budget:
                 raise ValueError(
                     "MCAP chunk header uncompressed_size exceeds 64 MiB/chunk or 256 MiB total quota. "
-                    "Pre-filter large recordings with `mcap filter` (topic/time window) or skip camera/TF payloads with `--ignore-non-kinematic`."
+                    "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux; "
+                    "`--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression."
                 )
             chunk_bytes = bytes(payload[rec_start : rec_start + rec_len])
             inflated = _decompress_chunk(compression, chunk_bytes, max_bytes=min(MAX_CHUNK_BYTES, rem_budget))
@@ -1445,7 +1466,8 @@ def _walk_mcap_records(
             if state["total_inflated"] > MAX_TOTAL_UNCOMPRESSED_BYTES:
                 raise ValueError(
                     "MCAP total uncompressed volume exceeds 256 MiB safety limit. "
-                    "Pre-filter large recordings with `mcap filter` (topic/time window) or skip camera/TF payloads with `--ignore-non-kinematic`."
+                    "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux; "
+                    "`--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression."
                 )
             integrity.begin_chunk(inflated)
             _walk_mcap_records(

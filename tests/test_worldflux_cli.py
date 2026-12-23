@@ -4940,7 +4940,7 @@ def test_ci_gate_cli_symmetry_and_github_action_yml(tmp_path: Path, monkeypatch,
     action_yml = REPO_ROOT / "integrations" / "github-safety-action" / "action.yml"
     yml_text = action_yml.read_text(encoding="utf-8")
     assert "worldflux test --suite" not in yml_text
-    assert "worldflux-cli>=2.6.0" in yml_text
+    assert "worldflux-cli>=2.6.1" in yml_text
     for expected_key in (
         "branding:",
         "mode:",

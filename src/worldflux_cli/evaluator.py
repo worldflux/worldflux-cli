@@ -16,7 +16,7 @@ import tempfile
 from typing import Any, Sequence
 
 from .comparison import Clock, IDENTITY_FIELDS, RecordingContext, gate_overlap, summarize_clock, timestamp
-from .mcap_parser import ParsedContainer, parse_container_bytes
+from .mcap_parser import ParsedContainer, parse_container_bytes, read_bounded_input_bytes
 from .redaction import scrub_text, sensitive_category, telemetry_only
 
 PERTURBATIONS: tuple[str, ...] = ("blind-corner", "wet-floor", "sun-glare", "stale-lag")
@@ -1759,7 +1759,7 @@ def audit_file(
         raise FileNotFoundError(f"Input file not found: {resolved}")
     rep = audit_bytes(
         resolved.name,
-        resolved.read_bytes(),
+        read_bounded_input_bytes(resolved),
         policy=policy,
         allow_non_kinematic_topics=allow_non_kinematic_topics,
     )
@@ -2228,17 +2228,29 @@ _REPRO_SAMPLE_KEYS: frozenset[str] = frozenset({
 
 
 def _validate_repro_sample_row(row: dict[str, Any]) -> None:
-    """Enforce allowlisted keys and strictly numeric/boolean scalar values on repro samples."""
+    """Enforce allowlisted keys and strictly numeric/boolean finite scalar values on repro samples."""
     if not set(row).issubset(_REPRO_SAMPLE_KEYS):
         raise ValueError("Repro slice sample contains disallowed non-allowlisted keys.")
     for key in ("sec", "tick", "clearance_m", "speed_mps"):
         val = row.get(key)
-        if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))):
-            raise ValueError(f"Repro slice field '{key}' must be numeric or null, got {type(val).__name__}.")
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"Repro slice field '{key}' must be numeric or null, got {type(val).__name__}.")
+            if not math.isfinite(val):
+                raise ValueError(f"Repro slice field '{key}' must be finite, got {val!r}.")
+    clearance = row.get("clearance_m")
+    if clearance is not None and clearance < 0:
+        raise ValueError(f"Repro slice field 'clearance_m' must be non-negative, got {clearance!r}.")
+    sec = row.get("sec")
+    if sec is not None and sec < 0:
+        raise ValueError(f"Repro slice field 'sec' must be non-negative, got {sec!r}.")
     for key in ("glare", "collision"):
         val = row.get(key)
-        if val is not None and not isinstance(val, (bool, int, float)):
-            raise ValueError(f"Repro slice field '{key}' must be boolean, numeric, or null, got {type(val).__name__}.")
+        if val is not None:
+            if not isinstance(val, (bool, int, float)):
+                raise ValueError(f"Repro slice field '{key}' must be boolean, numeric, or null, got {type(val).__name__}.")
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"Repro slice field '{key}' must be finite, got {val!r}.")
 
 
 def _sanitize_repro_topic(topic: str) -> str:
@@ -2525,7 +2537,7 @@ def _sanitize_file(src: Path, dst: Path, strict: bool) -> SanitizeReport:
         raise ValueError(f"Sanitize writes normalized JSON/JSONL telemetry; unsupported output extension: {dst.suffix}")
     if dst.exists() and src.samefile(dst):
         raise ValueError("Sanitize output would replace the source. Choose another file.")
-    container = parse_container_bytes(src.read_bytes())
+    container = parse_container_bytes(read_bounded_input_bytes(src))
     frames = container.clean_frames
     non_finite = container.non_finite_value_count + sum(_count_nonfinite_values(row) for row in frames)
     truncated = any("truncated" in warning.lower() for warning in container.warnings)

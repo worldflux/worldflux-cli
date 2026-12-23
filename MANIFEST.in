@@ -6,6 +6,7 @@ include examples/encoded-mail-holdout.json
 include examples/encoded-mail-regressions.json
 include examples/input-contract-vectors.json
 include examples/mcap-interop.md
+include examples/mcap_interop.mjs
 include examples/mcap_interop.py
 include examples/mcp_interop.py
 include examples/verify_alignment.py

@@ -42,7 +42,12 @@ from .evaluator import (
     load_sidecar_metadata,
     sanitize_file,
 )
-from .mcap_parser import parse_container_bytes, parquet_cut_splits_episode, parquet_total_rows
+from .mcap_parser import (
+    parse_container_bytes,
+    parquet_cut_splits_episode,
+    parquet_total_rows,
+    read_bounded_input_bytes,
+)
 from .mcp_server import SUPPORTED_PROTOCOL_VERSIONS, build_mcp_config_snippet, serve_mcp_stdio
 from .onnx_inspector import inspect_onnx_file
 from .rfc3161 import parse_and_verify_timestamp_response, request_timestamp_token
@@ -327,8 +332,7 @@ def _cmd_inspect_onnx(args: argparse.Namespace) -> int:
     report = inspect_onnx_file(args.input, report_path=getattr(args, "json", None))
     payload = report.to_dict()
     if getattr(args, "json", None):
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
 
     if getattr(args, "format", "json") == "text":
@@ -382,7 +386,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     _guard_report_destinations(args)
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     policy = _resolve_policy(args)
 
     perturb_raw: list[str] = []
@@ -417,33 +421,28 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
     if getattr(args, "sarif", None):
         sarif_path: Path = args.sarif
-        sarif_path.parent.mkdir(parents=True, exist_ok=True)
-        sarif_path.write_text(json.dumps(render_sarif_report([report]), indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(sarif_path, json.dumps(render_sarif_report([report]), indent=2) + "\n")
         payload["sarif_path"] = str(sarif_path)
 
     if getattr(args, "junit", None):
         junit_path: Path = args.junit
-        junit_path.parent.mkdir(parents=True, exist_ok=True)
-        junit_path.write_text(render_junit_xml([report]), encoding="utf-8")
+        _atomic_write_text(junit_path, render_junit_xml([report]))
         payload["junit_path"] = str(junit_path)
 
     if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
+        _atomic_write_text(
+            args.report,
             render_html_report(report, nominal_baseline=nominal_baseline, perturbations=applied_perturbations),
-            encoding="utf-8",
         )
         payload["report_path"] = str(args.report)
 
     if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
 
     if args.export_fixes:
-        args.export_fixes.parent.mkdir(parents=True, exist_ok=True)
         content = report.hard_negatives_jsonl + ("\n" if report.hard_negatives_jsonl else "")
-        args.export_fixes.write_text(content, encoding="utf-8")
+        _atomic_write_text(args.export_fixes, content)
         payload["export_fixes"] = str(args.export_fixes)
 
     if _github_output_requested(args):
@@ -607,7 +606,13 @@ def _guard_report_destinations(args: argparse.Namespace) -> None:
         inputs.append(target)
 
 
-def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str | None = None,
+) -> None:
     """Atomically write UTF-8 text via temp file + fsync + replace; refuse directories."""
     if path.exists() and path.is_dir():
         raise IsADirectoryError(f"Destination path is a directory, expected a file path: {path}")
@@ -617,6 +622,7 @@ def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> 
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding=encoding,
+            newline=newline,
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
@@ -668,7 +674,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         baseline_rep = apply_sidecar_metadata(
             audit_with_counterfactuals(
                 base_path.name,
-                base_path.read_bytes(),
+                read_bounded_input_bytes(base_path),
                 perturb_raw,
                 policy=policy,
                 allow_non_kinematic_topics=ignore_non_kinematic,
@@ -678,7 +684,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         candidate_rep = apply_sidecar_metadata(
             audit_with_counterfactuals(
                 cand_path.name,
-                cand_path.read_bytes(),
+                read_bounded_input_bytes(cand_path),
                 perturb_raw,
                 policy=policy,
                 allow_non_kinematic_topics=ignore_non_kinematic,
@@ -797,34 +803,28 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     payload = batch.to_dict()
 
     if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(render_batch_html_report(batch), encoding="utf-8")
+        _atomic_write_text(args.report, render_batch_html_report(batch))
         payload["report_path"] = str(args.report)
 
     if args.sarif:
-        args.sarif.parent.mkdir(parents=True, exist_ok=True)
-        args.sarif.write_text(json.dumps(render_sarif_report(batch.reports), indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.sarif, json.dumps(render_sarif_report(batch.reports), indent=2) + "\n")
         payload["sarif_path"] = str(args.sarif)
 
     if args.junit:
-        args.junit.parent.mkdir(parents=True, exist_ok=True)
-        args.junit.write_text(render_junit_xml(batch.reports), encoding="utf-8")
+        _atomic_write_text(args.junit, render_junit_xml(batch.reports))
         payload["junit_path"] = str(args.junit)
 
     if getattr(args, "csv", None):
-        args.csv.parent.mkdir(parents=True, exist_ok=True)
-        args.csv.write_text(render_batch_csv(batch), encoding="utf-8")
+        _atomic_write_text(args.csv, render_batch_csv(batch))
         payload["csv_path"] = str(args.csv)
 
     if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
 
     if args.export_fixes:
-        args.export_fixes.parent.mkdir(parents=True, exist_ok=True)
         content = batch.hard_negatives_jsonl + ("\n" if batch.hard_negatives_jsonl else "")
-        args.export_fixes.write_text(content, encoding="utf-8")
+        _atomic_write_text(args.export_fixes, content)
         payload["export_fixes"] = str(args.export_fixes)
 
     if _github_output_requested(args):
@@ -1118,7 +1118,7 @@ def _cmd_harden_plan(args: argparse.Namespace) -> int:
     input_path: Path = args.input
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     policy = _resolve_policy(args)
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     nominal = audit_bytes(
@@ -1162,7 +1162,7 @@ def _cmd_harden_plan(args: argparse.Namespace) -> int:
             if code in catalog_by_code
         ]
         if getattr(args, "policy", None) is not None:
-            policy_arg = f"--policy {_safe_sh_quote(args.policy.name)}"
+            policy_arg = f"--policy {_safe_sh_quote(str(args.policy))}"
         elif POLICY_PROFILES.get(policy.name) == policy:
             policy_arg = f"--profile {_safe_sh_quote(policy.name)}"
         else:
@@ -1458,7 +1458,7 @@ def _cmd_audit_gate(args: argparse.Namespace) -> int:
     input_path: Path = args.input
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     policy = _resolve_policy(args)
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     cand_rep = audit_bytes(
@@ -1614,25 +1614,20 @@ def _cmd_audit_gate(args: argparse.Namespace) -> int:
         **({"remediation_hint": remediation_hint} if remediation_hint else {}),
     }
     if getattr(args, "sarif", None) is not None:
-        args.sarif.parent.mkdir(parents=True, exist_ok=True)
-        args.sarif.write_text(json.dumps(render_sarif_report([cand_rep]), indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.sarif, json.dumps(render_sarif_report([cand_rep]), indent=2) + "\n")
         payload["sarif_path"] = str(args.sarif)
     if getattr(args, "junit", None) is not None:
-        args.junit.parent.mkdir(parents=True, exist_ok=True)
-        args.junit.write_text(render_junit_xml([cand_rep]), encoding="utf-8")
+        _atomic_write_text(args.junit, render_junit_xml([cand_rep]))
         payload["junit_path"] = str(args.junit)
     if getattr(args, "report", None) is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(render_html_report(cand_rep, gate=payload), encoding="utf-8")
+        _atomic_write_text(args.report, render_html_report(cand_rep, gate=payload))
         payload["report_path"] = str(args.report)
     if getattr(args, "export_fixes", None) is not None:
-        args.export_fixes.parent.mkdir(parents=True, exist_ok=True)
         content = cand_rep.hard_negatives_jsonl + ("\n" if cand_rep.hard_negatives_jsonl else "")
-        args.export_fixes.write_text(content, encoding="utf-8")
+        _atomic_write_text(args.export_fixes, content)
         payload["export_fixes"] = str(args.export_fixes)
     if getattr(args, "json", None) is not None:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
     if _github_output_requested(args):
         gate_md = "\n".join(
@@ -1710,8 +1705,8 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     body_region = str(getattr(args, "body_region", "thigh_lower_leg_proxy") or "thigh_lower_leg_proxy")
     report = evaluate_substantial_modification(
-        baseline_bytes=baseline_path.read_bytes(),
-        candidate_bytes=candidate_path.read_bytes(),
+        baseline_bytes=read_bounded_input_bytes(baseline_path),
+        candidate_bytes=read_bounded_input_bytes(candidate_path),
         baseline_name=baseline_path.name,
         candidate_name=candidate_path.name,
         policy=policy,
@@ -1730,8 +1725,7 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
     )
 
     if getattr(args, "html", None):
-        args.html.parent.mkdir(parents=True, exist_ok=True)
-        args.html.write_text(render_mod_gate_html(report), encoding="utf-8")
+        _atomic_write_text(args.html, render_mod_gate_html(report))
 
     sarif_arg = getattr(args, "sarif", None)
     if sarif_arg is not None:
@@ -1766,7 +1760,7 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
                 }
             ],
         }
-        sarif_arg.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(sarif_arg, json.dumps(sarif_doc, indent=2) + "\n")
 
     junit_arg = getattr(args, "junit", None)
     if junit_arg is not None:
@@ -1787,7 +1781,10 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
                 fail_el.text = f"{g.detail} | Evidence SHA-256: {report.evidence_sha256}"
         root_el = _ET.Element("testsuites", name="WorldFlux EU 2023/1230 Mod-Gate")
         root_el.append(ts_el)
-        junit_arg.write_text('<?xml version="1.0" encoding="utf-8"?>\n' + _ET.tostring(root_el, encoding="unicode") + "\n", encoding="utf-8")
+        _atomic_write_text(
+            junit_arg,
+            '<?xml version="1.0" encoding="utf-8"?>\n' + _ET.tostring(root_el, encoding="unicode") + "\n",
+        )
 
     if args.format == "json":
         rendered = json.dumps(report.to_dict(), indent=2)
@@ -1797,8 +1794,7 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
         rendered = render_mod_gate_text(report)
 
     if getattr(args, "out", None):
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(rendered.rstrip("\n") + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, rendered.rstrip("\n") + "\n")
 
     if _github_output_requested(args):
         triggered_count = sum(1 for g in report.legal_gates if g.triggered)
@@ -2233,8 +2229,7 @@ def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
     payload = _estimate_onnx_latency(args.input, args.hardware, args.hz)
     within_budget = bool(payload["within_budget"])
     if getattr(args, "json", None):
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
     if _github_output_requested(args):
         status = "WITHIN BUDGET" if within_budget else "OVER BUDGET"
@@ -2297,8 +2292,7 @@ def _cmd_attest(args: argparse.Namespace) -> int:
     }
     stmt_json = json.dumps(stmt, indent=2) + "\n"
     if getattr(args, "out", None):
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(stmt_json, encoding="utf-8")
+        _atomic_write_text(args.out, stmt_json)
 
     if args.format == "text":
         print(
@@ -2607,8 +2601,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             "tsr_der_b64": base64.b64encode(tsr_der).decode("ascii"),
         }
     out_path = args.out or Path(f"{target}.sig.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_path, json.dumps(envelope, indent=2) + "\n")
     if args.format == "text":
         print(f"WorldFlux Signed | {target.name} | {alg} | {out_path} | SHA-256: {sha256_hex[:16]}")
     else:
@@ -3708,7 +3701,7 @@ def _load_frames_and_meta_from_path(
         finish_coverage()
         return all_frames, input_path.name, hasher.hexdigest(), integrity
 
-    raw = input_path.read_bytes()
+    raw = read_bounded_input_bytes(input_path)
     hasher.update(raw)
     parsed = parse_container_bytes(raw, allow_non_kinematic_topics=allow_non_kinematic,
                                    capture_mcap_timing=use_runtime_frames)
@@ -3858,13 +3851,11 @@ def _cmd_curate(args: argparse.Namespace) -> int:
     )
 
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8", newline="\n")
+        _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
 
     if args.export_clean is not None and not export_blocked:
         clean_jsonl = export_clean_curated_jsonl(all_frames, res["quarantine_episode_indices"])
-        args.export_clean.parent.mkdir(parents=True, exist_ok=True)
-        args.export_clean.write_text(clean_jsonl, encoding="utf-8", newline="\n")
+        _atomic_write_text(args.export_clean, clean_jsonl, newline="\n")
 
     if args.json:
         print(json.dumps(res, indent=2))
@@ -3967,8 +3958,7 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
         mcap_frame_ranges=integrity.get("mcap_frame_ranges"),
     )
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8", newline="\n")
+        _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -4076,8 +4066,7 @@ def _cmd_chunk_audit(args: argparse.Namespace) -> int:
         if res["timing_status"] in ("NOT_EVALUATED", "PARTIAL"):
             res["coverage"]["reasons"].append("incomplete_timing")
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8", newline="\n")
+        _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -4118,8 +4107,7 @@ def _cmd_sim_check(args: argparse.Namespace) -> int:
         sim_cfg, target_cfg=target_cfg, onnx_report=onnx_report, deploy_hz=args.deploy_hz,
     )
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8", newline="\n")
+        _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -4205,8 +4193,7 @@ def _cmd_agent_manifest(args: argparse.Namespace) -> int:
     }
     text = json.dumps(manifest, indent=2) + "\n"
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text, encoding="utf-8", newline="\n")
+        _atomic_write_text(args.out, text, newline="\n")
     print(text, end="")
     return 0
 
@@ -6168,7 +6155,7 @@ def _format_cli_error(exc: Exception) -> str:
         return f"wflux error: {msg}\nHint: check the file path or run `wflux quickstart --demo` to scaffold sample logs."
     if isinstance(exc, FileExistsError):
         return f"wflux error: {msg}\nHint: pass `--force` to overwrite existing files."
-    if "mcap" in lower and ("crc32" in lower or " at byte " in lower or "trailer magic" in lower):
+    if "mcap" in lower and ("crc32" in lower or "trailer magic" in lower or "truncated" in lower):
         return (
             f"wflux error: {msg}\n"
             "Hint: keep the original recording, check the transfer or recorder, "
@@ -6180,11 +6167,45 @@ def _format_cli_error(exc: Exception) -> str:
         return f"wflux error: {msg}\nHint: install LZ4 support via `pip install 'worldflux-cli[lz4]'` (or `[all]`)."
     if "pyarrow" in lower or "parquet" in lower:
         return f"wflux error: {msg}\nHint: install Parquet support via `pip install 'worldflux-cli[parquet]'` (or `[all]`)."
-    if "non-kinematic" in lower or "undecoded" in lower or "unsupported schema" in lower:
-        return f"wflux error: {msg}\nHint: pass `--ignore-non-kinematic` if your ROS 2 bag contains camera, LiDAR PointCloud2, or TF auxiliary topics."
+    if "unsupported schema" in lower or "pointcloud2" in lower:
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: pre-filter unsupported schemas (such as PointCloud2 or custom CDR messages) "
+            "before running wflux, e.g.:\n"
+            "  mcap filter in.mcap -o out.mcap -y /odom -y /scan -y /imu -y /joint_states"
+        )
+    if "non-kinematic" in lower or "undecoded" in lower:
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: pass `--ignore-non-kinematic` for recognized auxiliary topics "
+            "(TF, /rosout, /clock, diagnostics, camera info/images), or pre-filter unsupported schemas "
+            "with `mcap filter`."
+        )
     if "unknown policy key" in lower or "toml" in lower:
         return f"wflux error: {msg}\nHint: run `wflux init-policy --out worldflux.toml` to generate a schema-valid policy file."
     return f"wflux error: {msg}\nHint: set `WORLDFLUX_DEBUG=1` to view the full traceback."
+
+
+def _resolve_error_exit_code() -> int:
+    """Resolve optional WORLDFLUX_ERROR_EXIT_CODE (1..125); defaults to 2 for compatibility."""
+    raw = os.environ.get("WORLDFLUX_ERROR_EXIT_CODE", "").strip()
+    if not raw:
+        return 2
+    try:
+        code = int(raw)
+    except ValueError:
+        print(
+            f"wflux warning: ignoring invalid WORLDFLUX_ERROR_EXIT_CODE={raw!r}; defaulting to 2.",
+            file=sys.stderr,
+        )
+        return 2
+    if 1 <= code <= 125:
+        return code
+    print(
+        f"wflux warning: WORLDFLUX_ERROR_EXIT_CODE={code} outside 1..125; defaulting to 2.",
+        file=sys.stderr,
+    )
+    return 2
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
@@ -6202,7 +6223,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         return 130
     except (FileNotFoundError, FileExistsError, ValueError, RuntimeError, OSError) as exc:
         print(_format_cli_error(exc), file=sys.stderr)
-        return 2
+        return _resolve_error_exit_code()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

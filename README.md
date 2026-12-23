@@ -1,6 +1,8 @@
 # worldflux-cli
 
-Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage. Built-in limits: `7` standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`) and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags with `mcap filter` or `--ignore-non-kinematic`.
+Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage. Built-in limits: `7` standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression.
+
+Keep your existing viewer, data pipeline, and dataset QC tools: Alloy Robotics (cloud storage and SQL/MCP search), Hebbian HFlow (ingestion and provenance), `lerobot-doctor` (single LeRobot dataset QC), Foxglove, Lichtblick, Rerun, Kepler, `ros2_medkit`, and PlotJuggler. Add `wflux diff` solely as the zero-upload CPU PR merge gate (`exit 2` regression / `exit 3` incomparable), then inspect `--export-repro` slices back in your viewer.
 
 ## Try a passing run
 
@@ -73,6 +75,8 @@ Both commands should now exit **0**. Expect `PASS 12/12` and `CLEAN / IMPROVED`.
 
 In CI, remove `--format text` and the file output flags to read JSON directly from standard output. Require a valid report from the current process. Never interpret an old output file as evidence that a failed command completed. A strict comparison exits **3** when recordings are incompatible.
 
+To separate execution or input errors from `exit 2` findings in CI, set `WORLDFLUX_ERROR_EXIT_CODE=4` (any integer from `1` to `125`; unset or invalid values default to `2`). Primary report, receipt, and signature writers write to a temporary file in the destination folder and replace the target atomically. If a target crosses filesystem boundaries (`EXDEV`), the write fails closed and keeps any existing output unchanged. Place destinations on a single volume.
+
 ### Try a more complex case
 
 To see several failures and lost coverage at once, generate a second candidate. This comparison should exit **2** with `CONDITIONAL` coverage and five regressed checks. Inspect which signals are missing before drawing conclusions about a change.
@@ -84,7 +88,7 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ## Installation and release differences
 
-The walkthrough above works with the [published 2.6.0 wheel](https://pypi.org/project/worldflux-cli/2.6.0/#files) and `2.6.1`. **This source targets `worldflux-cli` `2.6.1`** (atomic diff writes, topic-name pattern filtering in `--export-repro`, actionable MCAP quota hints, and extra-specific codec errors). Upgrade with `python -m pip install "worldflux-cli>=2.6.1,<3.0.0"` once published, or install this checkout directly with `python -m pip install .` in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
+The walkthrough above works with the [published 2.6.1 wheel](https://pypi.org/project/worldflux-cli/2.6.1/#files) (and earlier `2.6.0`). **`worldflux-cli` `2.6.1` is published on PyPI** and adds atomic diff writes, topic-name pattern filtering in `--export-repro`, actionable MCAP quota hints, and extra-specific codec errors. This source adds the pre-read raw input size guard (`512 MiB`). Upgrade with `python -m pip install "worldflux-cli[all]>=2.6.1,<3.0.0"`, or install this checkout directly with `python -m pip install .` in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
 
 **If you installed the original 2.6.0 wheel**, its strict export can retain nested labels in the data and file paths in the receipt. It can also replace a previous export after reading a damaged row. Keep inputs and outputs private and use a new destination for every run. Its generated CI templates and MCAP demo also differ.
 
@@ -110,7 +114,9 @@ wflux sanitize mixed.jsonl --out filtered.jsonl
 
 Both commands work on decoded rows. **Review both files before sharing.** Time, location, movement, joint vectors and numeric IDs can identify people or sites. Reports, filenames, source topics and training exports may also contain identifying information. Filtering the log leaves other artifacts unchanged.
 
-* **Telemetry only** uses `--strict-allowlist`. It selects named numeric fields, flags and flat numeric vectors. Nested objects have their own allowed fields. If a vector contains an unsupported value, the whole vector is dropped to keep joint indices aligned. Empty frames remain as `{}` to preserve row order. The receipt leaves both file path fields null and lists fixed removal categories. It counts additional exclusions separately in `allowlist_dropped_count`.
+* **Telemetry only** uses `--strict-allowlist`. It selects named numeric fields, flags and flat numeric vectors. Nested objects have their own allowed fields. If a vector contains an unsupported value, the whole vector is dropped to keep joint indices aligned. Empty frames remain as `{}` to preserve row order.
+
+  The receipt leaves both file path fields null and lists fixed removal categories. It counts additional exclusions separately in `allowlist_dropped_count`.
 * **Filtered log** removes recognized biometric, contact, identifier and media fields, and masks selected text patterns. Unrecognized names, custom metadata and encoded values can survive. The ordinary CLI receipt retains the input filename and output path.
 
 The supported vectors are `action`, `observation.state`, `requested_action`, `executed_action`, `joint_positions` and `joint_velocities`. Use consecutive CSV coordinate labels starting at zero or one, such as `action_0,action_1`. A missing coordinate in a partially populated row blocks the export, so later joint values cannot shift into the wrong positions.
@@ -127,7 +133,9 @@ To create an isolated demo folder with a policy and a recording, run the followi
 wflux quickstart --demo --dir demo --no-ci
 ```
 
-Run the printed next command from your current folder. For an existing project, use `wflux quickstart --dir PATH --no-ci --format json` and inspect `selected_file`, `inspected` and `detected_min_evaluated`. This is a preview of one target. Discovery lists up to 50 inputs and inspects up to ten per kind. Without `--demo`, it prefers the first telemetry file, then an ONNX model. Review the file, threshold and policy before relying on them. A sparse input can suggest a low minimum.
+Run the printed next command from your current folder. For an existing project, use `wflux quickstart --dir PATH --no-ci --format json` and inspect `selected_file`, `inspected` and `detected_min_evaluated`. This is a preview of one target. Discovery lists up to 50 inputs and inspects up to ten per kind.
+
+Without `--demo`, it prefers the first telemetry file, then an ONNX model. Review the file, threshold and policy before relying on them. A sparse input can suggest a low minimum.
 
 In an empty project, quickstart suggests the demo and skips workflow generation. With a recording and CI enabled, it creates a pull request workflow that checks the candidate against `worldflux.toml` from the base commit. Land the reviewed policy there first. An ONNX-only project gets a static `inspect-onnx --fail-on any-issue` step. Existing generated files are preserved unless you pass `--force`.
 
@@ -145,6 +153,7 @@ Review the YAML and change the paths to your **repository-relative** filenames. 
 * The default token has `contents: read`. The job writes a summary and runner-local files under `worldflux-out/`. Publishing SARIF requires explicit `--publish-sarif`, which grants `security-events: write` and adds an upload step for same-repository pull requests. Review logs, summaries and reports for sensitive filenames and labels.
 * The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
 * Both workflows install the **published** package version. Pin `worldflux-cli>=2.6.1,<3.0.0` (rather than the earlier `2.6.0` wheel) when you require atomic diff writes, repro topic filtering, and the revised `sanitize` checks. Update the installer or constraint accordingly.
+* **Air-gapped / self-hosted runners**: Stage wheels on an internet-connected host with `python -m pip download -d ./wheelhouse "worldflux-cli[all]>=2.6.1,<3.0.0"`, transfer `./wheelhouse` to the runner, then pass `wheelhouse-dir: ./wheelhouse` and `offline: 'true'` to `worldflux/safety-gate-action`. When `wflux` and any needed codecs are pre-installed on the runner, pass `offline: 'true'` with no `wheelhouse-dir`. Missing wheels or pre-installed packages fail closed with exit code `2`.
 
 ## Check the recording format
 
@@ -190,6 +199,8 @@ Use the JSON verdict and diagnostics to distinguish an error from a finding. `CO
 A diff requires at least one common check and at least half the smaller evaluated set. One shared check against 12 remains conditional. The release gate applies `--min-evaluated` to both runs and their intersection, defaulting to 12. Failures observed on a shared check remain visible when others are missing. A damaged baseline blocks comparison. A damaged candidate with shared evidence can indicate an integrity regression.
 
 Match `scenario_id`, `map_id`, `robot_id` and `calibration_id` when available. A declared `parent_baseline_id` must match a supplied baseline `run_id`. The CLI reads inline fields, `metadata` or `meta`, JSON episode headers and optional `<log>.meta.json` sidecars. Use `--baseline-meta` and `--candidate-meta` for explicit paths. The browser checks only selected files.
+
+When an upstream pipeline or transform changes (for example, an HFlow transform version bump from `v13` to `v14`), record that version in `calibration_id` inline or in `<log>.meta.json`. Mismatched `calibration_id` values trigger `exit 3 INCOMPARABLE` under `--fail-on regression-or-incomparable` instead of comparing drifted pipelines.
 
 Use metres and metres per second. For other clocks, provide `timestamp_unit` (`ms`, `us`, `ns`) or a field such as `timestamp_ns`. Unqualified epoch clocks use magnitude-based unit inference. Frozen or backwards timestamps block ordinary single-stream comparisons. Multiple ROS topics can have interleaved clocks.
 
@@ -246,7 +257,9 @@ wflux risk-score ./rollouts --fail-above 15
 wflux harden-plan ./arm.jsonl --format json --fail-on unready
 ```
 
-Earlier versions could label an arm-only recording `LOW_RISK` and assign an unobserved clearance deficit in the hardening plan. Check `status` before reading a fleet score. The screen requires complete decoding and fresh speed and clearance readings on every frame. Carried-forward ROS readings are counted separately. Insufficient coverage sets `status` to `INSUFFICIENT_COVERAGE` and both `risk_score` and `risk_band` to `null`. A missing clearance component contributes no penalty. A measured zero still counts as a real hazard. Fully measured runs keep the same formula.
+Earlier versions could label an arm-only recording `LOW_RISK` and assign an unobserved clearance deficit in the hardening plan. Check `status` before reading a fleet score. The screen requires complete decoding and fresh speed and clearance readings on every frame. Carried-forward ROS readings are counted separately.
+
+Insufficient coverage sets `status` to `INSUFFICIENT_COVERAGE` and both `risk_score` and `risk_band` to `null`. A missing clearance component contributes no penalty. A measured zero still counts as a real hazard. Fully measured runs keep the same formula.
 
 For `harden-plan`, read `coverage_status` and `overall_readiness` together. A complete readiness result requires all 12 gates on the nominal and four perturbed runs, complete decoding and fresh measurements. Partial evidence can identify a failed check. Its diagnostic ranking uses only observed points and leaves `severity_score` null when required measurements are unavailable. These offline screens cannot establish physical deployment safety.
 
@@ -320,7 +333,7 @@ For nanosecond clocks, provide integer `timestamp_ns` or `log_time_ns`. The CLI 
 
 Configure a trusted client to start the installed `wflux` executable with `mcp` over stdio. **Always pass `--root DIR` in production or agent setups.** Omitting `--root` lets the MCP client read any file accessible to your user account. This command waits for a client and reviews local files without uploading telemetry. Review what your client sends to its service.
 
-Use `wflux quickstart --mcp` to preview a client configuration or `wflux quickstart --write-mcp-config .mcp.json` to save it. The generated snippet uses `uvx` and the published package. To use this source, set `command` to the installed executable path and `args` to `["mcp"]` instead.
+Use `wflux quickstart --mcp` to preview a client configuration or `wflux quickstart --write-mcp-config .mcp.json` to save it. The generated snippet uses `uvx` with `--root .` pinned to the current folder. To use this source directly, set `command` to the installed executable path and `args` to `["mcp", "--root", "DIR"]` instead.
 
 The stdio server supports [modern discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) and earlier `initialize` clients. Each tool publishes a closed input schema. Pass JSON booleans such as `false` for `ignore_non_kinematic`. An unknown option or a quoted boolean returns a tool error before the audit runs.
 
@@ -356,6 +369,14 @@ The same command also scores a frozen set of URL-encoded synthetic addresses in 
 
 All 64 separate cases in `examples/encoded-mail-regressions.json` now match, including combining marks, nested URL delimiters and malformed adjacent escapes. These were written after inspecting the previous filter. Decoding is bounded to eight passes. Unrecognized formats and ambiguous punctuation can still lead to missed or excessive masking. Inspect the result before sharing it.
 
+### Signing keys and rotation
+
+`wflux sign` supports local `hmac-sha256` and `ed25519` keys. Generate a dedicated Ed25519 private key (`openssl genpkey -algorithm ED25519 -out signing.key && chmod 600 signing.key`) or a 32-byte random HMAC secret (`python -c "import secrets; print(secrets.token_hex(32))" > hmac.key && chmod 600 hmac.key`). Never commit private keys to Git. Store CI signing keys in your runner secret store or host-local `0600` files.
+
+To rotate keys, generate a new key file and sign subsequent artifacts with it. Keep dated copies of previous public verification keys (or archived HMAC keys) in restricted read-only storage so `wflux verify-sig` can still check older `.sig.json` envelopes offline.
+
 ## More help
 
-Use `wflux --help` for the full command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools. The CLI is distributed under Apache-2.0.
+Use `wflux --help` for the full command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools.
+
+**License boundary**: `worldflux-cli` (`wflux`, source at [github.com/worldflux/worldflux-cli](https://github.com/worldflux/worldflux-cli)) is distributed under **Apache-2.0**. Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use `LICENSE-SDK-EVALUATION.txt` and separate terms.
