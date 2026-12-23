@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from . import __version__
+
 import hashlib
 import json
 import struct
@@ -380,7 +382,7 @@ def run_detector_mutation_benchmark() -> dict[str, Any]:
 
     receipt: dict[str, Any] = {
         "schema": "worldflux.detector_mutation_benchmark.v2",
-        "worldflux_cli_version": "2.6.0",
+        "worldflux_cli_version": __version__,
         "scope_note": (
             "Measures comparability coverage, benign false-block rate, fault-window localization, and lift over a simple clearance/speed script across "
             "28 synthetic/mutated telemetry pairs (field blind testing on real customer logs is the ongoing external validation step)."

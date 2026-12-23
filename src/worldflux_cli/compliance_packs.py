@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .evaluator import AuditReport, POLICY_PROFILES, SafetyPolicy, audit_bytes, load_policy_toml
+from .mcap_parser import read_bounded_input_bytes
 
 PACK_DISCLAIMER = (
     "Automated telemetry pre-screening only (P01-P12). Does not constitute legal certification, "
@@ -128,7 +129,7 @@ def _cmd_eu_ai_act_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     verdict = "TELEMETRY_PRECHECK_PASS" if (rep.passed and rep.evaluated_count >= 1) else "TELEMETRY_PRECHECK_FAIL"
@@ -206,7 +207,7 @@ def _cmd_ul4600_case(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c1 = _group_gate_status(rep, {"P01", "P02", "P03"}, pass_tok="SUPPORTED", fail_tok="GAP")
@@ -279,7 +280,7 @@ def _cmd_iso10218_check(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_554 = _group_gate_status(rep, {"P01", "P02", "P03", "P10"})
@@ -357,7 +358,7 @@ def _cmd_nist_rmf_map(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     failed = set(rep.failed_axioms)
@@ -436,7 +437,7 @@ def _cmd_soc2_evidence(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     cc61 = "HUMAN_EVIDENCE_REQUIRED"
@@ -514,7 +515,7 @@ def _cmd_iso27001_annex_a(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     a825 = "MET" if rep.passed else "GAP"
@@ -592,7 +593,7 @@ def _cmd_fda_pccp_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     sec1 = "HUMAN_EVIDENCE_REQUIRED"
@@ -670,7 +671,7 @@ def _cmd_sotif_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c7 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c10 = "PASS" if rep.unsafe_collision_count == 0 else "FAIL"
@@ -749,7 +750,7 @@ def _cmd_iec61508_sil(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c74 = "HUMAN_EVIDENCE_REQUIRED"
     c75 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -829,7 +830,7 @@ def _cmd_fedramp_oscal(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     cm3 = "HUMAN_EVIDENCE_REQUIRED"
     sa11 = "SATISFIED" if (rep.passed and rep.evaluated_count > 0) else "NOT_SATISFIED"
@@ -902,7 +903,7 @@ def _cmd_do178c_dal(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     ta3 = "HUMAN_EVIDENCE_REQUIRED"
     ta4 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -982,7 +983,7 @@ def _cmd_iso26262_asil(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c6 = "HUMAN_EVIDENCE_REQUIRED"
     c9 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1062,7 +1063,7 @@ def _cmd_iso13482_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c44 = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c46 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1141,7 +1142,7 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     ehsr_119 = "HUMAN_EVIDENCE_REQUIRED"
     ehsr_121 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1223,7 +1224,7 @@ def _cmd_iec62443_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     cr_12 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     cr_34 = "HUMAN_EVIDENCE_REQUIRED"
@@ -1302,7 +1303,7 @@ def _cmd_eu_cra_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     p1_1 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     p1_2e = "HUMAN_EVIDENCE_REQUIRED"
@@ -1381,7 +1382,7 @@ def _cmd_cmmc_l2_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     ac_3122 = "HUMAN_EVIDENCE_REQUIRED"
     cm_343 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1460,7 +1461,7 @@ def _cmd_iso42001_aims(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     a_626 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     a_74 = "HUMAN_EVIDENCE_REQUIRED"
@@ -1539,7 +1540,7 @@ def _cmd_ansi_r1508_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_53 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_55 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1618,7 +1619,7 @@ def _cmd_iso21434_csms(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_9 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_10 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1697,7 +1698,7 @@ def _cmd_un_r157_alks(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_4_34 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_4_42 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1776,7 +1777,7 @@ def _cmd_iec62304_med(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_55 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_56 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -1855,7 +1856,7 @@ def _cmd_iso13849_pl(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_45 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_62 = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -1934,7 +1935,7 @@ def _cmd_nis2_eu_pack(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_a = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_d = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2013,7 +2014,7 @@ def _cmd_iec62061_sil(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_52 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_67 = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -2092,7 +2093,7 @@ def _cmd_ieee7001_transp(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     s_51 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     s_52 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2171,7 +2172,7 @@ def _cmd_iso13485_qms(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_736 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_737 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2250,7 +2251,7 @@ def _cmd_stanag4586_uxv(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     b_loi = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_c2 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2329,7 +2330,7 @@ def _cmd_iso22163_rail(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_835 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_a4 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2408,7 +2409,7 @@ def _cmd_semi_e187_fab(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     s_12 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     s_17 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2487,7 +2488,7 @@ def _cmd_imo_mass_maritime(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_sea = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2566,7 +2567,7 @@ def _cmd_iec61850_grid(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_904 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_7 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2645,7 +2646,7 @@ def _cmd_iso17757_mining(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_43 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_52 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2724,7 +2725,7 @@ def _cmd_iso18497_agri(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_42 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_61 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2803,7 +2804,7 @@ def _cmd_iso12100_risk(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_53 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_62 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2882,7 +2883,7 @@ def _cmd_iso39001_yard(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_62 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_81 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -2961,7 +2962,7 @@ def _cmd_atex_iecex_ex(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_atex = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_60079 = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -3040,7 +3041,7 @@ def _cmd_iec61511_sis(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_sis = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_sil3 = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -3119,7 +3120,7 @@ def _cmd_iso13855_reach(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_5 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_67 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3198,7 +3199,7 @@ def _cmd_fda_21cfr11_gamp5(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_11 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_g5 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3277,7 +3278,7 @@ def _cmd_iec61496_espe(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_13 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_2 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3356,7 +3357,7 @@ def _cmd_iec62046_presence(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_62046 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_13857 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3435,7 +3436,7 @@ def _cmd_iso10218_2_cell(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_55 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_510 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3514,7 +3515,7 @@ def _cmd_ul3100_amr(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_17 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_31 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3593,7 +3594,7 @@ def _cmd_iso22737_lsad(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_6 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_7 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3672,7 +3673,7 @@ def _cmd_en_iso_13850_estop(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_4 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_5 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3753,7 +3754,7 @@ def _cmd_iec60204_electrical(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_9 = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_10 = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -3834,7 +3835,7 @@ def _cmd_iso13857_guards(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_42 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_43 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3915,7 +3916,7 @@ def _cmd_iso14119_interlocks(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_5 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_7 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -3996,7 +3997,7 @@ def _cmd_iso13851_twohand(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_5 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_6 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4077,7 +4078,7 @@ def _cmd_iec61800_5_2_sto(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_sto = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_sls = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4158,7 +4159,7 @@ def _cmd_iso11161_ims(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_7 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_8 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4239,7 +4240,7 @@ def _cmd_iso13854_crush(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_min = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_body = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4320,7 +4321,7 @@ def _cmd_iso13856_pspd(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_sens = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_act = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4401,7 +4402,7 @@ def _cmd_iso14118_startup(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_iso = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_cmd = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4482,7 +4483,7 @@ def _cmd_iso13849_2_valid(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_val = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_flt = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -4563,7 +4564,7 @@ def _cmd_iec61508_2_hw(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_hft = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_sff = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -4644,7 +4645,7 @@ def _cmd_iec61000_emc(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_imm = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_sen = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -4725,7 +4726,7 @@ def _cmd_iec62619_bms(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_bms = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_thm = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -4806,7 +4807,7 @@ def _cmd_iso22166_mod(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_mod = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_sep = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4887,7 +4888,7 @@ def _cmd_iso18646_perf(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_nav = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_trk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -4968,7 +4969,7 @@ def _cmd_iso23482_1_test(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_stb = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_cnt = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5049,7 +5050,7 @@ def _cmd_iec60601_med(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_me = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_sf = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -5130,7 +5131,7 @@ def _cmd_iso15066_bio(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_pfl = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_ssm = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5211,7 +5212,7 @@ def _cmd_ansi_b56_5(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_det = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_brk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5336,7 +5337,7 @@ def _cmd_iso13849_cat4(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_red = "NOT_ASSESSABLE_FROM_TELEMETRY"
     c_dc = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -5434,7 +5435,7 @@ def _cmd_iso10218_2_2025(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_cell = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_ssm = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5532,7 +5533,7 @@ def _cmd_iso22737_2025(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_odd = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_brk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5630,7 +5631,7 @@ def _cmd_iec62443_3_3(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_iac = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_si = "PASS" if rep.passed else "FAIL"
@@ -5728,7 +5729,7 @@ def _cmd_iso25119_agpl(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_emg = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_mud = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5826,7 +5827,7 @@ def _cmd_nist_ai_600_1(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_hal = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_act = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -5924,7 +5925,7 @@ def _cmd_ieee_7009(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_fsm = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_rec = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6022,7 +6023,7 @@ def _cmd_iso_23894(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_ctx = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_ana = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6120,7 +6121,7 @@ def _cmd_sae_j3018(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_odd = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_fall = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6218,7 +6219,7 @@ def _cmd_iec_62998_1(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_det = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_env = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6316,7 +6317,7 @@ def _cmd_ul_1998(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_def = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6405,7 +6406,7 @@ def _cmd_ansi_ria_r15_06(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_saf = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
@@ -6494,7 +6495,7 @@ def _cmd_csa_z434(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_col = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
@@ -6583,7 +6584,7 @@ def _cmd_jis_b_8445(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_prx = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
@@ -6672,7 +6673,7 @@ def _cmd_en_1175(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_ele = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_brk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -6761,7 +6762,7 @@ def _cmd_gb_11291_2(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_saf = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
@@ -6850,7 +6851,7 @@ def _cmd_ks_b_7305(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_rsk = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
     c_ssm = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
@@ -6937,7 +6938,7 @@ def _cmd_as_nzs_4024_3301(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_ssm = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_pfl = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -7022,7 +7023,7 @@ def _cmd_bs_8611_2023(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_haz = "PASS" if (rep.passed and rep.evaluated_count > 0 and rep.unsafe_collision_count == 0) else "FAIL"
     c_trn = "PASS" if (rep.passed and (rep.passed and rep.evaluated_count > 0)) else "FAIL"
@@ -7107,7 +7108,7 @@ def _cmd_din_en_iso_10218_1(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_ssm = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_pfl = "NOT_ASSESSABLE_FROM_TELEMETRY"
@@ -7192,7 +7193,7 @@ def _cmd_nf_en_iso_10218_2(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_saf = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7277,7 +7278,7 @@ def _cmd_uni_en_iso_13482(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_con = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_stb = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7362,7 +7363,7 @@ def _cmd_abnt_nbr_iso_10218(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_nr12 = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7447,7 +7448,7 @@ def _cmd_nom_004_stps_2020(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_stps = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7532,7 +7533,7 @@ def _cmd_bis_is_16818(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_bis = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7617,7 +7618,7 @@ def _cmd_gso_iso_10218(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_gso = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7702,7 +7703,7 @@ def _cmd_ss_624(args: argparse.Namespace) -> int:
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     c_mom = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
     c_col = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
@@ -7819,7 +7820,7 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
     if input_path.is_dir():
         raise ValueError(f"ss-tr-130 requires a telemetry file path, got directory: {input_path}")
     policy = _resolve_policy(args)
-    raw_bytes = input_path.read_bytes()
+    raw_bytes = read_bounded_input_bytes(input_path)
     input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     allow_nk = bool(getattr(args, "ignore_non_kinematic", False))
 
@@ -7830,7 +7831,7 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"URDF/MJCF model not found: {urdf_path}")
         if urdf_path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError(f"URDF/MJCF model exceeds 16 MiB safety limit: {urdf_path}")
-        urdf_artifact = parse_sim_artifact(file_name=urdf_path.name, raw_bytes=urdf_path.read_bytes())
+        urdf_artifact = parse_sim_artifact(file_name=urdf_path.name, raw_bytes=read_bounded_input_bytes(urdf_path))
 
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=allow_nk)
     container = parse_container_bytes(raw_bytes, allow_non_kinematic_topics=allow_nk)

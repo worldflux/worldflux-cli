@@ -562,7 +562,7 @@ def _read_confined_regular_file(bundle_dir: Path, rel_name: str) -> bytes | None
     fpath = _safe_bundle_path(bundle_dir, rel_name)
     if fpath is None or fpath.is_symlink() or not fpath.is_file():
         return None
-    return fpath.read_bytes()
+    return read_bounded_input_bytes(fpath)
 
 
 def _compute_manifest_bundle_sha256(manifest_obj: dict[str, object]) -> str:
@@ -1693,8 +1693,8 @@ def _cmd_mod_gate(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"Baseline ONNX file not found: {base_onnx_path}")
         if not cand_onnx_path.exists():
             raise FileNotFoundError(f"Candidate ONNX file not found: {cand_onnx_path}")
-        base_onnx_bytes = base_onnx_path.read_bytes()
-        cand_onnx_bytes = cand_onnx_path.read_bytes()
+        base_onnx_bytes = read_bounded_input_bytes(base_onnx_path)
+        cand_onnx_bytes = read_bounded_input_bytes(cand_onnx_path)
         base_onnx_name = base_onnx_path.name
         cand_onnx_name = cand_onnx_path.name
         base_onnx_path_arg = base_onnx_path
@@ -2055,7 +2055,7 @@ def _cmd_client_deliverable(args: argparse.Namespace) -> int:
     if getattr(args, "baseline", None):
         if not args.baseline.exists():
             raise FileNotFoundError(f"Baseline file not found: {args.baseline}")
-        base_bytes = args.baseline.read_bytes()
+        base_bytes = read_bounded_input_bytes(args.baseline)
         base_name = args.baseline.name
 
     base_onnx_bytes: bytes | None = None
@@ -2073,8 +2073,8 @@ def _cmd_client_deliverable(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"Baseline ONNX file not found: {base_onnx_path}")
         if not cand_onnx_path.exists():
             raise FileNotFoundError(f"Candidate ONNX file not found: {cand_onnx_path}")
-        base_onnx_bytes = base_onnx_path.read_bytes()
-        cand_onnx_bytes = cand_onnx_path.read_bytes()
+        base_onnx_bytes = read_bounded_input_bytes(base_onnx_path)
+        cand_onnx_bytes = read_bounded_input_bytes(cand_onnx_path)
         base_onnx_name = base_onnx_path.name
         cand_onnx_name = cand_onnx_path.name
         base_onnx_path_arg = base_onnx_path
@@ -2084,7 +2084,7 @@ def _cmd_client_deliverable(args: argparse.Namespace) -> int:
     cand_mass_raw = getattr(args, "candidate_mass_kg", None)
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     manifest = build_client_deliverable_bundle(
-        candidate_bytes=input_path.read_bytes(),
+        candidate_bytes=read_bounded_input_bytes(input_path),
         candidate_name=input_path.name,
         company=args.company,
         out_dir=args.out_dir,
@@ -2514,7 +2514,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         print(json.dumps({"signed": False, "error": f"Key file not found: {key_file}"}))
         return 2
 
-    raw = target.read_bytes()
+    raw = read_bounded_input_bytes(target)
     sha256_bytes = hashlib.sha256(raw).digest()
     sha256_hex = sha256_bytes.hex()
     tsa_url = getattr(args, "tsa_url", None)
@@ -2629,7 +2629,7 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
     expected_name = str(envelope.get("target_name", "")).strip()
     name_ok = not expected_name or expected_name == target.name
     expected_sha = str(envelope.get("target_sha256", "")).lower()
-    raw = target.read_bytes()
+    raw = read_bounded_input_bytes(target)
     actual_sha_bytes = hashlib.sha256(raw).digest()
     actual_sha = actual_sha_bytes.hex()
     sha_ok = hmac.compare_digest(actual_sha, expected_sha)
@@ -2766,7 +2766,7 @@ def _cmd_cert_card(args: argparse.Namespace) -> int:
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     rep = audit_bytes(
         input_path.name,
-        input_path.read_bytes(),
+        read_bounded_input_bytes(input_path),
         policy=policy,
         allow_non_kinematic_topics=ignore_non_kinematic,
     )
@@ -3136,7 +3136,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if effective_perturbs:
         cf = audit_with_counterfactuals(
             args.input.name,
-            args.input.read_bytes(),
+            read_bounded_input_bytes(args.input),
             effective_perturbs,
             policy=policy,
             allow_non_kinematic_topics=effective_ignore_nk,

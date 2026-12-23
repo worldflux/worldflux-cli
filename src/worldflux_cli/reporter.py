@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from . import __version__
+
 import csv
 import html
 import io
@@ -393,7 +395,7 @@ def render_diff_sarif_report(diff: ReportDiff, *, fail_on: str = "regression") -
                     "tool": {
                         "driver": {
                             "name": "worldflux-cli",
-                            "version": "2.6.0",
+                            "version": __version__,
                             "informationUri": "https://worldflux.ai/docs",
                             "rules": [
                                 {

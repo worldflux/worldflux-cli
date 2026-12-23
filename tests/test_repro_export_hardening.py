@@ -265,7 +265,7 @@ def test_action_yml_supports_offline_and_wheelhouse_dir(tmp_path: Path) -> None:
 
     install_step = next(s for s in config["runs"]["steps"] if "Install worldflux-cli" in s["name"])
     script = install_step["run"]
-    assert "worldflux-cli>=2.6.1,<3.0.0" in script
+    assert "worldflux-cli>=2.6.2,<3.0.0" in script
     assert "--no-index" in script
     assert "--find-links" in script
 
@@ -317,3 +317,29 @@ def test_action_yml_supports_offline_and_wheelhouse_dir(tmp_path: Path) -> None:
     )
     assert no_wflux.returncode == 2
     assert "offline mode requires wheelhouse-dir" in no_wflux.stderr
+
+
+def test_compliance_packs_bounded_and_dynamic_versions(tmp_path: Path, monkeypatch) -> None:
+    from worldflux_cli import mcap_parser
+
+    cli_src = Path(__file__).resolve().parents[1] / "src" / "worldflux_cli"
+    assert ".read_bytes(" not in (cli_src / "compliance_packs.py").read_text(encoding="utf-8")
+    assert '"version": __version__' in (cli_src / "reporter.py").read_text(encoding="utf-8")
+    assert '"worldflux_cli_version": __version__' in (cli_src / "mutation_bench.py").read_text(encoding="utf-8")
+    cli_py = (cli_src / "cli.py").read_text(encoding="utf-8")
+    assert "return read_bounded_input_bytes(fpath)" in cli_py
+
+    # Boundary tests for read_bounded_input_bytes: 0B, at-limit, limit+1, and missing file
+    monkeypatch.setattr(mcap_parser, "MAX_RAW_INPUT_BYTES", 8)
+    f_empty = tmp_path / "empty.bin"
+    f_empty.write_bytes(b"")
+    assert mcap_parser.read_bounded_input_bytes(f_empty) == b""
+    f_at = tmp_path / "at.bin"
+    f_at.write_bytes(b"12345678")
+    assert mcap_parser.read_bounded_input_bytes(f_at) == b"12345678"
+    f_over = tmp_path / "over.bin"
+    f_over.write_bytes(b"123456789")
+    with pytest.raises(ValueError, match="exceeds"):
+        mcap_parser.read_bounded_input_bytes(f_over)
+    with pytest.raises(FileNotFoundError):
+        mcap_parser.read_bounded_input_bytes(tmp_path / "missing.bin")
