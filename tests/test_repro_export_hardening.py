@@ -154,7 +154,7 @@ def test_package_version_matches_pyproject_toml() -> None:
         version = match.group(1)
     else:
         version = tomllib.loads(raw)["project"]["version"]
-    assert version == worldflux_cli.__version__ == "2.6.1"
+    assert version == worldflux_cli.__version__ == "2.6.2"
 
 
 def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkeypatch, capsys) -> None:

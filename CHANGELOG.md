@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.2 (2026-12-23)
+
+- Added the `512 MiB` pre-read raw input size guard (`read_bounded_input_bytes()`) across primary CLI and evaluator telemetry read paths (`stat().st_size` check ahead of the `256 MiB` / `64 MiB` MCAP decoder quotas).
+- Separated unsupported-schema / `PointCloud2` CLI error hints from `--ignore-non-kinematic` with a copy-pasteable `mcap filter -y` command, and tightened CRC32 integrity error matching.
+- Defaulted `build_mcp_config_snippet()` to `--root .` and unified `serve_mcp_stdio()` stderr warnings whenever `allowed_root is None`.
+- Replaced the truncated `LICENSE` file with the full 177-line Apache License 2.0 text so GitHub detects `Apache-2.0`.
+- Clarified coexistence positioning alongside Alloy Robotics, Hebbian HFlow, `lerobot-doctor`, Foxglove, Lichtblick, Rerun, Kepler, `ros2_medkit`, and PlotJuggler.
+
 ## 2.6.1 (2026-12-22)
 
 - Atomic diff file exports via `_atomic_write_text()` (`NamedTemporaryFile` + `flush` + `os.fsync` + `os.replace`, directory refusal, Windows `PermissionError` retry, actionable `EXDEV` message, and temp-file cleanup) across `wflux diff` outputs (`--sarif`, `--junit`, `--export-fixes`, `--export-repro`, `--json`, `--report`).

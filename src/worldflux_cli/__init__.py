@@ -48,7 +48,7 @@ from .mod_gate import (
 from .reporter import render_junit_xml, render_sarif_report
 from .samples import PRESETS
 
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 
 __all__ = [
     "__version__",
