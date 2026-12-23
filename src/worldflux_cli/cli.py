@@ -2524,7 +2524,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         return 2
     alg = str(args.algorithm)
     if alg == "hmac-sha256":
-        key_bytes = key_file.read_bytes().strip(b"\r\n")
+        key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024).strip(b"\r\n")
         if _looks_like_asymmetric_key(key_bytes):
             print(json.dumps({"signed": False, "error": "Asymmetric PEM/DER key cannot be used for hmac-sha256."}))
             return 2
@@ -2533,7 +2533,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             return 2
         sig_value = hmac.new(key_bytes, raw, hashlib.sha256).hexdigest()
     else:
-        key_bytes = key_file.read_bytes()
+        key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024)
         priv_der = _extract_pem_der(key_bytes, "PRIVATE KEY")
         if priv_der is None or _ED25519_OID_DER not in priv_der or len(priv_der) > 128:
             print(json.dumps({"signed": False, "error": "Ed25519 signer requires a PKCS#8 Ed25519 PEM private key (OID 1.3.101.112)."}))
@@ -2586,7 +2586,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
                 tok_file = Path(tsa_token_path)
                 if not tok_file.is_file():
                     raise FileNotFoundError(f"TSA token file not found: {tok_file}")
-                tsr_der = tok_file.read_bytes()
+                tsr_der = read_bounded_input_bytes(tok_file, max_bytes=16 * 1024 * 1024)
                 tsa_info = parse_and_verify_timestamp_response(tsr_der, sha256_bytes)
                 tsa_source = "offline-token"
         except Exception as exc:
@@ -2683,7 +2683,7 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
     elif pinned_alg and alg != pinned_alg:
         err_msg = f"Algorithm mismatch: envelope claims {alg!r}, verifier requires {pinned_alg!r}."
     elif alg == "hmac-sha256":
-        key_bytes = key_file.read_bytes().strip(b"\r\n")
+        key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024).strip(b"\r\n")
         if _looks_like_asymmetric_key(key_bytes):
             err_msg = "Algorithm confusion rejected: asymmetric PEM/DER key cannot be used for hmac-sha256."
         elif not key_bytes:
@@ -2692,7 +2692,7 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
             expected_sig = hmac.new(key_bytes, raw, hashlib.sha256).hexdigest()
             sig_ok = hmac.compare_digest(expected_sig, str(envelope.get("signature", "")).lower())
     elif alg == "ed25519":
-        key_bytes = key_file.read_bytes()
+        key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024)
         spki_der = _extract_pem_der(key_bytes, "PUBLIC KEY")
         if spki_der is None or len(spki_der) != 44 or not spki_der.startswith(_ED25519_SPKI_PREFIX):
             err_msg = "Ed25519 verifier requires a valid Ed25519 SPKI PEM public key (OID 1.3.101.112)."
@@ -3669,7 +3669,7 @@ def _load_frames_and_meta_from_path(
             total_bytes += fsize
             if total_bytes > _MAX_DIR_BYTES:
                 raise ValueError("Directory total telemetry volume exceeds 256 MiB safety limit.")
-            raw = cand.read_bytes()
+            raw = read_bounded_input_bytes(cand, max_bytes=_MAX_DIR_BYTES)
             rel_label = cand.relative_to(input_path).as_posix().encode("utf-8", errors="replace")
             hasher.update(len(rel_label).to_bytes(4, "big") + rel_label + len(raw).to_bytes(8, "big") + raw)
             if capture_coverage and len(all_frames) >= _MAX_DIR_FRAMES:
@@ -3731,7 +3731,7 @@ def _read_bounded_config(path: Path, label: str, *, include_digest: bool = False
         raise FileNotFoundError(f"{label} not found: {path}")
     if path.stat().st_size > _MAX_CONFIG_BYTES:
         raise ValueError(f"{label} exceeds 16 MiB safety limit: {path}")
-    raw = path.read_bytes()
+    raw = read_bounded_input_bytes(path, max_bytes=_MAX_CONFIG_BYTES)
     artifact = parse_sim_artifact(file_name=path.name, raw_bytes=raw)
     if include_digest:
         artifact["input_raw_sha256"] = hashlib.sha256(raw).hexdigest()

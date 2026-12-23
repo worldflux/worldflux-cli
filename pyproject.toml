@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "worldflux-cli"
-version = "2.6.2"
+version = "2.6.3"
 description = "Inspect ROS and LeRobot recordings locally, compare runs in CI and check ONNX policy files with wflux."
 readme = "README.md"
 license = "Apache-2.0"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.3 (2026-12-23)
+
+- Eliminated all remaining unbounded `.read_bytes()` calls across `compliance_packs.py` (94 paths) and `cli.py` (including signing keys capped at `1 MiB`, RFC 3161 DER tokens capped at `16 MiB`, and directory/config loaders using `read_bounded_input_bytes(..., max_bytes=...)`).
+- Replaced hardcoded `"2.6.0"` version literals in `reporter.py` (SARIF driver version) and `mutation_bench.py` with dynamic `__version__`, and moved `__version__` to the top of `__init__.py` to prevent circular imports.
+- Added boundary tests (`0B`, at-limit, limit+1, explicit `max_bytes`, missing file) and source guards enforcing zero direct `.read_bytes()` calls in `cli.py` and `compliance_packs.py`.
+- Note: Historical PyPI descriptions on older releases (including yanked `2.6.0`) are superseded by `https://worldflux.ai` and `worldflux-cli` `>=2.6.3`.
+
 ## 2.6.2 (2026-12-23)
 
 - Added the `512 MiB` pre-read raw input size guard (`read_bounded_input_bytes()`) across primary CLI and evaluator telemetry read paths (`stat().st_size` check ahead of the `256 MiB` / `64 MiB` MCAP decoder quotas).

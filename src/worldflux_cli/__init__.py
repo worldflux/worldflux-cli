@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "2.6.2"
+__version__ = "2.6.3"
 
 from .evaluator import (
     POLICY_PROFILES,

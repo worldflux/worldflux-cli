@@ -154,7 +154,7 @@ def test_package_version_matches_pyproject_toml() -> None:
         version = match.group(1)
     else:
         version = tomllib.loads(raw)["project"]["version"]
-    assert version == worldflux_cli.__version__ == "2.6.2"
+    assert version == worldflux_cli.__version__ == "2.6.3"
 
 
 def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -265,7 +265,7 @@ def test_action_yml_supports_offline_and_wheelhouse_dir(tmp_path: Path) -> None:
 
     install_step = next(s for s in config["runs"]["steps"] if "Install worldflux-cli" in s["name"])
     script = install_step["run"]
-    assert "worldflux-cli>=2.6.2,<3.0.0" in script
+    assert "worldflux-cli>=2.6.3,<3.0.0" in script
     assert "--no-index" in script
     assert "--find-links" in script
 
@@ -328,8 +328,9 @@ def test_compliance_packs_bounded_and_dynamic_versions(tmp_path: Path, monkeypat
     assert '"worldflux_cli_version": __version__' in (cli_src / "mutation_bench.py").read_text(encoding="utf-8")
     cli_py = (cli_src / "cli.py").read_text(encoding="utf-8")
     assert "return read_bounded_input_bytes(fpath)" in cli_py
+    assert ".read_bytes(" not in cli_py
 
-    # Boundary tests for read_bounded_input_bytes: 0B, at-limit, limit+1, and missing file
+    # Boundary tests for read_bounded_input_bytes: 0B, at-limit, limit+1, explicit max_bytes, and missing file
     monkeypatch.setattr(mcap_parser, "MAX_RAW_INPUT_BYTES", 8)
     f_empty = tmp_path / "empty.bin"
     f_empty.write_bytes(b"")
@@ -341,5 +342,12 @@ def test_compliance_packs_bounded_and_dynamic_versions(tmp_path: Path, monkeypat
     f_over.write_bytes(b"123456789")
     with pytest.raises(ValueError, match="exceeds"):
         mcap_parser.read_bounded_input_bytes(f_over)
+    f_four = tmp_path / "four.bin"
+    f_four.write_bytes(b"1234")
+    assert mcap_parser.read_bounded_input_bytes(f_four, max_bytes=4) == b"1234"
+    f_five = tmp_path / "five.bin"
+    f_five.write_bytes(b"12345")
+    with pytest.raises(ValueError, match="exceeds"):
+        mcap_parser.read_bounded_input_bytes(f_five, max_bytes=4)
     with pytest.raises(FileNotFoundError):
         mcap_parser.read_bounded_input_bytes(tmp_path / "missing.bin")
