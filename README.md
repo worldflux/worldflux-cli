@@ -26,7 +26,7 @@ The installed CLI can perform the local sample, inspection and comparison workfl
 
 **Licensing and non-retroactivity**
 
-WorldFlux CLI v3.1.0 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
+WorldFlux CLI v3.2.0 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
 
 Non-production use is free. The Additional Use Grant permits limited internal evaluation and advisory-only CI/CD under the conditions in the license. Production gating and commercial operation of the CLI for third-party audit or hosted services require a separate commercial license unless otherwise permitted by the applicable license.
 
@@ -61,7 +61,7 @@ The CLI supports ten standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`
 
 Pre-filter larger bags, `PointCloud2` or custom CDR messages with `mcap filter`. The `--ignore-non-kinematic` option skips recognized auxiliary topics (including `/tf`, `/rosout`, `/parameter_events`, and `/events/write_split`) only after chunk decompression.
 
-### Known limitations (`v3.1.0`)
+### Known limitations (`v3.2.0`)
 
 - **`.parquet` sanitize output not supported**: `wflux sanitize` writes sanitized `.mcap`, `.jsonl`, and `.json` files (including `--ignore-non-kinematic`). Rewriting `.parquet` outputs fails closed with exit code `2` to preserve zero mandatory runtime dependencies.
 - **Static ONNX latency when `--measure` is omitted**: `wflux check-onnx-budget` defaults to a static parameter/node heuristic (`heuristic_estimate: true`). Pass `--measure` (with optional `onnxruntime` and `numpy`) to benchmark real local p50/p95 inference latency (`heuristic_estimate: false`).
@@ -152,7 +152,7 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ## Installation and release differences
 
-This checkout targets `worldflux-cli` `3.1.0` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.1.0"`.
+This checkout targets `worldflux-cli` `3.2.0` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.2.0"`.
 
 The [Apache-2.0 release 2.6.3](https://pypi.org/project/worldflux-cli/2.6.3/) remains available separately. To stay on that release, use `python -m pip install "worldflux-cli[all]==2.6.3"` in a separate environment. Version 2.6.3 includes bounded reads for CLI and compliance-pack operations and dynamic version reporting in SARIF and mutation reports.
 

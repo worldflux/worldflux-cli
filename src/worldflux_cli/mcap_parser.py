@@ -199,10 +199,80 @@ NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
         "sensor_msgs/image",
         "sensor_msgs/msg/compressedimage",
         "sensor_msgs/compressedimage",
+        "sensor_msgs/msg/joy",
+        "sensor_msgs/joy",
+        "sensor_msgs/msg/batterystate",
+        "sensor_msgs/batterystate",
+        "sensor_msgs/msg/navsatfix",
+        "sensor_msgs/navsatfix",
+        "sensor_msgs/msg/temperature",
+        "sensor_msgs/temperature",
+        "sensor_msgs/msg/magneticfield",
+        "sensor_msgs/magneticfield",
+        "sensor_msgs/msg/fluidpressure",
+        "sensor_msgs/fluidpressure",
+        "sensor_msgs/msg/relativehumidity",
+        "sensor_msgs/relativehumidity",
+        "sensor_msgs/msg/illuminance",
+        "sensor_msgs/illuminance",
+        "sensor_msgs/msg/timereference",
+        "sensor_msgs/timereference",
         "rcl_interfaces/msg/parameterevent",
         "rcl_interfaces/parameterevent",
         "rosbag2_interfaces/msg/writesplitevent",
         "rosbag2_interfaces/writesplitevent",
+        "std_msgs/msg/string",
+        "std_msgs/string",
+        "std_msgs/msg/empty",
+        "std_msgs/empty",
+        "std_msgs/msg/header",
+        "std_msgs/header",
+        "std_msgs/msg/float32",
+        "std_msgs/float32",
+        "std_msgs/msg/float64",
+        "std_msgs/float64",
+        "std_msgs/msg/float32multiarray",
+        "std_msgs/float32multiarray",
+        "std_msgs/msg/float64multiarray",
+        "std_msgs/float64multiarray",
+        "std_msgs/msg/int8",
+        "std_msgs/int8",
+        "std_msgs/msg/int16",
+        "std_msgs/int16",
+        "std_msgs/msg/int32",
+        "std_msgs/int32",
+        "std_msgs/msg/int64",
+        "std_msgs/int64",
+        "std_msgs/msg/uint8",
+        "std_msgs/uint8",
+        "std_msgs/msg/uint16",
+        "std_msgs/uint16",
+        "std_msgs/msg/uint32",
+        "std_msgs/uint32",
+        "std_msgs/msg/uint64",
+        "std_msgs/uint64",
+        "lifecycle_msgs/msg/transitionevent",
+        "lifecycle_msgs/transitionevent",
+        "visualization_msgs/msg/marker",
+        "visualization_msgs/marker",
+        "visualization_msgs/msg/markerarray",
+        "visualization_msgs/markerarray",
+        "nav_msgs/msg/occupancygrid",
+        "nav_msgs/occupancygrid",
+        "nav_msgs/msg/mapmetadata",
+        "nav_msgs/mapmetadata",
+        "foxglove.log",
+        "foxglove.cameracalibration",
+        "foxglove.compressedimage",
+        "foxglove.compressedvideo",
+        "foxglove.rawimage",
+        "foxglove.frametransform",
+        "foxglove.frametransforms",
+        "foxglove.keyvaluepair",
+        "foxglove.sceneupdate",
+        "foxglove.locationfix",
+        "foxglove.pointcloud",
+        "foxglove.grid",
     }
 )
 
@@ -290,6 +360,10 @@ def _is_prohibited_key(key: str) -> bool:
 
 class UnsupportedCompressionError(ValueError):
     """Raised when an MCAP chunk uses an unsupported or missing compression codec."""
+
+
+class MissingCodecDependencyError(UnsupportedCompressionError):
+    """Raised when a supported codec (zstd/lz4) requires an optional Python package that is not installed."""
 
 
 class UnsupportedMessageEncodingError(ValueError):
@@ -397,7 +471,11 @@ def _cdr_read_header(buf: bytes, off: int, little_endian: bool = True, *, requir
     if nanosec >= 1_000_000_000:
         raise ValueError("Invalid ROS 2 Header nanosec (>= 1e9)")
     off += 8
-    frame_id, off = _cdr_read_str(buf, off, little_endian=little_endian, require_nul=require_nul)
+    # R2-M07 / R2-H08: strict single-NUL bounded UTF-8 Header decoding when require_nul=True.
+    if require_nul:
+        frame_id, off = _cdr_read_strict_str(buf, off, little_endian=little_endian)
+    else:
+        frame_id, off = _cdr_read_str(buf, off, little_endian=little_endian, require_nul=False)
     ts = float(sec) + float(nanosec) / 1e9
     return ts, frame_id, off
 
@@ -410,6 +488,296 @@ def _cdr_read_f64_seq(buf: bytes, off: int, count: int, little_endian: bool = Tr
         raise ValueError("Truncated CDR float64 sequence")
     vals = struct.unpack_from(f"{endian}{count}d", buf, off)
     return vals, off + need
+
+
+_MAX_CDR_JOINTS = 2_048
+_MAX_CDR_INTERFACES_PER_JOINT = 64
+_MAX_CDR_TRAJ_POINTS = 1_024
+_MAX_CDR_STR_LEN = 1_024
+
+
+def _cdr_read_strict_str(buf: bytes, off: int, little_endian: bool = True) -> tuple[str, int]:
+    """Read a single-NUL-terminated bounded UTF-8 CDR string (rejects missing/embedded NUL & invalid UTF-8)."""
+    endian = "<" if little_endian else ">"
+    off = _cdr_align(off, 4)
+    if off + 4 > len(buf):
+        raise ValueError("Truncated CDR string length")
+    (length,) = struct.unpack_from(f"{endian}I", buf, off)
+    off += 4
+    if length == 0 or length > _MAX_CDR_STR_LEN or off + length > len(buf):
+        raise ValueError("Invalid or truncated CDR string payload")
+    raw = buf[off : off + length]
+    if not raw.endswith(b"\x00"):
+        raise ValueError("CDR string missing NUL terminator")
+    inner = raw[:-1]
+    if b"\x00" in inner:
+        raise ValueError("CDR string contains embedded NUL byte")
+    return inner.decode("utf-8"), off + length
+
+
+def _cdr_check_trailing(buf: bytes, off: int) -> None:
+    rem = len(buf) - off
+    if rem < 0 or rem > 3 or any(b != 0 for b in buf[off:]):
+        raise ValueError("Unexpected trailing bytes after CDR message payload")
+
+
+def _parse_dynamic_joint_state_cdr(
+    body: bytes, little_endian: bool, *, runtime: bool = False, topic: str = "", log_time_ns: int = 0, seq: int | None = None
+) -> dict[str, Any]:
+    endian = "<" if little_endian else ">"
+    ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian, require_nul=True)
+    off = _cdr_align(off, 4)
+    if off + 4 > len(body):
+        raise ValueError("Truncated DynamicJointState joint_names length")
+    (n_joints,) = struct.unpack_from(f"{endian}I", body, off)
+    off += 4
+    if n_joints > _MAX_CDR_JOINTS or n_joints > (len(body) - off) // 4:
+        raise ValueError("Invalid DynamicJointState joint_names length in CDR payload.")
+    jnames: list[str] = []
+    seen_jnames: set[str] = set()
+    for _ in range(n_joints):
+        jn, off = _cdr_read_strict_str(body, off, little_endian=little_endian)
+        if not jn or jn in seen_jnames:
+            raise ValueError("DynamicJointState contains empty or duplicate joint name.")
+        seen_jnames.add(jn)
+        jnames.append(jn)
+    off = _cdr_align(off, 4)
+    if off + 4 > len(body):
+        raise ValueError("Truncated DynamicJointState interface_values length")
+    (n_ifaces,) = struct.unpack_from(f"{endian}I", body, off)
+    off += 4
+    if n_ifaces != n_joints or n_ifaces > (len(body) - off) // 8:
+        raise ValueError("DynamicJointState interface_values length must match joint_names length.")
+    pos_by_idx: list[float | None] = [None] * n_joints
+    vel_by_idx: list[float | None] = [None] * n_joints
+    eff_by_idx: list[float | None] = [None] * n_joints
+    for j_idx in range(n_joints):
+        off = _cdr_align(off, 4)
+        if off + 4 > len(body):
+            raise ValueError("Truncated DynamicJointState interface_names length in CDR payload.")
+        (n_inames,) = struct.unpack_from(f"{endian}I", body, off)
+        off += 4
+        if n_inames > _MAX_CDR_INTERFACES_PER_JOINT or n_inames > (len(body) - off) // 4:
+            raise ValueError("Invalid DynamicJointState interface_names length in CDR payload.")
+        inames: list[str] = []
+        seen_inames: set[str] = set()
+        for _ in range(n_inames):
+            iname, off = _cdr_read_strict_str(body, off, little_endian=little_endian)
+            key = iname.strip().lower()
+            if not key or key in seen_inames:
+                raise ValueError("DynamicJointState contains empty or duplicate interface name.")
+            seen_inames.add(key)
+            inames.append(key)
+        off = _cdr_align(off, 4)
+        if off + 4 > len(body):
+            raise ValueError("Truncated DynamicJointState values length")
+        (n_vals,) = struct.unpack_from(f"{endian}I", body, off)
+        off += 4
+        if n_vals != n_inames:
+            raise ValueError("DynamicJointState interface_names and values length mismatch.")
+        values, off = _cdr_read_f64_seq(body, off, n_vals, little_endian=little_endian) if n_vals > 0 else ((), off)
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("DynamicJointState contains non-finite float64 value.")
+        for key, val in zip(inames, values):
+            if key == "position":
+                pos_by_idx[j_idx] = val
+            elif key == "velocity":
+                vel_by_idx[j_idx] = val
+            elif key == "effort":
+                eff_by_idx[j_idx] = val
+    _cdr_check_trailing(body, off)
+
+    has_all_pos = n_joints > 0 and all(v is not None for v in pos_by_idx)
+    has_all_vel = n_joints > 0 and all(v is not None for v in vel_by_idx)
+    has_all_eff = n_joints > 0 and all(v is not None for v in eff_by_idx)
+    ts_fallback = log_time_ns / 1e9 if log_time_ns > 0 else 0.0
+    if runtime:
+        base: dict[str, Any] = {"topic": topic}
+        if log_time_ns >= 0:
+            base["log_time"] = round(log_time_ns / 1e9, 6)
+            base["timestamp"] = round(log_time_ns / 1e9, 6)
+            base["timestamp_ns"] = int(log_time_ns)
+        if seq is not None:
+            base["seq"] = seq
+        if ts >= 0:
+            base["header_stamp"] = round(ts, 6)
+            if "timestamp" not in base:
+                base["timestamp"] = round(ts, 6)
+        if jnames:
+            base["joint_names"] = jnames
+        per_joint_rt: dict[str, dict[str, float]] = {}
+        for j_idx, jn in enumerate(jnames):
+            ej: dict[str, float] = {}
+            if pos_by_idx[j_idx] is not None:
+                ej["position"] = float(pos_by_idx[j_idx])  # type: ignore[arg-type]
+            if vel_by_idx[j_idx] is not None:
+                ej["velocity"] = float(vel_by_idx[j_idx])  # type: ignore[arg-type]
+            if eff_by_idx[j_idx] is not None:
+                ej["effort"] = float(eff_by_idx[j_idx])  # type: ignore[arg-type]
+            if ej:
+                per_joint_rt[jn] = ej
+        if per_joint_rt:
+            base["interface_values"] = per_joint_rt
+        if has_all_pos:
+            base["joint_positions"] = [float(v) for v in pos_by_idx if v is not None]
+            base["observation.state"] = list(base["joint_positions"])
+        if has_all_vel:
+            base["joint_velocities"] = [float(v) for v in vel_by_idx if v is not None]
+        if has_all_eff:
+            base["joint_efforts"] = [float(v) for v in eff_by_idx if v is not None]
+        return base
+
+    out_djs: dict[str, Any] = {
+        "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+        "header_stamp": round(ts, 6),
+    }
+    if jnames:
+        out_djs["joint_names"] = jnames
+    # R3-H03: preserve sparse interface values per joint name and keep action strictly velocity (never flip units).
+    per_joint_ifaces: dict[str, dict[str, float]] = {}
+    for j_idx, jn in enumerate(jnames):
+        entry_j: dict[str, float] = {}
+        if pos_by_idx[j_idx] is not None:
+            entry_j["position"] = float(pos_by_idx[j_idx])  # type: ignore[arg-type]
+        if vel_by_idx[j_idx] is not None:
+            entry_j["velocity"] = float(vel_by_idx[j_idx])  # type: ignore[arg-type]
+        if eff_by_idx[j_idx] is not None:
+            entry_j["effort"] = float(eff_by_idx[j_idx])  # type: ignore[arg-type]
+        if entry_j:
+            per_joint_ifaces[jn] = entry_j
+    if per_joint_ifaces:
+        out_djs["interface_values"] = per_joint_ifaces
+    if has_all_pos:
+        out_djs["observation.state"] = [float(v) for v in pos_by_idx if v is not None]
+    if has_all_vel:
+        out_djs["action"] = [float(v) for v in vel_by_idx if v is not None]
+        out_djs["action_semantic"] = "velocity"
+    return out_djs
+
+
+def _parse_joint_trajectory_cdr(
+    body: bytes, little_endian: bool, *, runtime: bool = False, topic: str = "", log_time_ns: int = 0, seq: int | None = None
+) -> dict[str, Any]:
+    """Decode ROS 2 trajectory_msgs/msg/JointTrajectory (LE/BE, strict bounds & finiteness)."""
+    endian = "<" if little_endian else ">"
+    ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian, require_nul=True)
+    off = _cdr_align(off, 4)
+    if off + 4 > len(body):
+        raise ValueError("Truncated JointTrajectory joint_names length")
+    (n_joints,) = struct.unpack_from(f"{endian}I", body, off)
+    off += 4
+    if n_joints > _MAX_CDR_JOINTS or n_joints > (len(body) - off) // 4:
+        raise ValueError("Invalid JointTrajectory joint_names length")
+    jnames: list[str] = []
+    seen_jnames: set[str] = set()
+    for _ in range(n_joints):
+        jn, off = _cdr_read_strict_str(body, off, little_endian=little_endian)
+        if not jn or jn in seen_jnames:
+            raise ValueError("JointTrajectory contains empty or duplicate joint name")
+        seen_jnames.add(jn)
+        jnames.append(jn)
+    off = _cdr_align(off, 4)
+    if off + 4 > len(body):
+        raise ValueError("Truncated JointTrajectory points length")
+    (n_pts,) = struct.unpack_from(f"{endian}I", body, off)
+    off += 4
+    if n_pts > _MAX_CDR_TRAJ_POINTS or n_pts > (len(body) - off) // 24:
+        raise ValueError("Invalid JointTrajectory points length")
+
+    first_pos: list[float] = []
+    first_vel: list[float] = []
+    first_eff: list[float] = []
+    all_points: list[dict[str, Any]] = []
+    prev_dur_ns: int | None = None
+    last_dur_ns = 0
+    for p_idx in range(n_pts):
+        pt_arrays: list[list[float]] = []
+        for _ in range(4):  # positions, velocities, accelerations, effort
+            off = _cdr_align(off, 4)
+            if off + 4 > len(body):
+                raise ValueError("Truncated JointTrajectoryPoint array length")
+            (arr_len,) = struct.unpack_from(f"{endian}I", body, off)
+            off += 4
+            if arr_len != 0 and arr_len != n_joints:
+                raise ValueError("JointTrajectoryPoint array length does not match joint_names")
+            if arr_len > _MAX_CDR_JOINTS:
+                raise ValueError("JointTrajectoryPoint array length exceeds limit")
+            vals, off = _cdr_read_f64_seq(body, off, arr_len, little_endian=little_endian) if arr_len > 0 else ((), off)
+            if not all(math.isfinite(v) for v in vals):
+                raise ValueError("JointTrajectoryPoint contains non-finite float64 value")
+            pt_arrays.append(list(vals))
+        off = _cdr_align(off, 4)
+        if off + 8 > len(body):
+            raise ValueError("Truncated JointTrajectoryPoint time_from_start")
+        dsec, dnsec = struct.unpack_from(f"{endian}iI", body, off)
+        # R2-H09: validate non-negative, nanosec < 1e9, and monotonic time_from_start across ALL points!
+        if dsec < 0 or dnsec >= 1_000_000_000:
+            raise ValueError("Invalid JointTrajectoryPoint time_from_start")
+        dur_ns = dsec * 1_000_000_000 + dnsec
+        if prev_dur_ns is not None and dur_ns < prev_dur_ns:
+            raise ValueError("JointTrajectoryPoint time_from_start is not monotonic")
+        prev_dur_ns = dur_ns
+        last_dur_ns = dur_ns
+        off += 8
+        # R3-H05: preserve ALL decoded trajectory points instead of dropping points 1..N-1!
+        all_points.append(
+            {
+                "positions": pt_arrays[0],
+                "velocities": pt_arrays[1],
+                "accelerations": pt_arrays[2],
+                "effort": pt_arrays[3],
+                "time_from_start_ns": dur_ns,
+            }
+        )
+        if p_idx == 0:
+            first_pos, first_vel, _first_acc, first_eff = pt_arrays
+    _cdr_check_trailing(body, off)
+
+    ts_fallback = log_time_ns / 1e9 if log_time_ns > 0 else 0.0
+    if runtime:
+        base: dict[str, Any] = {
+            "topic": topic,
+            "signal_role": "command",
+            "point_count": n_pts,
+            "points": all_points,
+        }
+        if log_time_ns >= 0:
+            base["log_time"] = round(log_time_ns / 1e9, 6)
+            base["timestamp"] = round(log_time_ns / 1e9, 6)
+            base["timestamp_ns"] = int(log_time_ns)
+        if seq is not None:
+            base["seq"] = seq
+        if ts >= 0:
+            base["header_stamp"] = round(ts, 6)
+            if "timestamp" not in base:
+                base["timestamp"] = round(ts, 6)
+        if jnames:
+            base["joint_names"] = jnames
+        if n_pts > 0:
+            base["trajectory_duration_s"] = round(last_dur_ns / 1e9, 6)
+        if first_pos:
+            base["command_positions"] = first_pos
+        if first_vel:
+            base["command_velocities"] = first_vel
+        if first_eff:
+            base["command_efforts"] = first_eff
+        return base
+
+    out_jt: dict[str, Any] = {
+        "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+        "header_stamp": round(ts, 6),
+        "point_count": n_pts,
+        "points": all_points,
+    }
+    if jnames:
+        out_jt["joint_names"] = jnames
+    if first_pos:
+        out_jt["observation.state"] = first_pos
+    if first_vel:
+        out_jt["action"] = first_vel
+    elif first_pos:
+        out_jt["action"] = first_pos
+    return out_jt
 
 
 def _cdr_read_f64_dyn_array(buf: bytes, off: int, little_endian: bool = True) -> tuple[list[float], int]:
@@ -579,6 +947,12 @@ def _decode_ros2_cdr(
         elif positions:
             out_js["action"] = positions
         return out_js
+
+    if norm_schema in ("control_msgs/msg/dynamicjointstate", "control_msgs/dynamicjointstate"):
+        return _parse_dynamic_joint_state_cdr(body, little_endian, runtime=False, log_time_ns=log_time_ns)
+
+    if norm_schema in ("trajectory_msgs/msg/jointtrajectory", "trajectory_msgs/jointtrajectory"):
+        return _parse_joint_trajectory_cdr(body, little_endian, runtime=False, log_time_ns=log_time_ns)
 
     if norm_schema in ("sensor_msgs/msg/imu", "sensor_msgs/imu"):
         ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
@@ -841,6 +1215,22 @@ def _decode_ros2_runtime_cdr(
             base["joint_efforts"] = efforts
         return base
 
+    if norm_schema in ("control_msgs/msg/dynamicjointstate", "control_msgs/dynamicjointstate"):
+        try:
+            return _parse_dynamic_joint_state_cdr(
+                body, little_endian, runtime=True, topic=topic, log_time_ns=log_time_ns, seq=seq
+            )
+        except ValueError:
+            return None
+
+    if norm_schema in ("trajectory_msgs/msg/jointtrajectory", "trajectory_msgs/jointtrajectory"):
+        try:
+            return _parse_joint_trajectory_cdr(
+                body, little_endian, runtime=True, topic=topic, log_time_ns=log_time_ns, seq=seq
+            )
+        except ValueError:
+            return None
+
     if norm_schema in ("sensor_msgs/msg/imu", "sensor_msgs/imu"):
         hdr_ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
         ori, off = _cdr_read_f64_seq(body, off, 4, little_endian=little_endian)
@@ -1005,21 +1395,29 @@ def _coalesce_runtime_frames(
         topic = str(fr.get("topic") or "")
         if merged and abs(t - cur_t) <= 0.005 and topic and topic not in seen_topics:
             dest = merged[-1]
-            for k, v in fr.items():
-                if k == "topic":
-                    continue
-                if k not in dest:
-                    dest[k] = v
-            seen_topics.add(topic)
-        else:
-            if len(merged) >= MAX_FRAMES:
-                if warnings is not None:
-                    warnings.append(f"Runtime frames truncated after {MAX_FRAMES} frames.")
-                break
-            copied = dict(fr)
-            merged.append(copied)
-            seen_topics = {topic} if topic else set()
-            cur_t = t
+            # R2-H10 / R3-H06: never coalesce command topics OR conflicting observation values!
+            is_command = dest.get("signal_role") == "command" or fr.get("signal_role") == "command"
+            same_role = dest.get("signal_role") == fr.get("signal_role")
+            jn_a, jn_b = dest.get("joint_names"), fr.get("joint_names")
+            joints_compatible = (jn_a is None or jn_b is None or jn_a == jn_b)
+            _meta_keys = {"topic", "log_time", "timestamp", "timestamp_ns", "header_stamp", "seq"}
+            no_conflict = all(k in _meta_keys or k not in dest or dest[k] == v for k, v in fr.items())
+            if not is_command and same_role and joints_compatible and no_conflict:
+                for k, v in fr.items():
+                    if k == "topic":
+                        continue
+                    if k not in dest:
+                        dest[k] = v
+                seen_topics.add(topic)
+                continue
+        if len(merged) >= MAX_FRAMES:
+            if warnings is not None:
+                warnings.append(f"Runtime frames truncated after {MAX_FRAMES} frames.")
+            break
+        copied = dict(fr)
+        merged.append(copied)
+        seen_topics = {topic} if topic else set()
+        cur_t = t
     return merged
 
 
@@ -1095,7 +1493,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                 except zstd_err as exc:
                     raise ValueError(f"MCAP zstd chunk decompression failed: {exc}") from exc
                 return b"".join(decompressed_parts)
-            raise UnsupportedCompressionError("MCAP zstd decompression requires ZstdDecompressor.")
+            raise MissingCodecDependencyError("MCAP zstd decompression requires ZstdDecompressor.")
         except ImportError:
             pass
         try:
@@ -1128,7 +1526,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                 raise ValueError("MCAP zstd chunk has trailing unconsumed bytes.")
             return b"".join(stream_out)
         except ImportError as exc:
-            raise UnsupportedCompressionError(
+            raise MissingCodecDependencyError(
                 "MCAP chunk uses 'zstd' compression, which requires 'zstandard' on Python < 3.14. "
                 "Install with: pip install 'worldflux-cli[zstd]' (or 'worldflux-cli[all]')"
             ) from exc
@@ -1137,7 +1535,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
         try:
             import lz4.frame  # type: ignore[import-not-found]
         except ImportError as exc:
-            raise UnsupportedCompressionError(
+            raise MissingCodecDependencyError(
                 "MCAP chunk uses 'lz4' compression, which requires 'lz4'. "
                 "Install with: pip install 'worldflux-cli[lz4]' (or 'worldflux-cli[all]')"
             ) from exc
@@ -1596,7 +1994,14 @@ def _ingest_ros2_message(
             if len(frames) >= max_premerge:
                 state["truncated_frames"] = True
                 return
-            if norm_schema_raw in ("sensor_msgs/msg/jointstate", "sensor_msgs/jointstate") or "action" in decoded_cdr:
+            if norm_schema_raw in (
+                "sensor_msgs/msg/jointstate",
+                "sensor_msgs/jointstate",
+                "control_msgs/msg/dynamicjointstate",
+                "control_msgs/dynamicjointstate",
+                "trajectory_msgs/msg/jointtrajectory",
+                "trajectory_msgs/jointtrajectory",
+            ) or "action" in decoded_cdr:
                 act_list = state.setdefault("ros_action_indices", [])
                 if isinstance(act_list, list):
                     act_list.append(len(frames))
@@ -2745,7 +3150,7 @@ def parse_container_bytes(
             supported_desc = (
                 "Supported ROS 1 schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
                 if file_format.startswith("ROS 1")
-                else "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, Range, Accel, AccelStamped, interlock Bool, or UTF-8 JSON."
+                else "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, DynamicJointState, JointTrajectory, Imu, Range, Accel, AccelStamped, interlock Bool, or UTF-8 JSON."
             )
             raise UnsupportedMessageEncodingError(
                 f"{container_label} contains {state['undecoded']} undecodable binary message(s) "

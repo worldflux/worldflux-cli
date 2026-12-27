@@ -384,54 +384,230 @@ def _validate_joint_limit_entry(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _mjcf_joints(root: ET.Element, issues: list[tuple[str, str, str]]) -> list[ET.Element]:
-    """Resolve joint defaults using explicit class, nearest childclass, then the root class."""
+_MJCF_ACTUATOR_TAGS: frozenset[str] = frozenset(
+    {
+        "general",
+        "motor",
+        "position",
+        "velocity",
+        "intvelocity",
+        "damper",
+        "cylinder",
+        "muscle",
+        "adhesion",
+    }
+)
+_MJCF_TRANSMISSION_ATTRS: tuple[str, ...] = (
+    "joint",
+    "jointinparent",
+    "tendon",
+    "site",
+    "body",
+    "cranksite",
+    "slidersite",
+    "refsite",
+)
+_MAX_XML_DEPTH = 64
+_MAX_XML_NODES = 100_000
+_MAX_DEFAULT_CLASSES = 4_096
+
+
+def _apply_mjcf_actuator_shortcut(base: dict[str, str], elem_tag: str, attrib: dict[str, str]) -> dict[str, str]:
+    """Normalize an MJCF actuator shortcut element onto a single shared actuator defaults object."""
+    merged = dict(base)
+    # R2-H01: never keep stale shortcut kp/kv attributes after shortcut normalization.
+    def _first_float(raw: str | None, fallback: str) -> str:
+        if not raw:
+            return fallback
+        toks = raw.split()
+        return toks[0] if toks else fallback
+
+    prev_kp = attrib.get("kp") or _first_float(merged.get("gainprm"), "1")
+    prev_kv = attrib.get("kv")
+    if prev_kv is None:
+        bt = merged.get("biasprm", "").split()
+        if len(bt) >= 3:
+            try:
+                prev_kv = str(-float(bt[2]))
+            except ValueError:
+                prev_kv = "0"
+        else:
+            prev_kv = "0"
+
+    merged.pop("kp", None)
+    merged.pop("kv", None)
+    if elem_tag == "motor":
+        merged["dyntype"] = "none"
+        merged["gaintype"] = "fixed"
+        merged["biastype"] = "none"
+        merged["gainprm"] = "1 0 0"
+        merged["biasprm"] = "0 0 0"
+        merged.update(attrib)
+    elif elem_tag == "position":
+        kp = attrib.get("kp", prev_kp)
+        kv = attrib.get("kv", prev_kv)
+        merged["dyntype"] = attrib.get("dyntype", "none")
+        merged["gaintype"] = "fixed"
+        merged["biastype"] = "affine"
+        merged["gainprm"] = attrib.get("gainprm", f"{kp} 0 0")
+        merged["biasprm"] = attrib.get("biasprm", f"0 -{kp} -{kv}")
+        merged.update(attrib)
+        merged.pop("kp", None)
+        merged.pop("kv", None)
+    elif elem_tag == "velocity":
+        kv = attrib.get("kv", prev_kv if prev_kv != "0" else "1")
+        merged["dyntype"] = attrib.get("dyntype", "none")
+        merged["gaintype"] = "fixed"
+        merged["biastype"] = "affine"
+        merged["gainprm"] = attrib.get("gainprm", f"{kv} 0 0")
+        merged["biasprm"] = attrib.get("biasprm", f"0 0 -{kv}")
+        merged.update(attrib)
+        merged.pop("kp", None)
+        merged.pop("kv", None)
+    elif elem_tag == "intvelocity":
+        kp = attrib.get("kp", prev_kp)
+        kv = attrib.get("kv", prev_kv)
+        merged["dyntype"] = "integrator"
+        merged["gaintype"] = "fixed"
+        merged["biastype"] = "affine"
+        merged["gainprm"] = attrib.get("gainprm", f"{kp} 0 0")
+        merged["biasprm"] = attrib.get("biasprm", f"0 -{kp} -{kv}")
+        merged.update(attrib)
+        merged.pop("kp", None)
+        merged.pop("kv", None)
+    elif elem_tag == "damper":
+        kv = attrib.get("kv", prev_kv if prev_kv != "0" else "1")
+        merged["dyntype"] = "none"
+        merged["gaintype"] = "fixed"
+        merged["biastype"] = "none"
+        merged["gainprm"] = attrib.get("gainprm", f"0 0 -{kv}")
+        merged["biasprm"] = attrib.get("biasprm", "0 0 0")
+        merged.update(attrib)
+        merged.pop("kp", None)
+        merged.pop("kv", None)
+    else:
+        # general, cylinder, muscle, adhesion: apply explicit attributes directly;
+        # clear stale kp/kv so explicit biasprm/gainprm always wins (R2-H01).
+        merged.update(attrib)
+        if "gainprm" in attrib and "kp" not in attrib:
+            merged.pop("kp", None)
+        if "biasprm" in attrib and "kv" not in attrib:
+            merged.pop("kv", None)
+    merged["_tag"] = elem_tag
+    return merged
+
+
+def _mjcf_resolve_elements(
+    root: ET.Element, issues: list[tuple[str, str, str]]
+) -> tuple[list[ET.Element], list[ET.Element]]:
+    """Resolve joint and actuator defaults iteratively using MuJoCo's single shared actuator object."""
     def tag(node: ET.Element) -> str:
         return node.tag.lower().split("}")[-1]
 
-    defaults: dict[str, dict[str, str]] = {}
-    roots = [node for node in root if tag(node) == "default"]
-    primary = roots[0].get("class", "main") if roots else "main"
+    joint_defaults: dict[str, dict[str, str]] = {"main": {}}
+    actuator_defaults: dict[str, dict[str, str]] = {"main": {}}
+    default_roots = [node for node in root if tag(node) == "default"]
 
-    def register(node: ET.Element, inherited: dict[str, str], top: bool) -> None:
-        name = node.get("class", "main" if top else "")
-        if not name or name in defaults:
-            issues.append(("SR00", "default.class", "missing or duplicate MJCF defaults class"))
-            return
-        attrs = dict(inherited)
-        for child in node:
-            if tag(child) == "joint":
-                attrs.update(child.attrib)
-            elif tag(child) in ("general", "position", "velocity") and child.attrib:
-                issues.append(("SR00", "default.actuator", "expand inherited actuator settings before checking"))
-        defaults[name] = attrs
-        for child in node:
-            if tag(child) == "default":
-                register(child, attrs, False)
+    # Iterative DFS over <default> tree with depth, class count, and node count bounds (M-01, M-03).
+    node_budget = 0
+    for droot in default_roots:
+        if "class" in droot.attrib and droot.attrib["class"] != "main":
+            issues.append(
+                ("SR00", "default.class", f"top-level MJCF default class cannot be renamed to {droot.attrib['class']!r}")
+            )
+            continue
+        stack: list[tuple[ET.Element, str, dict[str, str], dict[str, str], int, bool]] = [
+            (droot, "main", dict(joint_defaults["main"]), dict(actuator_defaults["main"]), 1, True)
+        ]
+        while stack:
+            cur, cname, j_inh, a_inh, depth, is_top = stack.pop()
+            node_budget += 1
+            if node_budget > _MAX_XML_NODES:
+                issues.append(("SR00", "xml.nodes", "MJCF XML node count exceeds safety limit"))
+                return [], []
+            if depth > _MAX_XML_DEPTH:
+                issues.append(("SR00", "xml.depth", "MJCF <default> nesting depth exceeds safety limit"))
+                return [], []
+            if not cname:
+                issues.append(("SR00", "default.class", "missing MJCF defaults class name"))
+                continue
+            if not is_top:
+                if cname in joint_defaults:
+                    issues.append(("SR00", "default.class", f"duplicate MJCF defaults class {cname!r}"))
+                    continue
+                if len(joint_defaults) >= _MAX_DEFAULT_CLASSES:
+                    issues.append(("SR00", "default.class", "MJCF defaults class count exceeds safety limit"))
+                    return [], []
+            j_attrs = dict(j_inh)
+            a_attrs = dict(a_inh)
+            nested_defaults: list[ET.Element] = []
+            for child in cur:
+                ctag = tag(child)
+                if ctag == "joint":
+                    j_attrs.update(child.attrib)
+                elif ctag in _MJCF_ACTUATOR_TAGS:
+                    a_attrs = _apply_mjcf_actuator_shortcut(a_attrs, ctag, child.attrib)
+                elif ctag == "default":
+                    nested_defaults.append(child)
+            joint_defaults[cname] = j_attrs
+            actuator_defaults[cname] = a_attrs
+            for child in reversed(nested_defaults):
+                stack.append((child, child.get("class", ""), j_attrs, a_attrs, depth + 1, False))
 
-    for node in roots:
-        register(node, {}, True)
-    defaults.setdefault(primary, {})
-    actual: list[ET.Element] = []
-
-    def visit(node: ET.Element, active: str) -> None:
-        kind = tag(node)
+    actual_joints: list[ET.Element] = []
+    # Iterative DFS over worldbody/body/frame with depth and node bounds (M-03).
+    v_stack: list[tuple[ET.Element, str, int]] = [(root, "main", 0)]
+    while v_stack:
+        cur, active, depth = v_stack.pop()
+        node_budget += 1
+        if node_budget > _MAX_XML_NODES:
+            issues.append(("SR00", "xml.nodes", "MJCF XML node count exceeds safety limit"))
+            return [], []
+        if depth > _MAX_XML_DEPTH:
+            issues.append(("SR00", "xml.depth", "MJCF body nesting depth exceeds safety limit"))
+            return [], []
+        kind = tag(cur)
         if kind in ("include", "attach", "replicate"):
             issues.append(("SR00", kind, "expand the model before checking"))
-            return
+            continue
         if kind in ("body", "worldbody", "frame"):
-            active = node.get("childclass", active)
+            active = cur.get("childclass", active)
         if kind == "joint":
-            name = node.get("class", active)
-            if name not in defaults:
+            name = cur.get("class", active)
+            if name not in joint_defaults:
                 issues.append(("SR00", "joint.class", f"unknown defaults class {name!r}"))
-            actual.append(ET.Element("joint", {**defaults.get(name, {}), **node.attrib}))
+            actual_joints.append(ET.Element("joint", {**joint_defaults.get(name, {}), **cur.attrib}))
         elif kind in ("mujoco", "body", "worldbody", "frame"):
-            for child in node:
-                visit(child, active)
+            for child in reversed(list(cur)):
+                v_stack.append((child, active, depth + 1))
 
-    visit(root, primary)
-    return actual
+    # Scan ALL <actuator> sections in document order (H-02).
+    actual_actuators: list[ET.Element] = []
+    for act_section in (c for c in list(root) if tag(c) == "actuator"):
+        for act in list(act_section):
+            act_tag = tag(act)
+            if act_tag not in _MJCF_ACTUATOR_TAGS:
+                issues.append(("SR00", "actuator.tag", f"unsupported MJCF actuator element <{act_tag}>"))
+                continue
+            explicit_class = act.attrib.get("class")
+            if explicit_class is not None:
+                if explicit_class not in actuator_defaults:
+                    issues.append(("SR00", "actuator.class", f"unknown defaults class {explicit_class!r}"))
+                act_class = explicit_class
+            else:
+                act_class = "main"
+            base = actuator_defaults.get(act_class, {})
+            merged = _apply_mjcf_actuator_shortcut(base, act_tag, act.attrib)
+            merged.pop("_tag", None)
+            actual_actuators.append(ET.Element(act_tag, merged))
+
+    return actual_joints, actual_actuators
+
+
+def _mjcf_joints(root: ET.Element, issues: list[tuple[str, str, str]]) -> list[ET.Element]:
+    """Resolve joint defaults using explicit class, nearest childclass, then the root class."""
+    joints, _ = _mjcf_resolve_elements(root, issues)
+    return joints
 
 
 def _parse_xml_robotics_model(text: str, file_name: str) -> dict[str, Any]:
@@ -510,41 +686,192 @@ def _parse_xml_robotics_model(text: str, file_name: str) -> dict[str, Any]:
                 physics_dt = tval
             except ValueError:
                 issues.append(("SR01", "option.timestep", "expected a finite positive number"))
-        act_elem = next((c for c in list(root) if c.tag.lower().split("}")[-1] == "actuator"), None)
+        model_joints, resolved_actuators = _mjcf_resolve_elements(root, issues)
         actuator_joints: list[str] = []
-        if act_elem is not None:
-            for act in list(act_elem):
-                jref = (act.attrib.get("joint") or "").strip()
-                if jref:
+        non_joint_actuators: int = 0
+        actuator_records: list[dict[str, Any]] = []
+        passive_damping_by_joint: dict[str, float] = {}
+        for j in model_joints:
+            jname_d = (j.attrib.get("name") or "").strip()
+            if "damping" in j.attrib:
+                try:
+                    dv = float(j.attrib["damping"])
+                    if not math.isfinite(dv):
+                        non_finite_gains += 1
+                    elif jname_d:
+                        passive_damping_by_joint[jname_d] = dv
+                except ValueError:
+                    non_finite_gains += 1
+
+        # R3-M01: resolve <default><tendon .../></default> damping alongside <tendon><fixed .../>.
+        tendon_defaults: dict[str, dict[str, str]] = {"main": {}}
+        td_node_budget = 0
+        for droot in (n for n in root if n.tag.lower().split("}")[-1] == "default"):
+            if "class" in droot.attrib and droot.attrib["class"] != "main":
+                continue
+            td_stack: list[tuple[ET.Element, str, dict[str, str], int]] = [
+                (droot, "main", dict(tendon_defaults["main"]), 1)
+            ]
+            while td_stack:
+                dnode, dcname, td_inh, td_depth = td_stack.pop()
+                td_node_budget += 1
+                if td_node_budget > _MAX_XML_NODES or td_depth > _MAX_XML_DEPTH:
+                    break
+                td_cur = dict(td_inh)
+                nested_td: list[ET.Element] = []
+                for dc in dnode:
+                    dtag = dc.tag.lower().split("}")[-1]
+                    if dtag == "tendon":
+                        td_cur.update(dc.attrib)
+                    elif dtag == "default":
+                        nested_td.append(dc)
+                if dcname:
+                    tendon_defaults[dcname] = td_cur
+                for dc in reversed(nested_td):
+                    td_stack.append((dc, dc.get("class", ""), td_cur, td_depth + 1))
+
+        # Parse fixed-tendon -> constituent joint names & tendon damping (R3-M01).
+        tendon_joints: dict[str, list[str]] = {}
+        tendon_damping: dict[str, float] = {}
+        for tsec in (c for c in list(root) if c.tag.lower().split("}")[-1] == "tendon"):
+            for telem in list(tsec):
+                tname = (telem.attrib.get("name") or "").strip()
+                if not tname:
+                    continue
+                tcls = telem.attrib.get("class") or "main"
+                t_eff = {**tendon_defaults.get(tcls, {}), **telem.attrib}
+                if "damping" in t_eff:
+                    try:
+                        tdv = float(t_eff["damping"])
+                        if not math.isfinite(tdv):
+                            non_finite_gains += 1
+                        else:
+                            tendon_damping[tname] = tdv
+                    except ValueError:
+                        non_finite_gains += 1
+                tj_list = [
+                    (jc.attrib.get("joint") or "").strip()
+                    for jc in list(telem)
+                    if jc.tag.lower().split("}")[-1] == "joint" and (jc.attrib.get("joint") or "").strip()
+                ]
+                if tj_list:
+                    tendon_joints[tname] = tj_list
+
+        def _parse_finite_floats(raw: str) -> list[float] | None:
+            toks = raw.split()
+            vals: list[float] = []
+            for t in toks:
+                try:
+                    fv = float(t)
+                except ValueError:
+                    return None
+                if not math.isfinite(fv):
+                    return None
+                vals.append(fv)
+            return vals
+
+        _NUM_ATTRS = (
+            "kp", "kv", "gainprm", "biasprm", "dynprm", "ctrlrange", "forcerange", "gear",
+            "force", "area", "diameter", "dampratio", "timeconst", "lengthrange", "range",
+            "scale", "lmin", "lmax", "vmax", "fpmax", "fvmax",
+        )
+        for act in resolved_actuators:
+            act_tag = act.tag.lower().split("}")[-1]
+            act_name = (act.attrib.get("name") or "").strip() or act_tag
+            jref = (act.attrib.get("joint") or "").strip()
+            tref = (act.attrib.get("tendon") or "").strip()
+            other_tx = [a for a in _MJCF_TRANSMISSION_ATTRS if a != "joint" and (act.attrib.get(a) or "").strip()]
+            if jref:
+                if jref not in actuator_joints:
                     actuator_joints.append(jref)
-                for attr in ("kp",):
-                    if attr in act.attrib:
-                        try:
-                            fv = float(act.attrib[attr])
-                            if math.isfinite(fv):
-                                kp_vals.append(fv)
-                            else:
-                                non_finite_gains += 1
-                        except ValueError:
-                            non_finite_gains += 1
-                for attr in ("kv",):
-                    if attr in act.attrib:
-                        try:
-                            fv = float(act.attrib[attr])
-                            if math.isfinite(fv):
-                                kd_vals.append(fv)
-                            else:
-                                non_finite_gains += 1
-                        except ValueError:
-                            non_finite_gains += 1
-        model_joints = _mjcf_joints(root, issues)
+            elif other_tx:
+                non_joint_actuators += 1
+            # Validate ALL numeric attributes unconditionally regardless of biastype (R2-H02).
+            for num_attr in _NUM_ATTRS:
+                if num_attr in act.attrib:
+                    parsed_nums = _parse_finite_floats(act.attrib[num_attr])
+                    if parsed_nums is None:
+                        non_finite_gains += 1
+            biastype = (act.attrib.get("biastype") or "").strip().lower()
+            gaintype = (act.attrib.get("gaintype") or "").strip().lower()
+            eff_kp: float | None = None
+            eff_kv: float | None = None
+            has_dampratio = False
+            if "dampratio" in act.attrib:
+                dr = _parse_finite_floats(act.attrib["dampratio"])
+                if dr and len(dr) == 1 and dr[0] > 0.0:
+                    has_dampratio = True
+            if "kp" in act.attrib:
+                kp_nums = _parse_finite_floats(act.attrib["kp"])
+                if kp_nums and len(kp_nums) == 1:
+                    eff_kp = kp_nums[0]
+            if "kv" in act.attrib:
+                kv_nums = _parse_finite_floats(act.attrib["kv"])
+                if kv_nums and len(kv_nums) == 1:
+                    eff_kv = kv_nums[0]
+            if biastype == "affine" and "biasprm" in act.attrib:
+                bvals = _parse_finite_floats(act.attrib["biasprm"])
+                if bvals is not None:
+                    if len(bvals) >= 2 and bvals[1] > 0.0:
+                        issues.append(
+                            ("SR03", f"actuator.{act_name}.biasprm", f"unstable positive position feedback (biasprm[1]={bvals[1]})")
+                        )
+                    if len(bvals) >= 3 and bvals[2] > 0.0:
+                        issues.append(
+                            ("SR03", f"actuator.{act_name}.biasprm", f"unstable positive velocity feedback (biasprm[2]={bvals[2]})")
+                        )
+                    if eff_kv is None and len(bvals) >= 3:
+                        eff_kv = -bvals[2]
+                    # R2-H02: infer effective stiffness from negative biasprm[1] even when gainprm is omitted.
+                    if eff_kp is None and len(bvals) >= 2 and bvals[1] < 0.0:
+                        eff_kp = -bvals[1]
+            if eff_kp is None and act_tag in ("position", "intvelocity") and gaintype == "fixed" and "gainprm" in act.attrib:
+                gvals = _parse_finite_floats(act.attrib["gainprm"])
+                if gvals:
+                    eff_kp = gvals[0]
+            if eff_kp is None and biastype == "affine" and act_tag == "general" and gaintype in ("", "fixed") and "gainprm" in act.attrib:
+                gvals = _parse_finite_floats(act.attrib["gainprm"])
+                if gvals and len(gvals) >= 1 and "biasprm" in act.attrib:
+                    bvals = _parse_finite_floats(act.attrib["biasprm"])
+                    if bvals and len(bvals) >= 2 and bvals[1] < 0.0:
+                        eff_kp = gvals[0]
+            if eff_kp is not None:
+                kp_vals.append(eff_kp)
+            if eff_kv is not None:
+                kd_vals.append(eff_kv)
+            pdamp: float | None = None
+            if jref:
+                pdamp = passive_damping_by_joint.get(jref)
+            elif tref:
+                td_own = tendon_damping.get(tref, 0.0)
+                td_vals = [passive_damping_by_joint.get(tj, 0.0) for tj in tendon_joints.get(tref, ())]
+                td_total = td_own + sum(td_vals)
+                if td_total > 0.0:
+                    pdamp = td_total
+            actuator_records.append(
+                {
+                    "name": act_name,
+                    "tag": act_tag,
+                    "joint": jref or None,
+                    "tendon": tref or None,
+                    "kp": eff_kp,
+                    "kv": eff_kv,
+                    "has_dampratio": has_dampratio,
+                    "passive_damping": pdamp,
+                }
+            )
         if actuator_joints:
             joints = actuator_joints
-        else:
+        elif not non_joint_actuators:
             for j in model_joints:
                 jname = (j.attrib.get("name") or "").strip()
                 if jname and (j.attrib.get("type") or "").lower() != "free":
                     joints.append(jname)
+        else:
+            # Non-joint-only actuators (tendon/site/body): keep joints empty rather than fabricating order (M-02).
+            joints = []
+        # R2-M02: action_dim is the resolved actuator count independently of joint-order mapping.
+        mj_action_dim: int | None = len(resolved_actuators) if resolved_actuators else (len(joints) if joints else None)
         mj_joint_lim_map: dict[str, dict[str, Any]] = {}
         for j in model_joints:
             jname = (j.attrib.get("name") or "").strip()
@@ -582,15 +909,6 @@ def _parse_xml_robotics_model(text: str, file_name: str) -> dict[str, Any]:
                 if err_msg is not None:
                     invalid_joint_limits.append({"name": jname, "reason": err_msg})
                 mj_joint_lim_map[jname] = entry
-            if "damping" in j.attrib:
-                try:
-                    fv = float(j.attrib["damping"])
-                    if math.isfinite(fv):
-                        kd_vals.append(fv)
-                    else:
-                        non_finite_gains += 1
-                except ValueError:
-                    non_finite_gains += 1
         for jname in joints:
             if actuator_joints and jname not in mj_joint_lim_map:
                 issues.append(("SR02", "actuator.joint", f"unknown joint {jname!r}"))
@@ -616,10 +934,11 @@ def _parse_xml_robotics_model(text: str, file_name: str) -> dict[str, Any]:
         "non_finite_gains": non_finite_gains,
         "kp": kp_vals,
         "kd": kd_vals,
+        "actuators": actuator_records if tag_low == "mujoco" else [],
         "action_scale": None,
         "angle_unit": "rad" if limits else None,
         "obs_dim": None,
-        "action_dim": len(joints) if joints else None,
+        "action_dim": mj_action_dim if tag_low == "mujoco" else (len(joints) if joints else None),
         "max_limit": max(limits) if limits else None,
     }
 
@@ -1006,7 +1325,46 @@ def check_sim_to_real_configs(
         if any(not math.isfinite(k) or k < 0.0 for k in kps) or any(not math.isfinite(d) or d < 0.0 for d in kds):
             add_finding("SR03", "ERROR", "Negative or Non-Finite Actuator Gain", f"Invalid kp/kd gain detected in {label} config.")
             continue
-        if kps and kds:
+        act_recs = list(cfg.get("actuators") or [])
+        if cfg.get("format") == "MJCF XML" and act_recs:
+            # R2-M01 / R3-M01: aggregate damping across ALL actuators targeting the same joint OR tendon.
+            agg_kv_by_target: dict[str, float] = {}
+            agg_pdamp_by_target: dict[str, float] = {}
+            dampratio_targets: set[str] = set()
+            for rec in act_recs:
+                rkey = f"j:{rec['joint']}" if rec.get("joint") else (f"t:{rec['tendon']}" if rec.get("tendon") else None)
+                if rkey:
+                    agg_kv_by_target[rkey] = agg_kv_by_target.get(rkey, 0.0) + float(rec.get("kv") or 0.0)
+                    if rec.get("passive_damping") is not None:
+                        agg_pdamp_by_target[rkey] = max(agg_pdamp_by_target.get(rkey, 0.0), float(rec["passive_damping"]))
+                    if rec.get("has_dampratio"):
+                        dampratio_targets.add(rkey)
+            undamped_names: list[str] = []
+            for rec in act_recs:
+                rkp = rec.get("kp")
+                if rkp is None or rkp <= 0.0:
+                    continue
+                if rec.get("has_dampratio"):
+                    continue
+                rjoint = rec.get("joint")
+                rtendon = rec.get("tendon")
+                rkey = f"j:{rjoint}" if rjoint else (f"t:{rtendon}" if rtendon else None)
+                if rkey:
+                    if rkey in dampratio_targets:
+                        continue
+                    eff_damp = agg_kv_by_target.get(rkey, 0.0) + agg_pdamp_by_target.get(rkey, 0.0)
+                else:
+                    eff_damp = float(rec.get("kv") or 0.0) + float(rec.get("passive_damping") or 0.0)
+                if eff_damp <= 0.0:
+                    undamped_names.append(str(rjoint or rtendon or rec.get("name")))
+            if undamped_names:
+                add_finding(
+                    "SR03",
+                    "ERROR",
+                    "Undamped Positive-Stiffness Joint",
+                    f"{label} config has kp > 0 with no actuator kv or joint passive damping on {list(dict.fromkeys(undamped_names))[:5]}.",
+                )
+        elif kps and kds:
             if len(kps) == 1 and cfg.get("format") != "MJCF XML":
                 kps *= len(kds)
             if len(kds) == 1 and cfg.get("format") != "MJCF XML":

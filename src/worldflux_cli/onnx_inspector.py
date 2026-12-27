@@ -84,6 +84,15 @@ class OnnxInspectReport:
     attribute_tensor_count: int = 0
     tensor_issue_count: int = 0
     tensor_findings: list[dict[str, Any]] = field(default_factory=list)
+    estimated_macs: int = 0
+    quantized_op_count: int = 0
+    dominant_weight_dtype: str = "float32"
+    macs_status: str = "COMPLETE"
+    macs_overflow: bool = False
+    unestimated_node_count: int = 0
+    unknown_shape_count: int = 0
+    estimated_activation_bytes: int = 0
+    macs_by_precision: dict[str, int] = field(default_factory=dict)
 
     @property
     def numeric_coverage(self) -> str:
@@ -123,6 +132,15 @@ class OnnxInspectReport:
             "attribute_tensor_count": self.attribute_tensor_count,
             "tensor_findings": self.tensor_findings,
             "numeric_coverage": self.numeric_coverage,
+            "estimated_macs": self.estimated_macs,
+            "quantized_op_count": self.quantized_op_count,
+            "dominant_weight_dtype": self.dominant_weight_dtype,
+            "macs_status": self.macs_status,
+            "macs_overflow": self.macs_overflow,
+            "unestimated_node_count": self.unestimated_node_count,
+            "unknown_shape_count": self.unknown_shape_count,
+            "estimated_activation_bytes": self.estimated_activation_bytes,
+            "macs_by_precision": self.macs_by_precision,
         }
         if self.external_data_verified is not None:
             out["external_data_verified"] = self.external_data_verified
@@ -341,7 +359,14 @@ class _TensorAudit:
 
 
 def _parse_initializer_details(
-    buf: memoryview, hasher: Any, audit: _TensorAudit, location: str, depth: int
+    buf: memoryview,
+    hasher: Any,
+    audit: _TensorAudit,
+    location: str,
+    depth: int,
+    meta_out: tuple[str, list[int], int] | None = None,
+    meta_sink: list[tuple[str, list[int], int]] | None = None,
+    int_values_sink: dict[str, list[int]] | None = None,
 ) -> int:
     """Read a TensorProto once. Preserve the v1 digest ordering for existing files."""
     dims: list[int] = []
@@ -457,6 +482,14 @@ def _parse_initializer_details(
     nonfinite += sum(_count_nonfinite_weight_bytes(11, b) for b in doubles)
     if nonfinite:
         audit.report(location, "nonfinite", nonfinite)
+    if meta_sink is not None and name:
+        name_str = name.decode("utf-8", errors="replace")
+        meta_sink.append((name_str, list(dims), dtype))
+        if int_values_sink is not None and dtype == 7 and 0 < numel <= _MAX_SHAPE_RANK and len(int_values_sink) < _MAX_TRACKED_SHAPES:
+            if 7 in fields and len(ints[7]) == numel:
+                int_values_sink[name_str] = [int(v) for v in ints[7]]
+            elif 9 in fields and len(raw) == numel * 8:
+                int_values_sink[name_str] = list(struct.unpack(f"<{numel}q", raw))
     if hasher is not None:
         _hash_ld(
             hasher,
@@ -596,6 +629,888 @@ def _parse_opset(buf: memoryview) -> dict[str, Any]:
     return {"domain": domain, "version": version}
 
 
+_QUANTIZED_OPS: frozenset[str] = frozenset(
+    {
+        "QLinearConv",
+        "QLinearAdd",
+        "ConvInteger",
+        "QLinearMatMul",
+        "MatMulInteger",
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "DynamicQuantizeLinear",
+    }
+)
+
+_SHAPE_PRESERVING_OPS: frozenset[str] = frozenset(
+    {
+        "Relu",
+        "Clip",
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "BatchNormalization",
+        "LayerNormalization",
+        "InstanceNormalization",
+        "Sigmoid",
+        "Tanh",
+        "Gelu",
+        "Silu",
+        "HardSwish",
+        "HardSigmoid",
+        "LeakyRelu",
+        "Elu",
+        "Softmax",
+        "Dropout",
+        "Cast",
+        "Identity",
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "DynamicQuantizeLinear",
+        "LRN",
+        "Reciprocal",
+        "Sqrt",
+        "Exp",
+        "Log",
+    }
+)
+
+_TRACKED_INT_ATTRS: frozenset[str] = frozenset(
+    {
+        "strides",
+        "dilations",
+        "pads",
+        "group",
+        "kernel_shape",
+        "blocksize",
+        "axis",
+        "axes",
+        "perm",
+        "ceil_mode",
+        "allowzero",
+        "channels_last",
+        "output_padding",
+        "output_shape",
+    }
+)
+_SUPPORTED_STD_DOMAINS: frozenset[str] = frozenset({"", "ai.onnx"})
+_SUPPORTED_MS_OPS: frozenset[str] = frozenset({"QLinearAdd", "QLinearGlobalAveragePool"})
+_COMPUTE_OPS: frozenset[str] = frozenset(
+    {"Conv", "QLinearConv", "ConvInteger", "ConvTranspose", "Gemm", "MatMul", "MatMulInteger", "QLinearMatMul"}
+)
+_CONTROL_FLOW_OPS: frozenset[str] = frozenset({"If", "Loop", "Scan"})
+_BROADCAST_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "Equal", "Greater", "Less"})
+_MAX_SHAPE_RANK = 16
+_MAX_TRACKED_SHAPES = 100_000
+_MAX_SHAPE_ATTR_LEN = 256
+_MAX_TOTAL_SHAPE_ELEMS = 1_000_000
+_MAX_ONNX_NODES = 100_000
+_VALID_AUTO_PADS: frozenset[str] = frozenset({"", "NOTSET", "SAME_UPPER", "SAME_LOWER", "VALID"})
+_SENTINEL_OVERFLOW = -1
+
+
+def _safe_mul(a: int, b: int) -> int | None:
+    if a < 0 or b < 0:
+        return None
+    if a == 0 or b == 0:
+        return 0
+    if a > _MAX_SAFE_NUMEL // b:
+        return None
+    return a * b
+
+
+def _shape_numel(shape: list[int | None]) -> int | None:
+    if not shape:
+        return 1
+    out = 1
+    for d in shape:
+        if d is None or d < 0:
+            return None
+        if d == 0:
+            return 0
+        prod = _safe_mul(out, d)
+        if prod is None:
+            return _SENTINEL_OVERFLOW
+        out = prod
+    return out
+
+
+def _broadcast_shapes(a: list[int | None], b: list[int | None]) -> list[int | None] | None:
+    rank = max(len(a), len(b))
+    if rank > _MAX_SHAPE_RANK:
+        return None
+    pa: list[int | None] = [1] * (rank - len(a)) + list(a)
+    pb: list[int | None] = [1] * (rank - len(b)) + list(b)
+    out: list[int | None] = []
+    for da, db in zip(pa, pb):
+        if da is None or db is None:
+            out.append(None)
+        elif da == db:
+            out.append(da)
+        elif da == 1:
+            out.append(db)
+        elif db == 1:
+            out.append(da)
+        else:
+            return None
+    return out
+
+
+def _precision_bucket(op: str, weight_dtype: str) -> str:
+    if op in ("QLinearConv", "ConvInteger", "QLinearMatMul", "MatMulInteger"):
+        return "int8"
+    low = weight_dtype.lower()
+    if low in ("int8", "uint8", "int4", "uint4", "float8e4m3fn", "float8e4m3fnuz", "float8e5m2", "float8e5m2fnuz"):
+        return "int8"
+    if low in ("float16", "bfloat16"):
+        return "fp16"
+    return "fp32"
+
+
+def _compute_conv_spatial_out(
+    in_spatial: list[int | None],
+    kernel_shape: list[int],
+    strides: list[int],
+    dilations: list[int],
+    pads: list[int],
+    auto_pad: str,
+    *,
+    transpose: bool = False,
+    ceil_mode: bool = False,
+    output_padding: list[int] | None = None,
+    output_shape: list[int] | None = None,
+) -> tuple[list[int | None], bool]:
+    """Return (spatial_out_dims, attrs_valid)."""
+    rank = len(kernel_shape)
+    if auto_pad not in _VALID_AUTO_PADS:
+        return [None] * rank, False
+    if auto_pad in ("SAME_UPPER", "SAME_LOWER", "VALID") and pads and any(p != 0 for p in pads):
+        return [None] * rank, False
+    if any(k <= 0 for k in kernel_shape):
+        return [None] * rank, False
+    if strides and (len(strides) != rank or any(s <= 0 for s in strides)):
+        return [None] * rank, False
+    if dilations and (len(dilations) != rank or any(d <= 0 for d in dilations)):
+        return [None] * rank, False
+    if pads and (len(pads) != 2 * rank or any(p < 0 for p in pads)):
+        return [None] * rank, False
+    if output_padding and (len(output_padding) != rank or any(op < 0 for op in output_padding)):
+        return [None] * rank, False
+    if transpose and output_shape and (len(output_shape) != rank or any(os_d <= 0 for os_d in output_shape)):
+        return [None] * rank, False
+    out: list[int | None] = []
+    for i in range(rank):
+        if transpose and output_shape:
+            out.append(output_shape[i])
+            continue
+        in_d = in_spatial[i] if i < len(in_spatial) else None
+        if in_d is None or in_d <= 0:
+            out.append(None)
+            continue
+        k = kernel_shape[i]
+        s = strides[i] if i < len(strides) else 1
+        d = dilations[i] if i < len(dilations) else 1
+        if transpose:
+            opad = output_padding[i] if (output_padding and i < len(output_padding)) else 0
+            if opad >= s:
+                return [None] * rank, False
+            if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                dim_out = in_d * s
+            else:
+                pad_b = pads[i] if i < len(pads) else 0
+                pad_e = pads[i + rank] if (i + rank) < len(pads) else pad_b
+                dim_out = s * (in_d - 1) + opad + ((k - 1) * d + 1) - pad_b - pad_e
+        elif auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+            dim_out = (in_d + s - 1) // s
+        else:
+            pad_b = pads[i] if i < len(pads) else 0
+            pad_e = pads[i + rank] if (i + rank) < len(pads) else pad_b
+            num = in_d + pad_b + pad_e - d * (k - 1) - 1
+            if ceil_mode:
+                dim_out = math.ceil(num / s) + 1
+                if (dim_out - 1) * s >= in_d + pad_b:
+                    dim_out -= 1
+            else:
+                dim_out = num // s + 1
+        if dim_out <= 0 or dim_out > _MAX_SAFE_NUMEL:
+            return [None] * rank, False
+        out.append(dim_out)
+    return out, True
+
+
+@dataclass
+class _MacsSummary:
+    estimated_macs: int = 0
+    status: str = "COMPLETE"
+    overflow: bool = False
+    unestimated_nodes: int = 0
+    unknown_shapes: int = 0
+    activation_bytes: int = 0
+    macs_by_precision: dict[str, int] = field(default_factory=dict)
+    dominant_weight_dtype: str = "float32"
+
+
+def _estimate_graph_macs(
+    inputs: list[TensorSpec],
+    init_shapes: dict[str, list[int]],
+    init_dtypes: dict[str, str],
+    init_int_values: dict[str, list[int]],
+    nodes: list[tuple[str, list[str], list[str], dict[str, Any]]],
+    param_count: int,
+) -> _MacsSummary:
+    shapes: dict[str, list[int | None]] = {}
+    shape_elems_total = 0
+    macs_by_prec: Counter[str] = Counter()
+    used_weight_dtypes: Counter[str] = Counter()
+    unestimated = 0
+    unknown_shapes = 0
+    overflow = False
+    activation_bytes = 0
+
+    def _store_shape(name: str, shape: list[int | None]) -> None:
+        nonlocal shape_elems_total, overflow
+        if not name:
+            return
+        if len(shape) > _MAX_SHAPE_RANK or len(shapes) >= _MAX_TRACKED_SHAPES:
+            overflow = True
+            return
+        if shape_elems_total + len(shape) > _MAX_TOTAL_SHAPE_ELEMS:
+            overflow = True
+            return
+        shapes[name] = shape
+        shape_elems_total += len(shape)
+
+    # R2-M05: track simultaneous live activation memory using last-use index across nodes.
+    last_use: dict[str, int] = {}
+    for n_idx, (_op, in_names, _out_names, _attrs) in enumerate(nodes):
+        for nm in in_names:
+            if nm and nm not in init_shapes:
+                last_use[nm] = n_idx
+    live_bytes: dict[str, int] = {}
+    cur_node_idx = -1
+
+    def _record_activation(shape: list[int | None], bytes_per_elem: int = 4, tensor_name: str = "") -> None:
+        nonlocal activation_bytes, overflow
+        numel = _shape_numel(shape)
+        if numel == _SENTINEL_OVERFLOW:
+            overflow = True
+        elif numel is not None and numel > 0:
+            sz = _safe_mul(numel, bytes_per_elem)
+            if sz is None:
+                overflow = True
+                return
+            if tensor_name:
+                live_bytes[tensor_name] = sz
+            live_sum = sum(live_bytes.values())
+            if live_sum > activation_bytes:
+                activation_bytes = live_sum
+            if sz > activation_bytes:
+                activation_bytes = sz
+
+    def _release_dead(n_idx: int) -> None:
+        for dead in [nm for nm, lu in last_use.items() if lu <= n_idx and nm in live_bytes]:
+            live_bytes.pop(dead, None)
+
+    def _add_macs(macs: int, bucket: str) -> None:
+        nonlocal overflow
+        if macs < 0:
+            overflow = True
+            return
+        cur_total = sum(macs_by_prec.values())
+        if cur_total > _MAX_SAFE_NUMEL - macs:
+            overflow = True
+            remaining = _MAX_SAFE_NUMEL - cur_total
+            if remaining > 0:
+                macs_by_prec[bucket] += remaining
+            return
+        macs_by_prec[bucket] += macs
+
+    for inp in inputs:
+        norm_shape: list[int | None] = []
+        for dim in inp.shape:
+            if isinstance(dim, int) and dim > 0:
+                norm_shape.append(dim)
+            else:
+                # R3-H02: never silently assume dynamic dims (including dim 0) equal 1.
+                norm_shape.append(None)
+                unknown_shapes += 1
+        if norm_shape:
+            _store_shape(inp.name, norm_shape)
+            _record_activation(norm_shape, 4, inp.name)
+    for name, dims in init_shapes.items():
+        _store_shape(name, [int(d) if d >= 0 else None for d in dims])
+
+    for cur_node_idx, (op, in_names, out_names, attrs) in enumerate(nodes):
+        out_name = out_names[0] if out_names else ""
+        if cur_node_idx > 0:
+            _release_dead(cur_node_idx - 1)
+        # R3-H01: enforce (domain, op_type) check; unknown custom domains fail closed!
+        domain = str(attrs.get("_domain") or "")
+        if domain not in _SUPPORTED_STD_DOMAINS and not (domain == "com.microsoft" and op in _SUPPORTED_MS_OPS):
+            unestimated += 1
+            continue
+        if op in _CONTROL_FLOW_OPS:
+            unestimated += 1
+            continue
+        if op == "Constant":
+            continue
+
+        if op in ("Conv", "QLinearConv", "ConvInteger", "ConvTranspose"):
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            w_idx = 3 if op == "QLinearConv" else 1
+            w_name = in_names[w_idx] if len(in_names) > w_idx else ""
+            w_shape = shapes.get(w_name) if w_name else None
+            if w_shape is None or len(w_shape) < 3 or any(d is None or d <= 0 for d in w_shape):
+                unestimated += 1
+                continue
+            w_ints = [int(d) for d in w_shape if d is not None]
+            w_numel = _shape_numel(w_shape)
+            if w_numel is None or w_numel == _SENTINEL_OVERFLOW:
+                overflow = True
+                unestimated += 1
+                continue
+            w_dtype = init_dtypes.get(w_name, "float32")
+            used_weight_dtypes[w_dtype] += w_numel
+            bucket = _precision_bucket(op, w_dtype)
+
+            kernel_shape_raw = attrs.get("kernel_shape")
+            if isinstance(kernel_shape_raw, list):
+                if len(kernel_shape_raw) != len(w_ints) - 2 or [int(v) for v in kernel_shape_raw] != w_ints[2:]:
+                    # R2-M03: kernel_shape must match weight spatial dimensions.
+                    unestimated += 1
+                    continue
+                k_dims = [int(v) for v in kernel_shape_raw]
+            else:
+                k_dims = w_ints[2:]
+            k_prod = _shape_numel(k_dims)  # type: ignore[arg-type]
+            if k_prod is None or k_prod == _SENTINEL_OVERFLOW or k_prod <= 0:
+                overflow = overflow or (k_prod == _SENTINEL_OVERFLOW)
+                unestimated += 1
+                continue
+
+            strides = attrs.get("strides") if isinstance(attrs.get("strides"), list) else []
+            dilations = attrs.get("dilations") if isinstance(attrs.get("dilations"), list) else []
+            pads = attrs.get("pads") if isinstance(attrs.get("pads"), list) else []
+            output_padding = attrs.get("output_padding") if isinstance(attrs.get("output_padding"), list) else None
+            output_shape = attrs.get("output_shape") if isinstance(attrs.get("output_shape"), list) else None
+            auto_pad = str(attrs.get("auto_pad") or "")
+            raw_group = attrs.get("group")
+            if raw_group is not None:
+                if not isinstance(raw_group, int) or raw_group <= 0:
+                    unestimated += 1
+                    continue
+                group = raw_group
+            else:
+                group = 1
+            if op == "ConvTranspose":
+                c_out = _safe_mul(w_ints[1], group)
+                if c_out is None:
+                    overflow = True
+                    unestimated += 1
+                    continue
+                c_in_total = w_ints[0]
+                if c_in_total % group != 0:
+                    unestimated += 1
+                    continue
+                c_in_per_g = c_in_total // group
+            else:
+                c_out = w_ints[0]
+                c_in_per_g = w_ints[1]
+                if c_out % group != 0:
+                    unestimated += 1
+                    continue
+
+            if x_shape is not None and len(x_shape) == len(w_ints):
+                n_batch = int(x_shape[0]) if (x_shape[0] is not None and x_shape[0] > 0) else 1
+                expected_c_in = _safe_mul(c_in_per_g, group)
+                if x_shape[1] is not None and expected_c_in is not None and x_shape[1] != expected_c_in:
+                    unestimated += 1
+                    continue
+                spatial_out, attrs_ok = _compute_conv_spatial_out(
+                    x_shape[2:],
+                    k_dims,
+                    strides,
+                    dilations,
+                    pads,
+                    auto_pad,
+                    transpose=(op == "ConvTranspose"),
+                    output_padding=output_padding,
+                    output_shape=output_shape,
+                )
+                if not attrs_ok:
+                    unestimated += 1
+                    continue
+                out_sh: list[int | None] = [n_batch, c_out, *spatial_out]
+                _store_shape(out_name, out_sh)
+                _record_activation(out_sh, 1 if bucket == "int8" else (2 if bucket == "fp16" else 4), out_name)
+                if op == "ConvTranspose":
+                    sp_in = _shape_numel(x_shape[2:])
+                    if sp_in == _SENTINEL_OVERFLOW:
+                        overflow = True
+                        unestimated += 1
+                        continue
+                    if sp_in is not None:
+                        macs = _safe_mul(n_batch, _safe_mul(c_out, _safe_mul(sp_in, _safe_mul(c_in_per_g, k_prod) or -1) or -1) or -1)  # type: ignore[arg-type]
+                        if macs is None or macs < 0:
+                            overflow = True
+                            _add_macs(-1, bucket)
+                        else:
+                            _add_macs(macs, bucket)
+                        continue
+                else:
+                    sp_prod = _shape_numel(spatial_out)
+                    if sp_prod == _SENTINEL_OVERFLOW:
+                        overflow = True
+                        unestimated += 1
+                        continue
+                    if sp_prod is not None:
+                        m1 = _safe_mul(n_batch, c_out)
+                        m2 = _safe_mul(sp_prod, c_in_per_g)
+                        m3 = _safe_mul(m1, m2) if (m1 is not None and m2 is not None) else None
+                        macs = _safe_mul(m3, k_prod) if m3 is not None else None
+                        if macs is None:
+                            overflow = True
+                            _add_macs(-1, bucket)
+                        else:
+                            _add_macs(macs, bucket)
+                        continue
+            unknown_shapes += 1
+            unestimated += 1
+            continue
+
+        if op in ("MaxPool", "AveragePool"):
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            k_dims = attrs.get("kernel_shape")
+            if x_shape is not None and len(x_shape) >= 3 and isinstance(k_dims, list) and k_dims:
+                strides = attrs.get("strides") if isinstance(attrs.get("strides"), list) else []
+                dilations = attrs.get("dilations") if isinstance(attrs.get("dilations"), list) else []
+                pads = attrs.get("pads") if isinstance(attrs.get("pads"), list) else []
+                auto_pad = str(attrs.get("auto_pad") or "")
+                ceil_mode = int(attrs.get("ceil_mode", 0)) != 0
+                sp_out, attrs_ok = _compute_conv_spatial_out(
+                    x_shape[2:], [int(v) for v in k_dims], strides, dilations, pads, auto_pad, ceil_mode=ceil_mode
+                )
+                if attrs_ok:
+                    out_sh = [x_shape[0], x_shape[1], *sp_out]
+                    _store_shape(out_name, out_sh)
+                    _record_activation(out_sh, 4, out_name)
+                else:
+                    unknown_shapes += 1
+            else:
+                unknown_shapes += 1
+            continue
+
+        if op in ("GlobalAveragePool", "GlobalMaxPool", "QLinearGlobalAveragePool"):
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            if x_shape is not None and len(x_shape) >= 3 and out_name:
+                # R3-M04: respect channels_last=1 on com.microsoft::QLinearGlobalAveragePool (NHWC).
+                if op == "QLinearGlobalAveragePool" and int(attrs.get("channels_last", 0)) != 0:
+                    out_sh = [x_shape[0], *([1] * (len(x_shape) - 2)), x_shape[-1]]
+                else:
+                    out_sh = [x_shape[0], x_shape[1], *([1] * (len(x_shape) - 2))]
+                _store_shape(out_name, out_sh)
+                _record_activation(out_sh, 1 if op == "QLinearGlobalAveragePool" else 4, out_name)
+            else:
+                unknown_shapes += 1
+            continue
+
+        if op == "Transpose":
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            if x_shape is None or not out_name:
+                unknown_shapes += 1
+                continue
+            perm = attrs.get("perm")
+            if isinstance(perm, list):
+                if len(perm) != len(x_shape) or sorted(int(p) for p in perm) != list(range(len(x_shape))):
+                    unknown_shapes += 1
+                    continue
+                _store_shape(out_name, [x_shape[int(p)] for p in perm])
+                _record_activation([x_shape[int(p)] for p in perm], 4, out_name)
+            else:
+                rev_sh = list(reversed(x_shape))
+                _store_shape(out_name, rev_sh)
+                _record_activation(rev_sh, 4, out_name)
+            continue
+
+        if op == "Concat":
+            if not in_names or not out_name or "axis" not in attrs:
+                unknown_shapes += 1
+                continue
+            in_shapes = [shapes.get(n) for n in in_names]
+            if any(s is None for s in in_shapes):
+                unknown_shapes += 1
+                continue
+            first = in_shapes[0]
+            assert first is not None
+            rank = len(first)
+            if rank == 0 or any(s is None or len(s) != rank for s in in_shapes):
+                unknown_shapes += 1
+                continue
+            axis = int(attrs["axis"])
+            if axis < 0:
+                axis += rank
+            if not (0 <= axis < rank):
+                unknown_shapes += 1
+                continue
+            out_shape = list(first)
+            valid_concat = True
+            axis_sum: int | None = 0
+            for s in in_shapes:
+                assert s is not None
+                for ax_i in range(rank):
+                    if ax_i == axis:
+                        d = s[ax_i]
+                        if d is None:
+                            axis_sum = None
+                        elif axis_sum is not None:
+                            if d < 0 or axis_sum > _MAX_SAFE_NUMEL - d:
+                                overflow = True
+                                valid_concat = False
+                                break
+                            axis_sum += d
+                    elif out_shape[ax_i] is not None and s[ax_i] is not None and out_shape[ax_i] != s[ax_i]:
+                        valid_concat = False
+                        break
+                    elif out_shape[ax_i] is None:
+                        out_shape[ax_i] = s[ax_i]
+                if not valid_concat:
+                    break
+            if valid_concat:
+                out_shape[axis] = axis_sum
+                _store_shape(out_name, out_shape)
+                _record_activation(out_shape, 4, out_name)
+            else:
+                unknown_shapes += 1
+            continue
+
+        if op == "DepthToSpace":
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            b = int(attrs.get("blocksize") or 0)
+            if x_shape is not None and len(x_shape) == 4 and b > 0 and out_name:
+                n, c, h, w = x_shape
+                bb = _safe_mul(b, b)
+                if bb is None or bb <= 0:
+                    overflow = True
+                    unknown_shapes += 1
+                    continue
+                if c is None or c % bb != 0:
+                    unknown_shapes += 1
+                    continue
+                h_out = _safe_mul(h, b) if h is not None else None
+                w_out = _safe_mul(w, b) if w is not None else None
+                if (h is not None and h_out is None) or (w is not None and w_out is None):
+                    overflow = True
+                    unknown_shapes += 1
+                    continue
+                out_sh = [n, c // bb, h_out, w_out]
+                _store_shape(out_name, out_sh)
+                _record_activation(out_sh, 4, out_name)
+            continue
+
+        if op in ("Gemm", "MatMul", "MatMulInteger", "QLinearMatMul"):
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            w_idx = 3 if op == "QLinearMatMul" else 1
+            w_name = in_names[w_idx] if len(in_names) > w_idx else ""
+            w_shape = shapes.get(w_name) if w_name else None
+            if x_shape is None or w_shape is None or not x_shape or not w_shape:
+                unestimated += 1
+                continue
+            w_dtype = init_dtypes.get(w_name, "float32")
+            bucket = _precision_bucket(op, w_dtype)
+            w_numel = _shape_numel(w_shape)
+            if w_numel is not None and w_numel != _SENTINEL_OVERFLOW and w_name in init_shapes:
+                used_weight_dtypes[w_dtype] += w_numel
+            if op == "Gemm":
+                trans_a = int(attrs.get("transA", 0)) != 0
+                trans_b = int(attrs.get("transB", 0)) != 0
+                if len(x_shape) != 2 or len(w_shape) != 2:
+                    unestimated += 1
+                    continue
+                m_dim = x_shape[1] if trans_a else x_shape[0]
+                k_a = x_shape[0] if trans_a else x_shape[1]
+                k_b = w_shape[1] if trans_b else w_shape[0]
+                n_dim = w_shape[0] if trans_b else w_shape[1]
+                if k_a is not None and k_b is not None and k_a != k_b:
+                    unestimated += 1
+                    continue
+                k_dim = k_a if k_a is not None else k_b
+                if out_name:
+                    out_sh = [m_dim, n_dim]
+                    _store_shape(out_name, out_sh)
+                    _record_activation(out_sh, 4, out_name)
+                if m_dim is None or k_dim is None or n_dim is None:
+                    unestimated += 1
+                    continue
+                m1 = _safe_mul(m_dim, k_dim)
+                macs = _safe_mul(m1, n_dim) if m1 is not None else None
+                if macs is None:
+                    _add_macs(-1, bucket)
+                else:
+                    _add_macs(macs, bucket)
+            else:
+                # Full ONNX/NumPy MatMul batch broadcasting + 1-D promotion (M-05)
+                a_1d = len(x_shape) == 1
+                b_1d = len(w_shape) == 1
+                ax: list[int | None] = [1, x_shape[0]] if a_1d else list(x_shape)
+                bx: list[int | None] = [w_shape[0], 1] if b_1d else list(w_shape)
+                m_dim = ax[-2]
+                k_a = ax[-1]
+                k_b = bx[-2]
+                n_dim = bx[-1]
+                if k_a is not None and k_b is not None and k_a != k_b:
+                    unestimated += 1
+                    continue
+                batch = _broadcast_shapes(ax[:-2], bx[:-2])
+                if batch is None:
+                    unestimated += 1
+                    continue
+                out_sh = list(batch)
+                if not a_1d:
+                    out_sh.append(m_dim)
+                if not b_1d:
+                    out_sh.append(n_dim)
+                if out_name:
+                    _store_shape(out_name, out_sh)
+                    _record_activation(out_sh, 4, out_name)
+                b_prod = _shape_numel(batch)
+                k_dim = k_a if k_a is not None else k_b
+                if b_prod == _SENTINEL_OVERFLOW:
+                    _add_macs(-1, bucket)
+                elif b_prod is None or m_dim is None or k_dim is None or n_dim is None:
+                    unestimated += 1
+                else:
+                    m1 = _safe_mul(b_prod, m_dim)
+                    m2 = _safe_mul(k_dim, n_dim)
+                    macs = _safe_mul(m1, m2) if (m1 is not None and m2 is not None) else None
+                    if macs is None:
+                        _add_macs(-1, bucket)
+                    else:
+                        _add_macs(macs, bucket)
+            continue
+
+        if op == "Flatten":
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            axis = int(attrs.get("axis", 1))
+            if x_shape is not None and out_name:
+                if axis < 0:
+                    axis += len(x_shape)
+                if 0 <= axis <= len(x_shape):
+                    d0 = _shape_numel(x_shape[:axis])
+                    d1 = _shape_numel(x_shape[axis:])
+                    if d0 == _SENTINEL_OVERFLOW or d1 == _SENTINEL_OVERFLOW:
+                        overflow = True
+                    else:
+                        out_sh = [d0, d1]
+                        _store_shape(out_name, out_sh)
+                        # R3-M02: register Flatten/alias output in live_bytes so downstream MatMul/Conv counts both buffers.
+                        _record_activation(out_sh, 4, out_name)
+            continue
+
+        if op == "Reshape" and len(in_names) >= 2 and out_name:
+            x_shape = shapes.get(in_names[0])
+            target_dims = init_int_values.get(in_names[1])
+            target_sh = init_shapes.get(in_names[1])
+            allowzero = int(attrs.get("allowzero", 0)) != 0
+            if (
+                x_shape is None
+                or target_dims is None
+                or (target_sh is not None and len(target_sh) != 1)
+                or len(target_dims) > _MAX_SHAPE_RANK
+            ):
+                unknown_shapes += 1
+                continue
+            x_numel = _shape_numel(x_shape)
+            if x_numel == _SENTINEL_OVERFLOW:
+                overflow = True
+                unknown_shapes += 1
+                continue
+            resolved: list[int | None] = []
+            infer_idx: int | None = None
+            valid_reshape = True
+            for idx_t, td in enumerate(target_dims):
+                if td == 0 and not allowzero:
+                    if idx_t >= len(x_shape):
+                        valid_reshape = False
+                        break
+                    resolved.append(x_shape[idx_t])
+                elif td == -1:
+                    if infer_idx is not None:
+                        valid_reshape = False
+                        break
+                    infer_idx = idx_t
+                    resolved.append(None)
+                elif td > 0 or (td == 0 and allowzero):
+                    resolved.append(td)
+                else:
+                    valid_reshape = False
+                    break
+            if not valid_reshape:
+                unknown_shapes += 1
+                continue
+            if infer_idx is not None:
+                if x_numel is None:
+                    resolved[infer_idx] = None
+                else:
+                    known_prod = 1
+                    ok_prod = True
+                    for idx_t, rv in enumerate(resolved):
+                        if idx_t == infer_idx:
+                            continue
+                        if rv is None or rv <= 0:
+                            ok_prod = False
+                            break
+                        p_next = _safe_mul(known_prod, rv)
+                        if p_next is None:
+                            overflow = True
+                            ok_prod = False
+                            break
+                        known_prod = p_next
+                    if not ok_prod or known_prod <= 0 or x_numel % known_prod != 0:
+                        unknown_shapes += 1
+                        continue
+                    resolved[infer_idx] = x_numel // known_prod
+            # R2-M08: enforce exact element-count conservation!
+            out_numel = _shape_numel(resolved)
+            if out_numel == _SENTINEL_OVERFLOW:
+                overflow = True
+                unknown_shapes += 1
+                continue
+            if x_numel is not None and out_numel is not None and x_numel != out_numel:
+                unknown_shapes += 1
+                continue
+            _store_shape(out_name, resolved)
+            _record_activation(resolved, 4, out_name)
+            continue
+
+        if op == "QLinearAdd":
+            if len(in_names) < 8 or not out_name:
+                unknown_shapes += 1
+                continue
+            sa = shapes.get(in_names[0])
+            sb = shapes.get(in_names[3])
+            if sa is None or sb is None:
+                unknown_shapes += 1
+                continue
+            bc = _broadcast_shapes(sa, sb)
+            if bc is None:
+                unknown_shapes += 1
+                continue
+            _store_shape(out_name, bc)
+            _record_activation(bc, 1, out_name)
+            continue
+
+        if op in ("Squeeze", "Unsqueeze"):
+            x_shape = shapes.get(in_names[0]) if in_names else None
+            if x_shape is None or not out_name:
+                unknown_shapes += 1
+                continue
+            raw_axes = attrs.get("axes")
+            if raw_axes is None and len(in_names) >= 2:
+                raw_axes = init_int_values.get(in_names[1])
+            if op == "Squeeze":
+                if raw_axes is None:
+                    # Omitted axes squeezes all known singleton dimensions (R2-M09).
+                    if any(d is None for d in x_shape):
+                        unknown_shapes += 1
+                        continue
+                    squeezed_sh = [d for d in x_shape if d != 1]
+                    _store_shape(out_name, squeezed_sh)
+                    _record_activation(squeezed_sh, 4, out_name)
+                    continue
+                if not isinstance(raw_axes, list):
+                    unknown_shapes += 1
+                    continue
+                norm_axes = [a + len(x_shape) if a < 0 else a for a in raw_axes]
+                if (
+                    len(set(norm_axes)) != len(norm_axes)
+                    or any(not (0 <= a < len(x_shape)) for a in norm_axes)
+                    or any(x_shape[a] != 1 for a in norm_axes)
+                ):
+                    unknown_shapes += 1
+                    continue
+                drop = set(norm_axes)
+                squeezed_sh = [d for i, d in enumerate(x_shape) if i not in drop]
+                _store_shape(out_name, squeezed_sh)
+                _record_activation(squeezed_sh, 4, out_name)
+            else:
+                if not isinstance(raw_axes, list) or not raw_axes:
+                    unknown_shapes += 1
+                    continue
+                new_rank = len(x_shape) + len(raw_axes)
+                if new_rank > _MAX_SHAPE_RANK:
+                    overflow = True
+                    unknown_shapes += 1
+                    continue
+                ins = sorted(a + new_rank if a < 0 else a for a in raw_axes)
+                if any(not (0 <= a < new_rank) for a in ins) or len(set(ins)) != len(ins):
+                    unknown_shapes += 1
+                    continue
+                out_sh = list(x_shape)
+                for a in ins:
+                    out_sh.insert(a, 1)
+                _store_shape(out_name, out_sh)
+                _record_activation(out_sh, 4, out_name)
+            continue
+
+        if op in _BROADCAST_OPS:
+            if not in_names or not out_name:
+                unknown_shapes += 1
+                continue
+            # R2-H11: broadcast across ALL inputs (critical for variadic Max/Min).
+            cur_bc = shapes.get(in_names[0])
+            if cur_bc is None:
+                unknown_shapes += 1
+                continue
+            for nm in in_names[1:]:
+                sn = shapes.get(nm)
+                if sn is None:
+                    cur_bc = None
+                    break
+                cur_bc = _broadcast_shapes(cur_bc, sn)
+                if cur_bc is None:
+                    break
+            if cur_bc is None:
+                unknown_shapes += 1
+                continue
+            _store_shape(out_name, cur_bc)
+            _record_activation(cur_bc, 4, out_name)
+            continue
+
+        if op in _SHAPE_PRESERVING_OPS:
+            if in_names and out_name:
+                x_shape = shapes.get(in_names[0])
+                if x_shape is not None:
+                    _store_shape(out_name, list(x_shape))
+                    _record_activation(x_shape, 4, out_name)
+            continue
+
+        # R2-H03: unknown / unimplemented ops (e.g. Einsum, custom domains) FAIL CLOSED as unestimated!
+        unestimated += 1
+
+    total_macs = sum(macs_by_prec.values())
+    if overflow:
+        status = "OVERFLOW"
+        est_macs = _MAX_SAFE_NUMEL
+    elif unestimated > 0 or unknown_shapes > 0:
+        status = "PARTIAL"
+        est_macs = min(_MAX_SAFE_NUMEL, max(total_macs, param_count))
+    else:
+        status = "COMPLETE"
+        est_macs = min(_MAX_SAFE_NUMEL, max(total_macs, param_count))
+    dom_dtype = used_weight_dtypes.most_common(1)[0][0] if used_weight_dtypes else "float32"
+    return _MacsSummary(
+        estimated_macs=est_macs,
+        status=status,
+        overflow=overflow,
+        unestimated_nodes=unestimated,
+        unknown_shapes=unknown_shapes,
+        activation_bytes=activation_bytes,
+        macs_by_precision=dict(sorted(macs_by_prec.items())),
+        dominant_weight_dtype=dom_dtype,
+    )
+
+
 def _inspect_onnx_impl(
     file_name: str,
     raw_bytes: bytes,
@@ -612,14 +1527,34 @@ def _inspect_onnx_impl(
     inputs: list[TensorSpec] = []
     outputs: list[TensorSpec] = []
     op_counts: Counter[str] = Counter()
+    dtype_numel: Counter[str] = Counter()
+    init_meta_sink: list[tuple[str, list[int], int]] = []
+    init_shapes: dict[str, list[int]] = {}
+    init_dtypes: dict[str, str] = {}
+    init_int_values: dict[str, list[int]] = {}
+    graph_nodes_meta: list[tuple[str, list[str], list[str], dict[str, Any]]] = []
+    top_op_counts: Counter[str] = Counter()
     audit = _TensorAudit()
     weight_hasher = hashlib.sha256()
 
     def tensor(buf: memoryview, depth: int, location: str, *, role: str, top: bool = False) -> None:
         nonlocal param_count
+        sink = init_meta_sink if (top and role == "initializer") else None
         size = _parse_initializer_details(
-            buf, weight_hasher if top else None, audit, location, depth
+            buf,
+            weight_hasher if top else None,
+            audit,
+            location,
+            depth,
+            meta_sink=sink,
+            int_values_sink=init_int_values if (top and role == "initializer") else None,
         )
+        if sink:
+            tname, tdims, tdtype = sink.pop()
+            if len(init_shapes) < _MAX_TRACKED_SHAPES:
+                init_shapes[tname] = tdims
+                init_dtypes[tname] = ELEM_TYPE_NAMES.get(tdtype, "float32")
+            dtype_numel[ELEM_TYPE_NAMES.get(tdtype, "float32")] += size
         if role == "initializer":
             param_count += size
             if param_count > _MAX_SAFE_NUMEL:
@@ -635,7 +1570,13 @@ def _inspect_onnx_impl(
                     sub, depth + 1, location + "/" + suffix, role=role if key == 1 else "indices"
                 )
 
-    def attribute(buf: memoryview, depth: int, location: str, op: str) -> None:
+    def attribute(
+        buf: memoryview,
+        depth: int,
+        location: str,
+        op: str,
+        attr_sink: dict[str, Any] | None = None,
+    ) -> None:
         # AttributeProto uses fields 6 and 11 for graphs. Fields 7 and 8 are
         # repeated numeric attributes and can be length-delimited when packed.
         name = next(
@@ -648,26 +1589,55 @@ def _inspect_onnx_impl(
                 graph(value, depth + 1, location)
             elif wire == 2 and key in (5, 10):
                 tensor(value, depth + 1, location, role="attribute")
+                # R2-M10: capture Constant node TensorProto shape/dtype/int64 values in the SAME branch.
+                if attr_sink is not None and op == "Constant" and name == "value" and key == 5:
+                    attr_sink["_const_tensor"] = value
             elif wire == 2 and key in (22, 23):
                 sparse(value, depth + 1, location, "attribute")
             elif op == "Constant" and key in (2, 7) and wire in (2, 5):
                 count = _count_nonfinite_weight_bytes(1, value)
                 if count:
                     audit.report(location, "nonfinite", count)
+            elif attr_sink is not None:
+                if name in _TRACKED_INT_ATTRS or (op == "Gemm" and name in ("transA", "transB")):
+                    if key == 3 and wire == 0:
+                        attr_sink[name] = _to_signed_int64(int(value))
+                    elif key == 8 and wire in (0, 2):
+                        existing = attr_sink.setdefault(name, [])
+                        if isinstance(existing, list) and len(existing) < _MAX_SHAPE_ATTR_LEN:
+                            for iv in _integers(value):
+                                if len(existing) >= _MAX_SHAPE_ATTR_LEN:
+                                    break
+                                existing.append(iv)
+                elif name == "auto_pad" and key == 4 and wire == 2:
+                    attr_sink[name] = _decode_str(value)
 
     def node(buf: memoryview, depth: int, location: str, top: bool) -> None:
         nonlocal node_count
         op = "Unknown"
         canonical_length = 0
+        node_inputs: list[str] = []
+        node_outputs: list[str] = []
+        node_attrs: dict[str, Any] = {}
+        node_domain = ""
         for key, wire, value in _iter_fields(buf, depth):
             if key == 4 and wire == 2:
                 op = _decode_str(value) or "Unknown"
+            elif top and key == 7 and wire == 2:
+                node_domain = _decode_str(value)
+            elif top and key == 1 and wire == 2:
+                node_inputs.append(_decode_str(value))
+            elif top and key == 2 and wire == 2:
+                node_outputs.append(_decode_str(value))
             if top:
                 canonical_length += 16 if wire == 0 else 12 + len(value)
+        if top and node_domain:
+            node_attrs["_domain"] = node_domain
         location += f"/{op[:120]}[{node_count}]"
         node_count += 1
         op_counts[op] += 1
         if top:
+            top_op_counts[op] += 1
             # Hash each field in order without copying an embedded graph or
             # Constant tensor into a second full-size canonical node buffer.
             weight_hasher.update(b"NODE" + struct.pack("<I", canonical_length))
@@ -679,7 +1649,37 @@ def _inspect_onnx_impl(
                     weight_hasher.update(struct.pack("<III", key, wire, len(value)))
                     weight_hasher.update(value)
             if key == 5 and wire == 2:
-                attribute(value, depth + 1, location, op)
+                attribute(value, depth + 1, location, op, node_attrs if top else None)
+        if top:
+            if len(graph_nodes_meta) >= _MAX_ONNX_NODES:
+                raise ValueError("ONNX graph node count exceeds safety limit.")
+            const_buf = node_attrs.pop("_const_tensor", None)
+            if const_buf is not None and node_outputs and len(init_shapes) < _MAX_TRACKED_SHAPES:
+                cdims: list[int] = []
+                cdtype = 0
+                craw = b""
+                cints: list[int] = []
+                for ck, cw, cv in _iter_fields(const_buf, depth + 1):
+                    if ck == 1 and cw in (0, 2):
+                        cdims.extend(_integers(cv))
+                    elif ck == 2 and cw == 0:
+                        cdtype = int(cv)
+                    elif ck == 7 and cw in (0, 2):
+                        cints.extend(_integers(cv))
+                    elif ck == 9 and cw == 2:
+                        craw = bytes(cv)
+                if all(d >= 0 for d in cdims):
+                    init_shapes[node_outputs[0]] = cdims
+                    init_dtypes[node_outputs[0]] = ELEM_TYPE_NAMES.get(cdtype, "float32")
+                    cnumel = 1
+                    for d in cdims:
+                        cnumel *= d
+                    if cdtype == 7 and 0 < cnumel <= _MAX_SHAPE_RANK and len(init_int_values) < _MAX_TRACKED_SHAPES:
+                        if len(cints) == cnumel:
+                            init_int_values[node_outputs[0]] = cints
+                        elif len(craw) == cnumel * 8:
+                            init_int_values[node_outputs[0]] = list(struct.unpack(f"<{cnumel}q", craw))
+            graph_nodes_meta.append((op, node_inputs, node_outputs, node_attrs))
 
     def graph(buf: memoryview, depth: int, location: str, top: bool = False) -> None:
         nonlocal init_count, graph_name
@@ -754,6 +1754,8 @@ def _inspect_onnx_impl(
         else:
             for ref in audit.external:
                 audit.report(ref.location, "external_unverified")
+    macs_summary = _estimate_graph_macs(inputs, init_shapes, init_dtypes, init_int_values, graph_nodes_meta, param_count)
+    quantized_op_count = sum(top_op_counts.get(op, 0) for op in _QUANTIZED_OPS)
     return OnnxInspectReport(
         file_name=file_name,
         file_format="ONNX ModelProto",
@@ -781,6 +1783,15 @@ def _inspect_onnx_impl(
         tensor_issue_count=audit.malformed,
         attribute_tensor_count=audit.attributes,
         tensor_findings=audit.findings,
+        estimated_macs=macs_summary.estimated_macs,
+        quantized_op_count=quantized_op_count,
+        dominant_weight_dtype=macs_summary.dominant_weight_dtype,
+        macs_status=macs_summary.status,
+        macs_overflow=macs_summary.overflow,
+        unestimated_node_count=macs_summary.unestimated_nodes,
+        unknown_shape_count=macs_summary.unknown_shapes,
+        estimated_activation_bytes=macs_summary.activation_bytes,
+        macs_by_precision=macs_summary.macs_by_precision,
     )
 
 
