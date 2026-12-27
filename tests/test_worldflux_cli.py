@@ -1,4 +1,4 @@
-"""Unit & CLI integration tests for clean-room open-core `worldflux-cli`."""
+"""Unit & CLI integration tests for `worldflux-cli`."""
 
 from __future__ import annotations
 
@@ -204,7 +204,7 @@ def test_onnx_inspector_and_warehouse_mcap_parity(tmp_path: Path, capsys) -> Non
     assert main(["init-action", "--output", str(wf_out)]) == 0
     capsys.readouterr()
     workflow = wf_out.read_text(encoding="utf-8")
-    assert "worldflux/safety-gate-action@3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5" in workflow
+    assert "worldflux/safety-gate-action@5701c4a643c3e666e64521eb83d9224ca05ffa4d" in workflow
     assert "profile: iso15066" in workflow
     assert "fail-on: regression-or-incomparable" in workflow
     assert main(["doctor"]) == 0
@@ -4940,7 +4940,7 @@ def test_ci_gate_cli_symmetry_and_github_action_yml(tmp_path: Path, monkeypatch,
     action_yml = REPO_ROOT / "integrations" / "github-safety-action" / "action.yml"
     yml_text = action_yml.read_text(encoding="utf-8")
     assert "worldflux test --suite" not in yml_text
-    assert "worldflux-cli>=2.6.3" in yml_text
+    assert "worldflux-cli>=3.0.0,<4.0.0" in yml_text
     for expected_key in (
         "branding:",
         "mode:",
@@ -4997,7 +4997,7 @@ def test_round2_p0_fixes_scaffolds_multiframe_zstd_parquet_and_verify_cmds(tmp_p
     assert main(["init-action", "--profile", "warehouse-amr", "--ignore-non-kinematic", "--output", str(gh_out)]) == 0
     capsys.readouterr()
     gh_txt = gh_out.read_text(encoding="utf-8")
-    assert "worldflux/safety-gate-action@3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5" in gh_txt
+    assert "worldflux/safety-gate-action@5701c4a643c3e666e64521eb83d9224ca05ffa4d" in gh_txt
     assert "profile: warehouse-amr" in gh_txt
     assert "ignore-non-kinematic: 'true'" in gh_txt
 

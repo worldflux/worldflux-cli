@@ -154,7 +154,7 @@ def test_package_version_matches_pyproject_toml() -> None:
         version = match.group(1)
     else:
         version = tomllib.loads(raw)["project"]["version"]
-    assert version == worldflux_cli.__version__ == "2.6.3"
+    assert version == worldflux_cli.__version__ == "3.0.0"
 
 
 def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -194,10 +194,17 @@ def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkey
     assert "--ignore-non-kinematic" not in hint
 
     lic = (Path(__file__).resolve().parents[1] / "LICENSE").read_text(encoding="utf-8")
-    assert "Apache License" in lic
-    assert "Version 2.0, January 2004" in lic
-    assert "9. Accepting Warranty or Additional Liability." in lic
-    assert "END OF TERMS AND CONDITIONS" in lic
+    assert lic.startswith("Business Source License 1.1")
+    assert "Licensor: yoshihyoda (WorldFlux)" in lic
+    assert "WorldFlux CLI (worldflux-cli) v3.0.0" in lic
+    assert "Additional Use Grant:" in lic
+    assert "Change Date: 2030-12-27" in lic
+    assert "Change License: Apache-2.0" in lic
+    assert "Covenants of Licensor" in lic
+    normalized = " ".join(lic.split())
+    assert "make non-production use of the Licensed Work" in normalized
+    assert "fourth anniversary" in normalized
+    assert "Nothing in this Additional Use Grant limits" in normalized
 
 
 def test_validate_repro_sample_row_rejects_non_finite_and_negative_semantics() -> None:
@@ -265,7 +272,7 @@ def test_action_yml_supports_offline_and_wheelhouse_dir(tmp_path: Path) -> None:
 
     install_step = next(s for s in config["runs"]["steps"] if "Install worldflux-cli" in s["name"])
     script = install_step["run"]
-    assert "worldflux-cli>=2.6.3,<3.0.0" in script
+    assert "worldflux-cli>=3.0.0,<4.0.0" in script
     assert "--no-index" in script
     assert "--find-links" in script
 
@@ -282,7 +289,7 @@ def test_action_yml_supports_offline_and_wheelhouse_dir(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = bin_dir / "wflux"
-    stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+    stub.write_text('#!/usr/bin/env bash\necho "wflux 3.0.0"\n', encoding="utf-8", newline="\n")
     stub.chmod(0o755)
     base_env = {
         "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.environ.get("PATH", ""))),

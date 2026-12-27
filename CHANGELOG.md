@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.0
+
+- Changed the license for this release to Business Source License 1.1 (`BUSL-1.1`), with a Change Date of 2030-12-27 and a Change License of Apache-2.0.
+- Added an Additional Use Grant for limited internal evaluation and advisory-only CI/CD.
+- Preserved all rights previously granted under Apache-2.0 for versions 2.6.0 through 2.6.3.
+- Updated package metadata, generated license identifiers and licensing documentation.
+- Clarified the scope of engineering verdicts and experimental standards-oriented commands.
+- Preserved existing CLI commands, evaluation behavior and evidence formats.
+
 ## 2.6.3 (2026-12-23)
 
 - Eliminated all remaining unbounded `.read_bytes()` calls across `compliance_packs.py` (94 paths) and `cli.py` (including signing keys capped at `1 MiB`, RFC 3161 DER tokens capped at `16 MiB`, and directory/config loaders using `read_bounded_input_bytes(..., max_bytes=...)`).

@@ -249,7 +249,7 @@ def render_html_report(
       </div>
       {policy_summary(report)}
       {report_table("Recorded safety checks", ("Gate", "Family", "Rule", "Result", "Metric", "Detail"), ''.join(rows))}
-      <p class="foot">Generated offline by <code>worldflux-cli</code> (Apache-2.0). Full 512-scenario counterfactual sweeps &amp; PRM-DPO post-training: <a href="https://worldflux.ai/benchmark">https://worldflux.ai/benchmark</a></p>
+      <p class="foot">Generated offline by <code>worldflux-cli</code> (BUSL-1.1). Full 512-scenario counterfactual sweeps &amp; PRM-DPO post-training: <a href="https://worldflux.ai/benchmark">https://worldflux.ai/benchmark</a></p>
     </div>
   </main>
 </body>

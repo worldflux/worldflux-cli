@@ -1,8 +1,65 @@
 # worldflux-cli
 
-Use `wflux` to inspect a robot recording, find which checks changed between runs, and save an HTML report you can open offline. The CLI also checks LeRobot datasets and ONNX tensor storage. Built-in limits: `7` standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression.
+[Docs](https://worldflux.ai/docs) · [Local Browser Inspector (/audit)](https://worldflux.ai/audit) · [Benchmarks](https://worldflux.ai/benchmark) · [Safety CI Guides](https://worldflux.ai/guides) · [GitHub Source](https://github.com/worldflux/worldflux-cli) · [GitHub Action](https://github.com/worldflux/safety-gate-action)
 
-Keep your existing viewer, data pipeline, and dataset QC tools: Alloy Robotics (cloud storage and SQL/MCP search), Hebbian HFlow (ingestion and provenance), `lerobot-doctor` (single LeRobot dataset QC), Foxglove, Lichtblick, Rerun, Kepler, `ros2_medkit`, and PlotJuggler. Add `wflux diff` solely as the zero-upload CPU PR merge gate (`exit 2` regression / `exit 3` incomparable), then inspect `--export-repro` slices back in your viewer.
+Quick demo with zero global install: `uvx --from worldflux-cli wflux quickstart --demo --format text`
+
+Compare two robot recordings, identify which engineering checks regressed, and export evidence for human review. Run locally on a CPU. Start with synthetic data without a robot or cloud account.
+
+Use `wflux mod-gate` to review a change against a released recording, `wflux runtime-audit` to investigate command and feedback anomalies, and `wflux diff` to identify regressions or incomparable inputs.
+
+**Scope and limitations**
+
+WorldFlux provides engineering screening and evidence-generation tools. Its results do not establish physical safety, regulatory conformity, certification, or a legal determination of substantial modification.
+
+`RELEASE_APPROVED` means that the configured engineering gate passed for the available evidence. It does not constitute authorization to release a machine, a safety certification, or approval by a regulator. Responsibility for release decisions remains with the authorized human reviewer.
+
+**Experimental features**
+
+This distribution includes 93 supplementary standards-oriented commands and 98 `init-*` commands, of which three are core setup commands and 95 are additional integration templates. Supplementary checks and templates are experimental screening aids requiring independent review. Their presence does not imply validated coverage of the referenced standards.
+
+The legacy command name `nom-004-stps-2020` refers to an experimental check associated with the draft PROY-NOM-004-STPS-2020. Its name and generated labels must not be interpreted as evidence that this draft is an enacted standard or that the checks establish compliance. Verify the applicable edition and legal status independently. The official Mexican standards catalogue lists NOM-004-STPS-1999 as in force at the time of this release review.
+
+**Data handling**
+
+The installed CLI can perform the local sample, inspection and comparison workflow without uploading recordings. Package installation, hosted CI, external timestamp requests, agent clients and artifact publishing can involve network communication. Review your environment and sharing settings before processing private data.
+
+**Licensing and non-retroactivity**
+
+WorldFlux CLI v3.0.0 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
+
+Non-production use is free. The Additional Use Grant permits limited internal evaluation and advisory-only CI/CD under the conditions in the license. Production gating and commercial operation of the CLI for third-party audit or hosted services require a separate commercial license unless otherwise permitted by the applicable license.
+
+The Change Date is 2030-12-27 and the Change License is Apache-2.0, subject to the earlier conversion provision in the license.
+
+Versions v2.6.0 through v2.6.3 were released under Apache-2.0. This transition does not revoke, restrict or otherwise alter rights previously granted for those versions. Copies and modifications of those earlier versions remain subject to their applicable license terms.
+
+Check `wflux --version` and the LICENSE accompanying the version you actually install. The unversioned installation command below selects the available PyPI release. To evaluate this checkout before its publication, install it from the repository root with `python -m pip install .` in a fresh environment.
+
+## Core commands
+
+| Workflow | Command | What you get |
+| --- | --- | --- |
+| Review a robot modification | `wflux mod-gate baseline.jsonl candidate.jsonl --mass-kg 85 --format json --out change.json` | A change assessment, triggered checks and a SHA-256 evidence digest. Use the actual robot mass. |
+| Check a modification receipt | `wflux verify-mod-gate change.json` | An unsigned integrity check of the exported receipt. |
+| Investigate runtime anomalies | `wflux runtime-audit candidate.jsonl` | Findings on command clamping, stale feedback and other runtime anomalies. |
+| Compare recordings in CI | `wflux diff baseline.jsonl candidate.jsonl --fail-on regression-or-incomparable` | Exit 2 for a detected regression and 3 for incomparable inputs. Check the current receipt to distinguish findings from execution errors. |
+| Inspect a recording | `wflux inspect candidate.jsonl --report audit.html` | Individual check results and an offline HTML report. |
+| Evaluate a release gate | `wflux gate candidate.jsonl` | An engineering recommendation based on the available evidence. |
+| Review a fleet | `wflux batch ./rollouts/` | Aggregated findings across recordings. |
+| Export an evidence bundle | `wflux compliance-pack ./rollouts/ --out-dir evidence` | Reports, policy settings, artifact hashes and a manifest. |
+| Prepare a customer review | `wflux client-deliverable --help` | Options for assembling a review package with supporting evidence. |
+| Set up CI and policy | `wflux init-action`, `wflux init-gitlab`, `wflux init-policy` | GitHub Actions, GitLab CI and editable policy templates. |
+| Inspect models and datasets | `wflux inspect-onnx`, `wflux curate`, `wflux chunk-audit`, `wflux sim-check` | Static model, dataset, action-chunk and simulation checks. |
+| Control data sharing | `wflux sanitize --help` | Local filtering and telemetry-only export options. |
+| Verify and sign evidence | `wflux verify`, `wflux sign`, `wflux verify-sig` | Evidence digest verification and optional signing. |
+| Try a synthetic example | `wflux quickstart --demo --dir demo --no-ci` | A local demo recording and policy without creating a CI workflow. |
+
+## Input limits
+
+The CLI supports seven standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`), a `512 MiB` raw input pre-read guard and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames).
+
+Pre-filter larger bags, `PointCloud2` or custom CDR messages with `mcap filter`. The `--ignore-non-kinematic` option skips recognized auxiliary topics only after chunk decompression.
 
 ## Try a passing run
 
@@ -88,7 +145,11 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ## Installation and release differences
 
-The walkthrough above works with the [published 2.6.3 wheel](https://pypi.org/project/worldflux-cli/2.6.3/#files) (and earlier `2.6.2` / `2.6.1`). **`worldflux-cli` `2.6.3`** removes all remaining unbounded `.read_bytes()` calls across `compliance_packs.py` and `cli.py` (including `1 MiB` key and `16 MiB` DER caps) and uses dynamic `__version__` in SARIF and mutation reports. Historical offers on older PyPI pages (including yanked `2.6.0`) are superseded by [worldflux.ai](https://worldflux.ai). Upgrade with `python -m pip install "worldflux-cli[all]>=2.6.3,<3.0.0"`, or install this checkout directly with `python -m pip install .` in a fresh environment. Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the revised workflow instructions.
+This checkout targets `worldflux-cli` `3.0.0` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.0.0"`.
+
+The [Apache-2.0 release 2.6.3](https://pypi.org/project/worldflux-cli/2.6.3/) remains available separately. To stay on that release, use `python -m pip install "worldflux-cli[all]==2.6.3"` in a separate environment. Version 2.6.3 includes bounded reads for CLI and compliance-pack operations and dynamic version reporting in SARIF and mutation reports.
+
+Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the workflow instructions.
 
 **If you installed the original 2.6.0 wheel**, its strict export can retain nested labels in the data and file paths in the receipt. It can also replace a previous export after reading a damaged row. Keep inputs and outputs private and use a new destination for every run. Its generated CI templates and MCAP demo also differ.
 
@@ -151,7 +212,7 @@ Review the YAML and change the paths to your **repository-relative** filenames. 
 
 * The generated comparison uses `iso15066` and `regression-or-incomparable` by default. Passing `--fail-on none` makes findings advisory. Input and tool errors still matter. This workflow compares recordings. Use `gate` to enforce absolute limits too.
 * The default token has `contents: read`. The job writes a summary and runner-local files under `worldflux-out/`. Publishing SARIF requires explicit `--publish-sarif`, which grants `security-events: write` and adds an upload step for same-repository pull requests. Review logs, summaries and reports for sensitive filenames and labels.
-* The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
+* The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/5701c4a643c3e666e64521eb83d9224ca05ffa4d/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
 * Both workflows install the **published** package version. Pin `worldflux-cli>=2.6.1,<3.0.0` (rather than the earlier `2.6.0` wheel) when you require atomic diff writes, repro topic filtering, and the revised `sanitize` checks. Update the installer or constraint accordingly.
 * **Air-gapped / self-hosted runners**: Stage wheels on an internet-connected host with `python -m pip download -d ./wheelhouse "worldflux-cli[all]>=2.6.1,<3.0.0"`, transfer `./wheelhouse` to the runner, then pass `wheelhouse-dir: ./wheelhouse` and `offline: 'true'` to `worldflux/safety-gate-action`. When `wflux` and any needed codecs are pre-installed on the runner, pass `offline: 'true'` with no `wheelhouse-dir`. Missing wheels or pre-installed packages fail closed with exit code `2`.
 
@@ -377,6 +438,6 @@ To rotate keys, generate a new key file and sign subsequent artifacts with it. K
 
 ## More help
 
-Use `wflux --help` for the full command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools.
+Use `wflux --help` for the core command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools.
 
 **License boundary**: `worldflux-cli` (`wflux`, source at [github.com/worldflux/worldflux-cli](https://github.com/worldflux/worldflux-cli)) is distributed under **Apache-2.0**. Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use `LICENSE-SDK-EVALUATION.txt` and separate terms.
