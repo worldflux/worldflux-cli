@@ -6,12 +6,15 @@ from array import array
 from dataclasses import dataclass, field
 import bz2
 import csv
+import errno
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import struct
 import tempfile
 from typing import Any
@@ -52,23 +55,129 @@ MAX_MCAP_TIMING_MESSAGES = MAX_FRAMES * 4
 MAX_PARQUET_ROWS = MAX_FRAMES
 
 
-def read_bounded_input_bytes(path: Path, max_bytes: int | None = None) -> bytes:
-    """Reject oversized files before loading bytes into memory to prevent CI runner OOM.
+def read_bounded_input_bytes(
+    path: Path,
+    max_bytes: int | None = None,
+    *,
+    nofollow: bool = False,
+) -> bytes:
+    """Reject oversized or non-regular files via a single opened fd before reading bytes.
 
     Evaluation order:
-    1. Raw file size guard (`MAX_RAW_INPUT_BYTES`, 512 MiB default) via `stat().st_size`
-       before calling `read_bytes()`.
-    2. Decompressed volume guard (`MAX_TOTAL_UNCOMPRESSED_BYTES`, 256 MiB default;
-       `MAX_CHUNK_BYTES`, 64 MiB/chunk) inside MCAP/DB3/Parquet decoders.
+    1. Open a single file descriptor (with `O_NOFOLLOW` when requested) to avoid stat-then-open races.
+    2. Check `stat.S_ISREG(st.st_mode)` and `st.st_size <= limit` on that fd via `os.fstat(fd)`.
+    3. Read at most `limit + 1` bytes from that same fd and verify `len(data) <= limit`.
     """
     limit = MAX_RAW_INPUT_BYTES if max_bytes is None else max_bytes
-    file_size = path.stat().st_size
-    if file_size > limit:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if nofollow and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink input: {path.name}") from exc
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(str(path)) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular input file: {path.name}")
+        if st.st_size > limit:
+            raise ValueError(
+                f"Input file size ({st.st_size} bytes) exceeds {limit} byte in-memory safety limit. "
+                "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux."
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
         raise ValueError(
-            f"Input file size ({file_size} bytes) exceeds {limit} byte in-memory safety limit. "
+            f"Input file size exceeds {limit} byte in-memory safety limit while reading. "
             "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux."
         )
-    return path.read_bytes()
+    return data
+
+
+def read_bounded_file_nofollow(
+    parent_dir: Path,
+    filename: str,
+    *,
+    max_bytes: int,
+    allowed_root: Path | None = None,
+) -> tuple[bytes, Path]:
+    """Read a regular file from `parent_dir/filename` using dir_fd + O_NOFOLLOW + fstat."""
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError(f"Invalid metadata filename: {filename!r}")
+    candidate = parent_dir / filename
+    if candidate.is_symlink() or parent_dir.is_symlink():
+        raise ValueError(f"Refusing symlink or non-file LeRobot metadata: {filename}")
+    resolved = candidate.resolve()
+    if allowed_root is not None:
+        try:
+            resolved.relative_to(allowed_root.resolve())
+        except ValueError as exc:
+            raise PermissionError(
+                f"Metadata path resolves outside allowed --root directory ({allowed_root.resolve()})."
+            ) from exc
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd:
+        dir_fd: int | None = None
+        try:
+            if allowed_root is not None:
+                root_resolved = allowed_root.resolve()
+                parent_resolved = parent_dir.resolve()
+                rel_parent = parent_resolved.relative_to(root_resolved)
+                cur_fd = os.open(os.fspath(root_resolved), os.O_RDONLY | os.O_DIRECTORY)
+                dir_fd = cur_fd
+                for part in rel_parent.parts:
+                    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                    dir_fd = cur_fd
+            else:
+                dir_fd = os.open(os.fspath(parent_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0), dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"Refusing symlink or non-directory LeRobot metadata: {filename}") from exc
+            if exc.errno == errno.ENOENT:
+                raise FileNotFoundError(str(candidate)) from exc
+            raise
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular LeRobot metadata: {filename}")
+            if st.st_size > max_bytes:
+                raise ValueError(
+                    f"Input file size ({st.st_size} bytes) exceeds {max_bytes} byte in-memory safety limit."
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            fh = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(
+                f"Input file size exceeds {max_bytes} byte in-memory safety limit while reading."
+            )
+        return data, resolved
+    return read_bounded_input_bytes(candidate, max_bytes=max_bytes, nofollow=True), resolved
 
 NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
     {
@@ -93,6 +202,74 @@ NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
     }
 )
 
+# Nav2 / auxiliary pose-path schemas whose payload structure MUST be validated
+# before explicit --ignore-non-kinematic exclusion (corrupt payloads fail closed).
+VALIDATED_AUX_ROS2_SCHEMAS: frozenset[str] = frozenset(
+    {
+        "geometry_msgs/msg/posewithcovariancestamped",
+        "geometry_msgs/posewithcovariancestamped",
+        "geometry_msgs/msg/posestamped",
+        "geometry_msgs/posestamped",
+        "nav_msgs/msg/path",
+        "nav_msgs/path",
+    }
+)
+
+
+def _validate_aux_ros2_cdr(schema_name: str, msg_bytes: bytes) -> bool:
+    """Validate CDR encapsulation, ROS 2 Header(s), NUL strings, finite floats, and trailing bytes."""
+    if len(msg_bytes) < 4 or msg_bytes[:2] not in (b"\x00\x01", b"\x00\x00"):
+        return False
+    little_endian = msg_bytes[:2] == b"\x00\x01"
+    endian = "<" if little_endian else ">"
+    body = msg_bytes[4:]
+    norm = schema_name.strip().lower()
+
+    def _valid_trailing(end_off: int) -> bool:
+        rem = len(body) - end_off
+        return 0 <= rem <= 3 and all(b == 0 for b in body[end_off:])
+
+    def _check_finite_f64(start_off: int, count: int) -> int | None:
+        end_off = start_off + 8 * count
+        if end_off > len(body):
+            return None
+        vals = struct.unpack_from(f"{endian}{count}d", body, start_off)
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        return end_off
+
+    try:
+        _ts, _frame, off = _cdr_read_header(body, 0, little_endian=little_endian, require_nul=True)
+        if norm in ("geometry_msgs/msg/posestamped", "geometry_msgs/posestamped"):
+            off = _cdr_align(off, 8)
+            end_off = _check_finite_f64(off, 7)
+            return end_off is not None and _valid_trailing(end_off)
+        if norm in ("geometry_msgs/msg/posewithcovariancestamped", "geometry_msgs/posewithcovariancestamped"):
+            off = _cdr_align(off, 8)
+            # Pose (7 float64 = 56B) + covariance[36] (288B) = 43 float64 (344B)
+            end_off = _check_finite_f64(off, 43)
+            return end_off is not None and _valid_trailing(end_off)
+        if norm in ("nav_msgs/msg/path", "nav_msgs/path"):
+            off = _cdr_align(off, 4)
+            if len(body) < off + 4:
+                return False
+            (n_poses,) = struct.unpack_from(f"{endian}I", body, off)
+            off += 4
+            # Fast-fail before looping; each PoseStamped has at least 12-byte header + 56-byte pose = 68 bytes
+            if n_poses > (len(body) - off) // 68:
+                return False
+            for _ in range(n_poses):
+                _pts, _pframe, off = _cdr_read_header(body, off, little_endian=little_endian, require_nul=True)
+                off = _cdr_align(off, 8)
+                end_off = _check_finite_f64(off, 7)
+                if end_off is None:
+                    return False
+                off = end_off
+            return _valid_trailing(off)
+    except Exception:
+        return False
+    return False
+
 _INTERLOCK_TOPIC_KEYWORDS: tuple[str, ...] = (
     "estop",
     "e_stop",
@@ -112,7 +289,11 @@ class UnsupportedCompressionError(ValueError):
 
 
 class UnsupportedMessageEncodingError(ValueError):
-    """Raised when MCAP binary payloads cannot be decoded safely."""
+    """Raised when binary container payloads cannot be decoded safely."""
+
+    def __init__(self, message: str, *, file_format: str = "MCAP") -> None:
+        super().__init__(message)
+        self.file_format = file_format
 
 
 @dataclass
@@ -152,6 +333,8 @@ class ParsedContainer:
     header_context: RecordingContext = field(default_factory=RecordingContext, repr=False)
     held_clearance_count: int = 0
     held_speed_count: int = 0
+    channel_clock_regression_count: int = 0
+    action_frames: list[dict[str, Any]] | None = None
 
 
 def _read_prefixed_string(buf: bytes | memoryview, off: int) -> tuple[str, int]:
@@ -183,7 +366,7 @@ def _cdr_align(offset: int, align: int) -> int:
     return offset if rem == 0 else offset + (align - rem)
 
 
-def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True) -> tuple[str, int]:
+def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True, *, require_nul: bool = False) -> tuple[str, int]:
     endian = "<" if little_endian else ">"
     off = _cdr_align(off, 4)
     if off + 4 > len(buf):
@@ -193,20 +376,24 @@ def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True) -> tuple[str
     if length == 0 or off + length > len(buf):
         raise ValueError("Truncated CDR string payload")
     raw = buf[off : off + length]
+    if require_nul and not raw.endswith(b"\x00"):
+        raise ValueError("CDR string missing NUL terminator")
     if raw.endswith(b"\x00"):
         raw = raw[:-1]
     return raw.decode("utf-8", errors="replace"), off + length
 
 
-def _cdr_read_header(buf: bytes, off: int, little_endian: bool = True) -> tuple[float, str, int]:
+def _cdr_read_header(buf: bytes, off: int, little_endian: bool = True, *, require_nul: bool = False) -> tuple[float, str, int]:
     """Decode ROS 2 std_msgs/msg/Header (sec int32, nanosec uint32, frame_id string)."""
     endian = "<" if little_endian else ">"
     off = _cdr_align(off, 4)
     if off + 8 > len(buf):
         raise ValueError("Truncated ROS 2 Header stamp")
     sec, nanosec = struct.unpack_from(f"{endian}iI", buf, off)
+    if nanosec >= 1_000_000_000:
+        raise ValueError("Invalid ROS 2 Header nanosec (>= 1e9)")
     off += 8
-    frame_id, off = _cdr_read_str(buf, off, little_endian=little_endian)
+    frame_id, off = _cdr_read_str(buf, off, little_endian=little_endian, require_nul=require_nul)
     ts = float(sec) + float(nanosec) / 1e9
     return ts, frame_id, off
 
@@ -254,7 +441,8 @@ def _decode_ros2_cdr(
     endian = "<" if little_endian else ">"
 
     body = msg_bytes[4:]  # CDR offsets are relative to payload after 4-byte encapsulation header
-    ts_fallback = round(log_time_ns / 1e9, 6) if log_time_ns > 0 else 0.0
+    has_log_ts = log_time_ns >= 0
+    ts_fallback = round(log_time_ns / 1e9, 6) if has_log_ts else 0.0
     norm_schema = schema_name.strip().lower()
 
     if norm_schema in ("std_msgs/msg/bool", "std_msgs/bool"):
@@ -265,7 +453,7 @@ def _decode_ros2_cdr(
         out_bool: dict[str, Any] = {
             "interlock": {"safety_override_active": flag, "unsigned_override": False},
         }
-        if ts_fallback > 0.0:
+        if has_log_ts:
             out_bool["timestamp"] = ts_fallback
         return out_bool
 
@@ -280,7 +468,7 @@ def _decode_ros2_cdr(
         out: dict[str, Any] = {
             "navigation": {"ego_speed_mps": round(speed, 5), "angular_z_rps": round(az, 5)},
         }
-        if ts_fallback > 0.0:
+        if has_log_ts:
             out["timestamp"] = ts_fallback
         return out
 
@@ -289,6 +477,7 @@ def _decode_ros2_cdr(
         (vx, vy, _vz, _ax, _ay, az), _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "navigation": {"ego_speed_mps": round(math.hypot(vx, vy), 5), "angular_z_rps": round(az, 5)},
         }
 
@@ -301,6 +490,7 @@ def _decode_ros2_cdr(
         speed = math.hypot(twist[0], twist[1])
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "navigation": {
                 "ego_speed_mps": round(speed, 5),
                 "pose_x_m": round(pose[0], 5),
@@ -347,6 +537,7 @@ def _decode_ros2_cdr(
             elif has_nan:
                 return {
                     "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+                    "header_stamp": round(ts, 6),
                     "sensor_state": {"min_clearance_m": math.nan, "lidar_healthy": False},
                     "navigation": {"nearest_human_dist_m": math.nan},
                 }
@@ -355,6 +546,7 @@ def _decode_ros2_cdr(
         min_r = round(min(valid), 5)
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "sensor_state": {"min_clearance_m": min_r, "lidar_healthy": True},
             "navigation": {"nearest_human_dist_m": min_r},
         }
@@ -374,6 +566,7 @@ def _decode_ros2_cdr(
         velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         out_js: dict[str, Any] = {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
         }
         if positions:
             out_js["observation.state"] = positions
@@ -398,6 +591,7 @@ def _decode_ros2_cdr(
         ang_val = round(ang_vel[2], 5) if math.isfinite(ang_vel[2]) else math.nan
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "dynamics": {"accel_mps2": acc_val},
             "navigation": {"angular_z_rps": ang_val},
         }
@@ -430,7 +624,7 @@ def _decode_ros2_runtime_cdr(
     little_endian = encap == b"\x00\x01"
     endian = "<" if little_endian else ">"
     body = msg_bytes[4:]
-    log_time_s = round(log_time_ns / 1e9, 6) if log_time_ns > 0 else None
+    log_time_s = round(log_time_ns / 1e9, 6) if log_time_ns >= 0 else None
     norm_schema = schema_name.strip().lower()
     base: dict[str, Any] = {"topic": topic}
     if log_time_s is not None:
@@ -467,7 +661,7 @@ def _decode_ros2_runtime_cdr(
     if norm_schema in ("geometry_msgs/msg/twiststamped", "geometry_msgs/twiststamped"):
         hdr_ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
         (vx, vy, _vz, _ax, _ay, az), _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -488,7 +682,7 @@ def _decode_ros2_runtime_cdr(
         pose, off = _cdr_read_f64_seq(body, off, 7, little_endian=little_endian)
         pose_cov, off = _cdr_read_f64_seq(body, off, 36, little_endian=little_endian)
         twist, _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -528,7 +722,7 @@ def _decode_ros2_runtime_cdr(
                     has_pos_inf = True
                 continue
             valid.append(eff_rmin if r < eff_rmin else min(r, eff_rmax))
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -561,7 +755,7 @@ def _decode_ros2_runtime_cdr(
         positions, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -583,7 +777,7 @@ def _decode_ros2_runtime_cdr(
         ang_vel, off = _cdr_read_f64_seq(body, off, 3, little_endian=little_endian)
         _, off = _cdr_read_f64_seq(body, off, 9, little_endian=little_endian)
         lin_acc, _ = _cdr_read_f64_seq(body, off, 3, little_endian=little_endian)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -613,7 +807,7 @@ def _decode_ros1_runtime_msg(
 ) -> dict[str, Any] | None:
     """Decode ROS 1 binary message preserving role-separated runtime signals for RT01-RT05."""
     norm_schema = schema_name.strip().lower()
-    log_time_s = round(log_time_ns / 1e9, 6) if log_time_ns > 0 else None
+    log_time_s = round(log_time_ns / 1e9, 6) if log_time_ns >= 0 else None
     base: dict[str, Any] = {"topic": topic}
     if log_time_s is not None:
         base["log_time"] = log_time_s
@@ -637,7 +831,7 @@ def _decode_ros1_runtime_msg(
     if norm_schema == "geometry_msgs/twiststamped":
         hdr_ts, _, off = _ros1_read_header(msg_bytes, 0)
         (vx, vy, _vz, _ax, _ay, az), _ = _ros1_read_f64_seq(msg_bytes, off, 6)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -658,7 +852,7 @@ def _decode_ros1_runtime_msg(
         pose, off = _ros1_read_f64_seq(msg_bytes, off, 7)
         pose_cov, off = _ros1_read_f64_seq(msg_bytes, off, 36)
         twist, _ = _ros1_read_f64_seq(msg_bytes, off, 6)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -679,7 +873,7 @@ def _decode_ros1_runtime_msg(
         ang_vel, off = _ros1_read_f64_seq(msg_bytes, off, 3)
         _, off = _ros1_read_f64_seq(msg_bytes, off, 9)
         lin_acc, _ = _ros1_read_f64_seq(msg_bytes, off, 3)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -710,7 +904,7 @@ def _decode_ros1_runtime_msg(
             jn, off = _ros1_read_str(msg_bytes, off)
             jnames.append(jn)
         positions, off = _ros1_read_f64_seq(msg_bytes, off, n_names) if off + 4 <= len(msg_bytes) else ([], off)
-        if hdr_ts > 0:
+        if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
                 base["timestamp"] = round(hdr_ts, 6)
@@ -921,6 +1115,8 @@ def _ros1_read_header(buf: bytes | memoryview, off: int) -> tuple[float, str, in
     if off + 12 > len(buf):
         raise ValueError("Truncated ROS 1 std_msgs/Header.")
     _seq, sec, nsec = struct.unpack_from("<III", buf, off)
+    if nsec >= 1_000_000_000:
+        raise ValueError("Invalid ROS 1 Header nsec (>= 1e9)")
     frame_id, off = _ros1_read_str(buf, off + 12)
     return float(sec) + float(nsec) * 1e-9, frame_id, off
 
@@ -952,7 +1148,8 @@ def _decode_ros1_msg(
 ) -> dict[str, Any] | None:
     """Decode common ROS 1 (.bag v2.0) binary serialization messages without alignment padding."""
     norm_schema = schema_name.strip().lower()
-    ts_fallback = round(log_time_ns / 1e9, 6) if log_time_ns > 0 else 0.0
+    has_log_ts = log_time_ns >= 0
+    ts_fallback = round(log_time_ns / 1e9, 6) if has_log_ts else 0.0
 
     if norm_schema == "std_msgs/bool":
         low_topic = topic.lower()
@@ -960,7 +1157,7 @@ def _decode_ros1_msg(
             return None
         flag = bool(msg_bytes[0] != 0)
         out_bool: dict[str, Any] = {"interlock": {"safety_override_active": flag, "unsigned_override": False}}
-        if ts_fallback > 0.0:
+        if has_log_ts:
             out_bool["timestamp"] = ts_fallback
         return out_bool
 
@@ -971,7 +1168,7 @@ def _decode_ros1_msg(
         out: dict[str, Any] = {
             "navigation": {"ego_speed_mps": round(math.hypot(vx, vy), 5), "angular_z_rps": round(az, 5)}
         }
-        if ts_fallback > 0.0:
+        if has_log_ts:
             out["timestamp"] = ts_fallback
         return out
 
@@ -980,6 +1177,7 @@ def _decode_ros1_msg(
         (vx, vy, _vz, _ax, _ay, az), _ = _ros1_read_f64_seq(msg_bytes, off, 6)
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "navigation": {"ego_speed_mps": round(math.hypot(vx, vy), 5), "angular_z_rps": round(az, 5)},
         }
 
@@ -992,6 +1190,7 @@ def _decode_ros1_msg(
         speed = math.hypot(twist[0], twist[1])
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "navigation": {
                 "ego_speed_mps": round(speed, 5),
                 "pose_x_m": round(pose[0], 5),
@@ -1032,6 +1231,7 @@ def _decode_ros1_msg(
             elif has_nan:
                 return {
                     "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+                    "header_stamp": round(ts, 6),
                     "sensor_state": {"min_clearance_m": math.nan, "lidar_healthy": False},
                     "navigation": {"nearest_human_dist_m": math.nan},
                 }
@@ -1040,6 +1240,7 @@ def _decode_ros1_msg(
         min_r = round(min(valid), 5)
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "sensor_state": {"min_clearance_m": min_r, "lidar_healthy": True},
             "navigation": {"nearest_human_dist_m": min_r},
         }
@@ -1056,7 +1257,10 @@ def _decode_ros1_msg(
             _, off = _ros1_read_str(msg_bytes, off)
         positions, off = _ros1_read_f64_dyn_array(msg_bytes, off)
         velocities, off = _ros1_read_f64_dyn_array(msg_bytes, off)
-        out_js: dict[str, Any] = {"timestamp": round(ts if ts > 0 else ts_fallback, 6)}
+        out_js: dict[str, Any] = {
+            "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
+        }
         if positions:
             out_js["observation.state"] = positions
         if velocities:
@@ -1080,6 +1284,7 @@ def _decode_ros1_msg(
         ang_val = round(ang_vel[2], 5) if math.isfinite(ang_vel[2]) else math.nan
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
             "dynamics": {"accel_mps2": acc_val},
             "navigation": {"angular_z_rps": ang_val},
         }
@@ -1170,6 +1375,10 @@ def _walk_ros1_bag_records(
             norm_schema = schema_name.strip().lower()
             if allow_non_kinematic_topics and norm_schema in NON_KINEMATIC_ROS2_SCHEMAS:
                 state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
+                nk_map = state.setdefault("skipped_nk_counts", {})
+                if isinstance(nk_map, dict):
+                    label = f"{topic} ({schema_name or 'ros1'})"
+                    nk_map[label] = int(nk_map.get(label, 0)) + 1
                 continue
 
             decoded: dict[str, Any] | None = None
@@ -1177,6 +1386,15 @@ def _walk_ros1_bag_records(
                 decoded = _decode_ros1_msg(schema_name, data, log_time_ns, topic=topic)
             except Exception:
                 decoded = None
+            if decoded is not None and log_time_ns >= 0:
+                last_ns_map = state.setdefault("last_channel_log_ns", {})
+                if isinstance(last_ns_map, dict):
+                    prev_ns = last_ns_map.get(conn_id)
+                    if prev_ns is not None and log_time_ns < prev_ns:
+                        state["channel_clock_regressions"] = int(state.get("channel_clock_regressions", 0)) + 1
+                    last_ns_map[conn_id] = int(log_time_ns)
+                decoded["timestamp_ns"] = int(log_time_ns)
+                decoded["timestamp"] = log_time_ns / 1_000_000_000
             if decoded is None:
                 try:
                     text = bytes(data).decode("utf-8").strip()
@@ -1190,6 +1408,10 @@ def _walk_ros1_bag_records(
                 if len(frames) >= max_premerge:
                     state["truncated_frames"] = True
                     continue
+                if norm_schema == "sensor_msgs/jointstate" or "action" in decoded:
+                    act_list = state.setdefault("ros_action_indices", [])
+                    if isinstance(act_list, list):
+                        act_list.append(len(frames))
                 ros_indices.add(len(frames))
                 frames.append(decoded)
                 evaluated_topics_set.add(topic)
@@ -1257,10 +1479,35 @@ def _ingest_ros2_message(
     runtime_raw_frames: list[dict[str, Any]] | None = None,
 ) -> None:
     """Decode and ingest one ROS 2 message from MCAP or SQLite3 .db3 into raw frames."""
+    def _record_skipped_nk() -> None:
+        state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
+        nk_map = state.setdefault("skipped_nk_counts", {})
+        if isinstance(nk_map, dict):
+            lbl = f"{topic or f'channel_{channel_id}'} ({schema_name or msg_encoding or 'binary'})"
+            nk_map[lbl] = int(nk_map.get(lbl, 0)) + 1
+
     norm_schema_raw = schema_name.strip().lower()
     if allow_non_kinematic_topics and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
-        state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
+        _record_skipped_nk()
         return
+    if allow_non_kinematic_topics and norm_schema_raw in VALIDATED_AUX_ROS2_SCHEMAS:
+        if msg_encoding == "cdr" and _validate_aux_ros2_cdr(norm_schema_raw, msg_bytes):
+            _record_skipped_nk()
+            return
+        state["undecoded"] += 1
+        if undecoded_counts is not None:
+            label = f"{topic or f'channel_{channel_id}'} ({schema_name or msg_encoding or 'binary'})"
+            undecoded_counts[label] = undecoded_counts.get(label, 0) + 1
+        return
+
+    def _record_channel_clock() -> None:
+        # Track per-channel recording-order monotonicity across ALL encodings (CDR + JSON) BEFORE frame sync (B3 / R3-NEW-4).
+        last_ns_map = state.setdefault("last_channel_log_ns", {})
+        if isinstance(last_ns_map, dict) and log_time_ns >= 0:
+            prev_ns = last_ns_map.get(channel_id)
+            if prev_ns is not None and log_time_ns < prev_ns:
+                state["channel_clock_regressions"] = int(state.get("channel_clock_regressions", 0)) + 1
+            last_ns_map[channel_id] = int(log_time_ns)
 
     max_premerge = MAX_FRAMES * 4
     # 1. Explicit binary CDR path (or detected CDR header when encoding missing)
@@ -1271,9 +1518,17 @@ def _ingest_ros2_message(
         except Exception:
             decoded_cdr = None
         if decoded_cdr is not None:
+            _record_channel_clock()
+            if log_time_ns >= 0:
+                decoded_cdr["timestamp_ns"] = int(log_time_ns)
+                decoded_cdr["timestamp"] = log_time_ns / 1_000_000_000
             if len(frames) >= max_premerge:
                 state["truncated_frames"] = True
                 return
+            if norm_schema_raw in ("sensor_msgs/msg/jointstate", "sensor_msgs/jointstate") or "action" in decoded_cdr:
+                act_list = state.setdefault("ros_action_indices", [])
+                if isinstance(act_list, list):
+                    act_list.append(len(frames))
             ros2_indices.add(len(frames))
             frames.append(decoded_cdr)
             if runtime_raw_frames is not None and len(runtime_raw_frames) < max_premerge:
@@ -1302,14 +1557,19 @@ def _ingest_ros2_message(
             if text.startswith("{"):
                 parsed = json.loads(text)
                 if isinstance(parsed, dict):
+                    _record_channel_clock()
                     if len(frames) >= max_premerge:
                         state["truncated_frames"] = True
                         return
+                    if "action" in parsed:
+                        act_list = state.setdefault("ros_action_indices", [])
+                        if isinstance(act_list, list):
+                            act_list.append(len(frames))
                     frames.append(parsed)
                     if runtime_raw_frames is not None and len(runtime_raw_frames) < max_premerge:
                         rt_json = dict(parsed)
                         rt_json.setdefault("topic", topic or f"channel_{channel_id}")
-                        if log_time_ns > 0:
+                        if log_time_ns >= 0:
                             rt_json.setdefault("log_time", round(log_time_ns / 1e9, 6))
                         if seq is not None:
                             rt_json.setdefault("seq", seq)
@@ -1390,11 +1650,17 @@ def _walk_mcap_records(
             msg_bytes = bytes(payload[22:])
             topic, schema_id, msg_encoding = channels[channel_id]
             schema_name, _schema_enc = schemas.get(schema_id, ("", ""))
+            norm_schema_mcap = schema_name.strip().lower()
+            is_excluded_nk = allow_non_kinematic_topics and (
+                norm_schema_mcap in NON_KINEMATIC_ROS2_SCHEMAS
+                or (
+                    norm_schema_mcap in VALIDATED_AUX_ROS2_SCHEMAS
+                    and msg_encoding == "cdr"
+                    and _validate_aux_ros2_cdr(norm_schema_mcap, msg_bytes)
+                )
+            )
             timing = None
-            if mcap_channels is not None and not (
-                allow_non_kinematic_topics
-                and schema_name.strip().lower() in NON_KINEMATIC_ROS2_SCHEMAS
-            ):
+            if mcap_channels is not None and not is_excluded_nk:
                 timing = mcap_channels.get(channel_id)
                 if timing is None:
                     timing = mcap_channels[channel_id] = McapChannelTiming(
@@ -1512,21 +1778,82 @@ def _is_finite_float_or_int(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
-def _merge_hazard_section(dst: dict[str, Any], src: dict[str, Any]) -> None:
+def _non_finite_rank(val: float) -> int:
+    """Deterministic total order for non-finite floats: NaN > +Inf > -Inf."""
+    if math.isnan(val):
+        return 3
+    return 2 if val > 0 else 1
+
+
+def _non_finite_rank_opt(val: Any) -> int:
+    if isinstance(val, float) and not math.isfinite(val):
+        return _non_finite_rank(val)
+    return 0
+
+
+def _merge_hazard_section(
+    dst: dict[str, Any],
+    src: dict[str, Any],
+    *,
+    pose_state: dict[str, Any] | None = None,
+) -> None:
+    pose_keys = ("pose_x_m", "pose_y_m")
+    src_has_pose = any(k in src for k in pose_keys)
+    adopt_pose = True
+    if src_has_pose and pose_state is not None:
+        spd = src.get("ego_speed_mps")
+        spd_nf = _non_finite_rank_opt(spd)
+        spd_val = float(spd) if _is_finite_float_or_int(spd) else float("-inf")
+        px = src.get("pose_x_m")
+        py = src.get("pose_y_m")
+        px_nf = _non_finite_rank_opt(px)
+        py_nf = _non_finite_rank_opt(py)
+        px_val = float(px) if _is_finite_float_or_int(px) else float("-inf")
+        py_val = float(py) if _is_finite_float_or_int(py) else float("-inf")
+        cand_key = (max(px_nf, py_nf), spd_nf, spd_val, px_nf, px_val, py_nf, py_val)
+        prev_key = pose_state.get("key")
+        if prev_key is None or cand_key > prev_key:
+            pose_state["key"] = cand_key
+            for pk in pose_keys:
+                dst.pop(pk, None)
+            adopt_pose = True
+        else:
+            adopt_pose = False
+
     for k, v in src.items():
+        if k in pose_keys and pose_state is not None:
+            if adopt_pose:
+                dst[k] = v
+            continue
         prev = dst.get(k)
-        # Preserve non-finite NaN/Inf values so fail-closed detection cannot be masked by neighboring finite messages.
-        if isinstance(v, float) and not math.isfinite(v):
+        # Preserve non-finite NaN/Inf values with a strict total order (NaN > +Inf > -Inf)
+        # so fail-closed detection and permutation invariance both hold regardless of arrival order.
+        v_nf = isinstance(v, float) and not math.isfinite(v)
+        p_nf = isinstance(prev, float) and not math.isfinite(prev)
+        if v_nf and p_nf:
+            if _non_finite_rank(v) > _non_finite_rank(prev):
+                dst[k] = v
+            continue
+        if v_nf:
             dst[k] = v
-        elif isinstance(prev, float) and not math.isfinite(prev):
+        elif p_nf:
             continue
         elif k in ("min_clearance_m", "nearest_human_dist_m") and _is_finite_float_or_int(v) and _is_finite_float_or_int(prev):
             dst[k] = min(float(prev), float(v))
         elif k == "ego_speed_mps" and _is_finite_float_or_int(v) and _is_finite_float_or_int(prev):
             dst[k] = max(float(prev), float(v))
         elif k in ("angular_z_rps", "accel_mps2") and _is_finite_float_or_int(v) and _is_finite_float_or_int(prev):
-            dst[k] = float(v) if abs(float(v)) >= abs(float(prev)) else float(prev)
-        elif k in ("safety_override_active", "unsigned_override") and isinstance(v, bool) and isinstance(prev, bool):
+            if (abs(float(v)), float(v)) > (abs(float(prev)), float(prev)):
+                dst[k] = float(v)
+            else:
+                dst[k] = float(prev)
+        elif (k == "lidar_healthy" or k.endswith("_healthy")) and isinstance(v, bool) and isinstance(prev, bool):
+            dst[k] = bool(prev) and bool(v)
+        elif (
+            k in ("safety_override_active", "unsigned_override", "collision", "glare_active")
+            and isinstance(v, bool)
+            and isinstance(prev, bool)
+        ):
             dst[k] = bool(prev) or bool(v)
         else:
             dst[k] = v
@@ -1535,26 +1862,66 @@ def _merge_hazard_section(dst: dict[str, Any], src: dict[str, Any]) -> None:
 def _merge_simultaneous_ros2_frames(
     frames: list[dict[str, Any]], ros2_indices: set[int], *, hold_kinematics: bool = True,
     held: dict[str, int] | None = None,
+    action_indices: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Coalesce decoupled ROS 2 topics (e.g., /odom speed + /scan clearance) with 100 ms ZOH."""
+    """Group complementary ROS 2 topics at exact `timestamp_ns`, then apply strictly causal 100 ms ZOH.
+
+    No post-ZOH 50 ms re-bucketing is performed, so:
+    - Arrival order never affects results (same-timestamp samples merge before ZOH).
+    - Future samples never overwrite, suppress, or resurrect earlier measurements.
+    - Explicit NaN/Inf resets ZOH cleanly and can never be masked by older finite values.
+    - Action/JointState frames (including empty JointState) remain completely isolated.
+    """
     if not frames or not ros2_indices:
         return frames
 
-    buckets: dict[int, dict[str, Any]] = {}
+    exact_groups: dict[int, dict[str, Any]] = {}
+    pose_states: dict[int, dict[str, Any]] = {}
+    extra_action_frames: list[dict[str, Any]] = []
     passthrough: list[dict[str, Any]] = []
     for idx, fr in enumerate(frames):
         if idx not in ros2_indices:
             passthrough.append(fr)
             continue
+        ts_ns_raw = fr.get("timestamp_ns")
         ts = fr.get("timestamp")
-        if not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+        has_ns = isinstance(ts_ns_raw, int) and not isinstance(ts_ns_raw, bool) and ts_ns_raw >= 0
+        if has_ns:
+            fr_ts_ns = int(ts_ns_raw)
+        elif not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
             passthrough.append(fr)
             continue
-        bucket_key = int(math.floor(float(ts) * 20.0 + 0.5))  # 50 ms sync window
-        merged = buckets.setdefault(bucket_key, {"timestamp": round(float(ts), 6)})
+        else:
+            fr_ts_ns = int(round(float(ts) * 1_000_000_000))
+
+        # NEVER mix action / JointState frames (including empty JointState) into hazard groups.
+        has_hazard_sections = any(isinstance(fr.get(sec), dict) for sec in ("navigation", "sensor_state", "dynamics", "interlock"))
+        is_explicit_action = action_indices is not None and idx in action_indices
+        if (is_explicit_action or "action" in fr or "observation.state" in fr) and not has_hazard_sections:
+            extra_action_frames.append(dict(fr))
+            continue
+
+        merged = exact_groups.get(fr_ts_ns)
+        if merged is None:
+            merged = (
+                {"timestamp_ns": fr_ts_ns, "timestamp": fr_ts_ns / 1_000_000_000}
+                if has_ns
+                else {"timestamp": round(float(ts), 6)}
+            )
+            exact_groups[fr_ts_ns] = merged
+        elif has_ns and "timestamp_ns" not in merged:
+            merged["timestamp_ns"] = fr_ts_ns
+            merged["timestamp"] = fr_ts_ns / 1_000_000_000
+
+        if "header_stamp" in fr:
+            prev_hdr = merged.get("header_stamp")
+            if prev_hdr is None or float(fr["header_stamp"]) < float(prev_hdr):
+                merged["header_stamp"] = fr["header_stamp"]
+
         for section in ("navigation", "sensor_state", "dynamics", "interlock"):
             if isinstance(fr.get(section), dict):
-                _merge_hazard_section(merged.setdefault(section, {}), fr[section])
+                ps = pose_states.setdefault(fr_ts_ns, {}) if section == "navigation" else None
+                _merge_hazard_section(merged.setdefault(section, {}), fr[section], pose_state=ps)
         for k in ("action", "observation.state"):
             if k in fr:
                 prev_vec = merged.get(k)
@@ -1565,39 +1932,75 @@ def _merge_simultaneous_ros2_frames(
                     continue
                 merged[k] = cur_vec
 
-    combined = [buckets[k] for k in sorted(buckets)]
-    if not hold_kinematics:
-        return combined + passthrough
-    # Zero-order hold (<= 100 ms) between separate ROS 2 topics arriving slightly out of phase
-    last_speed_ts: float | None = None
-    last_speed_val: float | None = None
-    last_clr_ts: float | None = None
-    last_clr_val: float | None = None
-    for m in combined:
-        ts = float(m["timestamp"])
-        nav = m.get("navigation") if isinstance(m.get("navigation"), dict) else {}
-        sens = m.get("sensor_state") if isinstance(m.get("sensor_state"), dict) else {}
-        has_speed = _is_finite_float_or_int(nav.get("ego_speed_mps"))
-        has_clr = _is_finite_float_or_int(sens.get("min_clearance_m")) or _is_finite_float_or_int(
-            nav.get("nearest_human_dist_m")
-        )
-        if has_speed and not has_clr and last_clr_ts is not None and 0.0 <= (ts - last_clr_ts) <= 0.1005 and last_clr_val is not None:
-            sens = m.setdefault("sensor_state", {})
-            nav = m.setdefault("navigation", {})
-            sens["min_clearance_m"] = last_clr_val
-            nav["nearest_human_dist_m"] = last_clr_val
-            if held is not None:
-                held["clearance"] += 1
-        elif has_clr and not has_speed and last_speed_ts is not None and 0.0 <= (ts - last_speed_ts) <= 0.1005 and last_speed_val is not None:
-            nav = m.setdefault("navigation", {})
-            nav["ego_speed_mps"] = last_speed_val
-            if held is not None:
-                held["speed"] += 1
-        if has_speed:
-            last_speed_ts, last_speed_val = ts, float(nav["ego_speed_mps"])
-        if has_clr:
-            clr_val = float(sens["min_clearance_m"]) if _is_finite_float_or_int(sens.get("min_clearance_m")) else float(nav["nearest_human_dist_m"])
-            last_clr_ts, last_clr_val = ts, clr_val
+    ordered_ts = sorted(exact_groups)
+    exact_frames = [exact_groups[t] for t in ordered_ts]
+
+    if hold_kinematics:
+        last_speed_ts_ns: int | None = None
+        last_speed_val: float | None = None
+        last_clr_ts_ns: int | None = None
+        last_clr_val: float | None = None
+        for ts_ns, fr in zip(ordered_ts, exact_frames):
+            nav = fr.get("navigation") if isinstance(fr.get("navigation"), dict) else {}
+            sens = fr.get("sensor_state") if isinstance(fr.get("sensor_state"), dict) else {}
+
+            has_explicit_speed = "ego_speed_mps" in nav
+            has_finite_speed = _is_finite_float_or_int(nav.get("ego_speed_mps"))
+            has_explicit_clr = ("min_clearance_m" in sens) or ("nearest_human_dist_m" in nav)
+            has_finite_clr = _is_finite_float_or_int(sens.get("min_clearance_m")) or _is_finite_float_or_int(
+                nav.get("nearest_human_dist_m")
+            )
+
+            if has_explicit_speed and not has_finite_speed:
+                last_speed_ts_ns = last_speed_val = None
+            if has_explicit_clr and not has_finite_clr:
+                last_clr_ts_ns = last_clr_val = None
+
+            if (
+                has_finite_speed
+                and not has_explicit_clr
+                and last_clr_ts_ns is not None
+                and 0 < (ts_ns - last_clr_ts_ns) <= 100_000_000
+                and last_clr_val is not None
+            ):
+                sens = fr.setdefault("sensor_state", {})
+                nav = fr.setdefault("navigation", {})
+                sens["min_clearance_m"] = last_clr_val
+                nav["nearest_human_dist_m"] = last_clr_val
+                if held is not None:
+                    held["clearance"] += 1
+            elif (
+                has_finite_clr
+                and not has_explicit_speed
+                and last_speed_ts_ns is not None
+                and 0 < (ts_ns - last_speed_ts_ns) <= 100_000_000
+                and last_speed_val is not None
+            ):
+                nav = fr.setdefault("navigation", {})
+                nav["ego_speed_mps"] = last_speed_val
+                if held is not None:
+                    held["speed"] += 1
+
+            # Update ZOH state ONLY from explicit finite measurements on this exact timestamp.
+            if has_finite_speed:
+                last_speed_ts_ns, last_speed_val = ts_ns, float(nav["ego_speed_mps"])
+            if has_finite_clr:
+                clr_val = (
+                    float(sens["min_clearance_m"])
+                    if _is_finite_float_or_int(sens.get("min_clearance_m"))
+                    else float(nav["nearest_human_dist_m"])
+                )
+                last_clr_ts_ns, last_clr_val = ts_ns, clr_val
+
+    def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+        pos, frame = item
+        ns = frame.get("timestamp_ns")
+        if isinstance(ns, int) and not isinstance(ns, bool):
+            return (ns, pos)
+        tval = frame.get("timestamp", 0.0)
+        return (int(round(float(tval) * 1_000_000_000)), pos)
+
+    combined = [f for _, f in sorted(enumerate(exact_frames + extra_action_frames), key=_sort_key)]
     combined.extend(passthrough)
     return combined
 
@@ -2034,14 +2437,14 @@ def _parse_ros2_db3_bytes(
             schemas[tid] = (msg_type, ser_fmt)
             channels[tid] = (topic_name, tid, ser_fmt)
 
-        cur = conn.execute("SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp ASC, id ASC")
+        cur = conn.execute("SELECT topic_id, timestamp, data FROM messages ORDER BY id ASC")
         while True:
             batch = cur.fetchmany(2048)
             if not batch:
                 break
             for tid_raw, ts_raw, blob in batch:
                 tid = int(tid_raw)
-                ts_ns = int(ts_raw) if ts_raw is not None else 0
+                ts_ns = int(ts_raw) if ts_raw is not None else -1
                 topic, schema_id, msg_encoding = channels.get(tid, (f"channel_{tid}", 0, "cdr"))
                 schema_name, _schema_enc = schemas.get(schema_id, ("", msg_encoding))
                 msg_bytes = bytes(blob) if blob is not None else b""
@@ -2091,6 +2494,14 @@ def parse_container_bytes(
     held = {"speed": 0, "clearance": 0}
     warnings: list[str] = []
 
+    raw_action_snapshot: list[dict[str, Any]] | None = None
+
+    def _snapshot_actions() -> None:
+        nonlocal raw_action_snapshot
+        idxs = state.get("ros_action_indices")
+        if isinstance(idxs, list) and idxs:
+            raw_action_snapshot = [dict(raw_frames[i]) for i in idxs if 0 <= i < len(raw_frames)]
+
     if len(raw_bytes) >= 16 and raw_bytes[:8] == MCAP_MAGIC:
         if raw_bytes[-8:] != MCAP_MAGIC:
             raise ValueError("Truncated or malformed MCAP trailer magic.")
@@ -2115,8 +2526,13 @@ def parse_container_bytes(
         )
         if integrity.legacy:
             warnings.append("Legacy WorldFlux MCAP trailer. Use the indexed example for external readers.")
+        _snapshot_actions()
         raw_frames = _merge_simultaneous_ros2_frames(
-            raw_frames, ros2_indices, hold_kinematics=hold_kinematics, held=held
+            raw_frames,
+            ros2_indices,
+            hold_kinematics=hold_kinematics,
+            held=held,
+            action_indices=set(state.get("ros_action_indices") or []),
         )
         runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 8 and raw_bytes[:4] == PARQUET_MAGIC:
@@ -2138,8 +2554,13 @@ def parse_container_bytes(
             evaluated_topics_set=evaluated_topics_set,
             runtime_raw_frames=runtime_raw_frames,
         )
+        _snapshot_actions()
         raw_frames = _merge_simultaneous_ros2_frames(
-            raw_frames, ros2_indices, hold_kinematics=hold_kinematics, held=held
+            raw_frames,
+            ros2_indices,
+            hold_kinematics=hold_kinematics,
+            held=held,
+            action_indices=set(state.get("ros_action_indices") or []),
         )
         runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 13 and raw_bytes[:13] == ROSBAG1_MAGIC:
@@ -2157,8 +2578,13 @@ def parse_container_bytes(
             evaluated_topics_set=evaluated_topics_set,
             runtime_raw_frames=runtime_raw_frames,
         )
+        _snapshot_actions()
         raw_frames = _merge_simultaneous_ros2_frames(
-            raw_frames, ros2_indices, hold_kinematics=hold_kinematics, held=held
+            raw_frames,
+            ros2_indices,
+            hold_kinematics=hold_kinematics,
+            held=held,
+            action_indices=set(state.get("ros_action_indices") or []),
         )
         runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     else:
@@ -2216,10 +2642,26 @@ def parse_container_bytes(
         warnings.append(
             f"Skipped {state['undecoded']} undecodable binary message(s) whose schema/encoding is not supported.{topic_preview}"
         )
-    if state["skipped_non_kinematic"] > 0:
+    if state.get("channel_clock_regressions", 0) > 0:
         warnings.append(
-            f"Ignored {state['skipped_non_kinematic']} non-kinematic auxiliary ROS 2 message(s) (/tf, /rosout, /clock, /diagnostics, CameraInfo, Image) per explicit opt-in."
+            f"Detected {state['channel_clock_regressions']} per-channel recording timestamp regression(s) before 50 ms frame sync."
         )
+    if state["skipped_non_kinematic"] > 0:
+        nk_map = state.get("skipped_nk_counts")
+        if isinstance(nk_map, dict) and nk_map:
+            top_nk = sorted(nk_map.items(), key=lambda kv: (-int(kv[1]), kv[0]))[:8]
+            breakdown = ", ".join(f"{k} x{v}" for k, v in top_nk)
+            if len(nk_map) > 8:
+                breakdown += f", +{len(nk_map) - 8} more"
+            warnings.append(
+                f"Ignored {state['skipped_non_kinematic']} non-kinematic auxiliary ROS 2 message(s) "
+                f"per explicit opt-in. Excluded: {breakdown}."
+            )
+        else:
+            warnings.append(
+                f"Ignored {state['skipped_non_kinematic']} non-kinematic auxiliary ROS 2 message(s) "
+                "per explicit opt-in."
+            )
     if state["corrupt_lines"] > 0 and file_format == "CSV Telemetry":
         warnings.append(f"Found {state['corrupt_lines']} incomplete or invalid CSV row(s).")
     elif state["corrupt_lines"] > 0:
@@ -2228,9 +2670,17 @@ def parse_container_bytes(
     if not raw_frames:
         if state["undecoded"] > 0:
             seen_schemas = sorted({name for name, _ in schemas.values() if name})
+            container_label = "MCAP" if file_format.startswith("MCAP") else file_format
+            supported_desc = (
+                "Supported ROS 1 schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
+                if file_format.startswith("ROS 1")
+                else "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
+            )
             raise UnsupportedMessageEncodingError(
-                f"MCAP contains {state['undecoded']} binary message(s) with unsupported schema(s) {seen_schemas}. "
-                "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
+                f"{container_label} contains {state['undecoded']} undecodable binary message(s) "
+                f"with unsupported or invalid schema(s) {seen_schemas}. "
+                f"{supported_desc}",
+                file_format=file_format,
             )
         raise ValueError(
             "No telemetry frames detected. Supply a valid ROS 2 .mcap/.db3, ROS 1 .bag, LeRobot .parquet/.jsonl, .csv, or JSON rollout."
@@ -2265,6 +2715,19 @@ def parse_container_bytes(
     else:
         evaluated_topics = list(channel_topics)
         total_topics = len(channel_topics)
+    # Build sanitized action/JointState frames in EXACT recording order so payload clock regressions stay visible (R3-NEW-2 / R4-NEW-2).
+    def _build_sanitized_action_frames(snapshot: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        if not snapshot:
+            return None
+        ordered = snapshot[:MAX_FRAMES]
+        out_acts: list[dict[str, Any]] = []
+        for fr in ordered:
+            cleaned, _ = strip_biometrics(fr, set())
+            out_acts.append(cleaned if isinstance(cleaned, dict) else {})
+        return out_acts
+
+    action_frames_out = _build_sanitized_action_frames(raw_action_snapshot)
+
     return ParsedContainer(
         file_format=file_format,
         channels=channel_topics,
@@ -2284,4 +2747,6 @@ def parse_container_bytes(
         header_context=header_context,
         held_clearance_count=held["clearance"],
         held_speed_count=held["speed"],
+        channel_clock_regression_count=int(state.get("channel_clock_regressions", 0)),
+        action_frames=action_frames_out,
     )

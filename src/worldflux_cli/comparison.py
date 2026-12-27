@@ -171,19 +171,44 @@ def summarize_clock(timeline: list[Any], context: RecordingContext) -> Clock:
         divisor = 10**9 if maximum > 1e16 else 10**6 if maximum > 1e13 else 1000 if maximum > 1e11 else 1
     first = samples[0] if samples else 0
     last = samples[-1] if samples else 0
-    span = max(0, last - first) / divisor
-    repeated = sum(a == b for a, b in zip(samples, samples[1:]))
-    backwards = sum(a > b for a, b in zip(samples, samples[1:]))
+    sampled_points = [point for point in timeline if point.stamp is not None] if source == "timestamp" else timeline
+    distinct_episodes = {
+        ep for ep in (getattr(point, "episode", None) for point in sampled_points) if ep is not None
+    }
+    if len(distinct_episodes) > 1:
+        runs: list[list[Any]] = []
+        prev_ep: object = object()
+        for point, val in zip(sampled_points, samples):
+            ep = getattr(point, "episode", None)
+            if not runs or ep != prev_ep:
+                runs.append([val])
+                prev_ep = ep
+            else:
+                runs[-1].append(val)
+        span = sum(max(0, run[-1] - run[0]) for run in runs if len(run) >= 2) / divisor
+        transitions = sum(len(run) - 1 for run in runs if len(run) >= 2)
+        repeated = sum(a == b for run in runs for a, b in zip(run, run[1:]))
+        backwards = sum(a > b for run in runs for a, b in zip(run, run[1:]))
+        rate = transitions / span if span else 0.0
+        start_out = 0.0
+        end_out = span
+    else:
+        span = max(0, last - first) / divisor
+        repeated = sum(a == b for a, b in zip(samples, samples[1:]))
+        backwards = sum(a > b for a, b in zip(samples, samples[1:]))
+        rate = (len(samples) - 1) / span if span else 0.0
+        start_out = first / divisor
+        end_out = last / divisor
     return Clock(
         source,
         len(samples),
         len(samples) != len(timeline),
         repeated,
         backwards,
-        first / divisor,
-        last / divisor,
+        start_out,
+        end_out,
         span,
-        (len(samples) - 1) / span if span else 0.0,
+        rate,
         divisor,
     )
 

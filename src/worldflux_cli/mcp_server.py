@@ -83,6 +83,11 @@ _TOOLS: tuple[dict[str, Any], ...] = (
                 "eval_episodes": {"type": "string", "description": "Optional eval/test episode spec (e.g. '80:100' or '4,5')"},
                 "check_video": {"type": "boolean", "default": True},
                 "ignore_non_kinematic": {"type": "boolean", "default": False},
+                "full_details": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return the complete per-episode curation report instead of a compact summary.",
+                },
             },
             "required": ["path"],
         },
@@ -97,7 +102,11 @@ _TOOLS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "path": {"type": "string", "description": "Rollout file or directory path"},
                 "chunk_size": {"type": "integer", "minimum": 1, "default": 16},
-                "control_hz": {"type": "number", "exclusiveMinimum": 0, "default": 30.0},
+                "control_hz": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Target recording/control frequency in Hz (auto-reads meta/info.json fps when omitted, else 30.0).",
+                },
                 "max_inference_ms": {"type": "number", "exclusiveMinimum": 0},
                 "max_gap_ms": {"type": "number", "exclusiveMinimum": 0},
                 "boundary_spike_ratio": {"type": "number", "exclusiveMinimum": 0},
@@ -217,6 +226,226 @@ MCP_RESOURCES: tuple[dict[str, str], ...] = (
 )
 
 
+def _compact_curation_report(report: dict[str, Any], *, max_items: int = 10) -> dict[str, Any]:
+    """Return a token-bounded MCP summary aligned to curate_frames schema, keeping receipts and errors."""
+    episodes = report.get("episodes") if isinstance(report.get("episodes"), list) else []
+    q_idx = report.get("quarantine_episode_indices") if isinstance(report.get("quarantine_episode_indices"), list) else []
+    r_idx = report.get("review_episode_indices") if isinstance(report.get("review_episode_indices"), list) else []
+    s_idx = report.get("short_episode_indices") if isinstance(report.get("short_episode_indices"), list) else []
+    k_idx = report.get("keep_episode_indices") if isinstance(report.get("keep_episode_indices"), list) else []
+
+    def _trim_list(val: Any, limit: int = 16) -> Any:
+        if isinstance(val, list) and len(val) > limit:
+            return {"count": len(val), "sample": val[:limit], "omitted": len(val) - limit}
+        return val
+
+    def _compact_ep(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        keep = (
+            "episode_index", "frame_count", "p95_jerk", "motionless_frac",
+            "action_hold_fraction", "review_reasons", "reasons", "flags", "tier", "status",
+        )
+        out = {k: item[k] for k in keep if k in item}
+        if isinstance(out.get("review_reasons"), list):
+            out["review_reasons"] = _trim_list(out["review_reasons"], 5)
+        if isinstance(out.get("action"), dict):
+            out["action"] = {ak: out["action"][ak] for ak in ("p95_jerk", "max_delta", "hold_fraction") if ak in out["action"]}
+        return out
+
+    summary: dict[str, Any] = {}
+    for k in (
+        "present", "file_name", "input_raw_sha256", "episode_count", "total_frames",
+        "nan_inf_count", "curation_sha256", "curation_sha256_scope", "overall_status",
+        "clean_export_blocked", "verdict",
+    ):
+        if k in report:
+            summary[k] = report[k]
+    if "coverage" in report and isinstance(report["coverage"], dict):
+        cov = report["coverage"]
+        summary["coverage"] = {
+            k: cov[k]
+            for k in (
+                "status", "total_rows", "loaded_rows", "rows_without_action",
+                "reasons", "last_episode_may_be_partial", "file_count",
+            )
+            if k in cov
+        }
+    for key in (
+        "zero_variance_action_dims", "zero_variance_state_dims",
+        "matched_constant_dims", "saturated_action_dims", "discrete_gripper_dims",
+        "invalid_samples",
+    ):
+        if key in report:
+            summary[key] = _trim_list(report[key], 16)
+    summary["quarantine_count"] = len(q_idx)
+    summary["quarantine_episode_indices"] = _trim_list(q_idx, 20)
+    summary["review_count"] = len(r_idx)
+    summary["review_episode_indices"] = _trim_list(r_idx, 20)
+    summary["short_episode_count"] = len(s_idx)
+    summary["keep_count"] = len(k_idx)
+    if isinstance(report.get("calibration_drift"), dict):
+        cd = dict(report["calibration_drift"])
+        if isinstance(cd.get("joints"), list) and len(cd["joints"]) > 5:
+            drift_rank = {"significant_offset": 0, "mild_offset": 1, "ok": 2}
+            ordered_joints = sorted(
+                cd["joints"],
+                key=lambda j: (
+                    drift_rank.get(str(j.get("verdict", "")).lower(), 3) if isinstance(j, dict) else 4,
+                    -abs(float(j.get("mean_offset", 0.0) or 0.0)) if isinstance(j, dict) else 0.0,
+                    int(j.get("joint_index", 0) or 0) if isinstance(j, dict) else 0,
+                ),
+            )
+            cd["joint_count"] = len(ordered_joints)
+            cd["top_joints"] = ordered_joints[:5]
+            cd["omitted_joints"] = len(ordered_joints) - 5
+            del cd["joints"]
+        summary["calibration_drift"] = cd
+    if isinstance(report.get("dataset_checks"), dict):
+        dc = report["dataset_checks"]
+        compact_dc: dict[str, Any] = {}
+        for sk in (
+            "verdict", "status", "error_count", "warn_count", "video_check_status",
+            "declared_fps", "measured_hz", "checks_sha256",
+        ):
+            if sk in dc:
+                compact_dc[sk] = dc[sk]
+        if isinstance(dc.get("findings"), list):
+            # Prioritize ERROR > WARN > INFO so late ERROR findings are never truncated (M7).
+            sev_rank = {"ERROR": 0, "FAIL": 0, "WARN": 1, "WARNING": 1, "INFO": 2}
+            ordered = sorted(
+                dc["findings"],
+                key=lambda f: sev_rank.get(str(f.get("severity", "")).upper(), 3) if isinstance(f, dict) else 4,
+            )
+            compact_dc["finding_count"] = len(ordered)
+            compact_dc["top_findings"] = [
+                {
+                    **{fk: (str(f[fk])[:160] if isinstance(f[fk], str) else f[fk]) for fk in ("code", "severity", "title", "detail") if fk in f},
+                    **({"subtype": f["metrics"]["subtype"]} if isinstance(f.get("metrics"), dict) and "subtype" in f["metrics"] else {}),
+                }
+                if isinstance(f, dict) else f
+                for f in ordered[:max_items]
+            ]
+        summary["dataset_checks"] = compact_dc
+    # Precompute union OUTSIDE loop (O(N), not O(N^2)) (M8).
+    q_set = set(q_idx)
+    r_set = set(r_idx)
+    flagged_set = q_set | r_set
+    flagged = [e for e in episodes if isinstance(e, dict) and e.get("episode_index") in flagged_set]
+    pool = flagged if flagged else [e for e in episodes if isinstance(e, dict)]
+    ranked = sorted(
+        pool,
+        key=lambda e: (
+            0 if e.get("episode_index") in q_set else 1,
+            -len(e.get("review_reasons", e.get("reasons", [])) or []),
+            int(e.get("episode_index", 0) or 0),
+        ),
+    )
+    top_eps = [_compact_ep(x) for x in ranked[:max_items]]
+    if top_eps:
+        summary["top_episodes"] = top_eps
+    summary["details_omitted"] = True
+    summary["omitted_episode_count"] = max(0, len(episodes) - len(top_eps))
+    summary["hint"] = "Pass full_details=true to retrieve the complete per-episode curation report."
+    # Hard 8192-char guard: progressively trim variable lists down to 0 so response NEVER exceeds budget (M8).
+    def _size() -> int:
+        return len(json.dumps(summary, indent=2))
+
+    if _size() > 8192 and "top_episodes" in summary:
+        while summary["top_episodes"] and _size() > 8192:
+            summary["top_episodes"].pop()
+            summary["omitted_episode_count"] = max(0, len(episodes) - len(summary["top_episodes"]))
+        if not summary["top_episodes"]:
+            del summary["top_episodes"]
+            summary["omitted_episode_count"] = len(episodes)
+    if _size() > 8192 and isinstance(summary.get("dataset_checks"), dict):
+        dc_top = summary["dataset_checks"].get("top_findings")
+        if isinstance(dc_top, list):
+            while dc_top and _size() > 8192:
+                dc_top.pop()
+    if _size() > 8192 and isinstance(summary.get("calibration_drift"), dict):
+        top_j = summary["calibration_drift"].get("top_joints")
+        if isinstance(top_j, list):
+            while len(top_j) > 1 and _size() > 8192:
+                top_j.pop()
+                summary["calibration_drift"]["omitted_joints"] = max(
+                    0, int(summary["calibration_drift"].get("joint_count", len(top_j))) - len(top_j)
+                )
+    if _size() > 8192:
+        for list_key in (
+            "quarantine_episode_indices",
+            "review_episode_indices",
+            "invalid_samples",
+            "zero_variance_action_dims",
+            "zero_variance_state_dims",
+            "matched_constant_dims",
+            "saturated_action_dims",
+            "discrete_gripper_dims",
+        ):
+            val = summary.get(list_key)
+            if isinstance(val, dict) and isinstance(val.get("sample"), list):
+                while val["sample"] and _size() > 8192:
+                    val["sample"].pop()
+                    val["omitted"] = max(0, int(val.get("count", 0)) - len(val["sample"]))
+            elif isinstance(val, list) and val:
+                orig_len = len(val)
+                trimmed = list(val)
+                while trimmed and _size() > 8192:
+                    trimmed.pop()
+                    summary[list_key] = {"count": orig_len, "sample": trimmed, "omitted": orig_len - len(trimmed)}
+    if _size() > 8192 and isinstance(summary.get("hint"), str):
+        summary["hint"] = "Pass full_details=true."
+    # Final hard <= 8192-char enforcement (R3-NEW-9): cap oversized coverage.reasons, long strings, and optional keys.
+    if _size() > 8192 and isinstance(summary.get("coverage"), dict):
+        cov_r = summary["coverage"].get("reasons")
+        if isinstance(cov_r, list):
+            summary["coverage"]["reasons"] = [str(r)[:120] for r in cov_r[:10]]
+            if len(cov_r) > 10 and _size() <= 8192:
+                pass
+            while summary["coverage"]["reasons"] and _size() > 8192:
+                summary["coverage"]["reasons"].pop()
+    if _size() > 8192:
+        def _clamp_strings(obj: Any, max_len: int) -> None:
+            if isinstance(obj, dict):
+                for k, v in list(obj.items()):
+                    if k in ("curation_sha256", "input_raw_sha256", "checks_sha256"):
+                        continue
+                    if isinstance(v, str) and len(v) > max_len:
+                        obj[k] = v[:max_len]
+                    else:
+                        _clamp_strings(v, max_len)
+            elif isinstance(obj, list):
+                for i, v in enumerate(obj):
+                    if isinstance(v, str) and len(v) > max_len:
+                        obj[i] = v[:max_len]
+                    else:
+                        _clamp_strings(v, max_len)
+        _clamp_strings(summary, 120)
+    if _size() > 8192:
+        for opt_key in (
+            "calibration_drift",
+            "dataset_checks",
+            "invalid_samples",
+            "zero_variance_action_dims",
+            "zero_variance_state_dims",
+            "matched_constant_dims",
+            "saturated_action_dims",
+            "discrete_gripper_dims",
+            "quarantine_episode_indices",
+            "review_episode_indices",
+            "top_episodes",
+            "file_name",
+            "curation_sha256_scope",
+            "hint",
+        ):
+            if _size() <= 8192:
+                break
+            summary.pop(opt_key, None)
+    if _size() > 8192 and isinstance(summary.get("coverage"), dict):
+        summary["coverage"] = {"status": summary["coverage"].get("status", "unknown")}
+    return summary
+
+
 def build_mcp_config_snippet(command: str = "uvx", args: Sequence[str] | None = None) -> dict[str, Any]:
     """Return a copy-pasteable .mcp.json snippet for Claude Code, Cursor, Codex, and Antigravity."""
     resolved_args = list(args) if args is not None else ["--from", "worldflux-cli", "wflux", "mcp", "--root", "."]
@@ -296,7 +525,7 @@ def _cli_parser() -> Any:
     return build_parser()
 
 
-def _invoke_cli(argv: list[str]) -> tuple[int, str, str]:
+def _invoke_cli(argv: list[str], *, allowed_root: Path | None = None) -> tuple[int, str, str]:
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     rc = 0
@@ -304,6 +533,7 @@ def _invoke_cli(argv: list[str]) -> tuple[int, str, str]:
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             args = _cli_parser().parse_args(argv)
             args._mcp_read_only = True
+            args._allowed_root = allowed_root
             rc = int(args.func(args))
     except SystemExit as exc:
         code = exc.code
@@ -330,7 +560,7 @@ def _execute_tool(
                 raise ValueError("Expected a rule_id from P01 to P12.")
             argv.append(rule_id.strip())
         argv.extend(["--format", "json"])
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_audit":
         target = resolve(arguments.get("path"), "path")
         argv = ["audit", str(target), "--format", "json"]
@@ -345,7 +575,7 @@ def _execute_tool(
             argv.extend(["--perturb", perturb.strip()])
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_diff":
         base = resolve(arguments.get("baseline_path"), "baseline_path")
         cand = resolve(arguments.get("candidate_path"), "candidate_path")
@@ -358,7 +588,7 @@ def _execute_tool(
             argv.extend(["--policy", str(resolve(policy, "policy", allow_dir=False))])
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_curate":
         target = resolve(arguments.get("path"), "path")
         argv = ["curate", str(target), "--json"]
@@ -376,7 +606,7 @@ def _execute_tool(
             argv.append("--no-video")
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_runtime_audit":
         target = resolve(arguments.get("path"), "path")
         argv = ["runtime-audit", str(target), "--json"]
@@ -388,7 +618,7 @@ def _execute_tool(
             argv.extend(["--subsystem", str(resolve(sub_path, "subsystem_path"))])
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_chunk_audit":
         target = resolve(arguments.get("path"), "path")
         argv = ["chunk-audit", str(target), "--json"]
@@ -397,7 +627,7 @@ def _execute_tool(
                 argv.extend(["--" + key.replace("_", "-"), str(arguments[key])])
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_sim_check":
         sim_cfg = resolve(arguments.get("sim_config_path"), "sim_config_path", allow_dir=False)
         argv = ["sim-check", str(sim_cfg), "--json"]
@@ -409,7 +639,7 @@ def _execute_tool(
             argv.extend(["--onnx", str(resolve(onnx_path, "onnx_path", allow_dir=False))])
         if arguments.get("deploy_hz") is not None:
             argv.extend(["--deploy-hz", str(float(arguments["deploy_hz"]))])
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_inspect_onnx":
         model = resolve(arguments.get("model_path"), "model_path", allow_dir=False)
         rc, out, err = _invoke_cli(["inspect-onnx", str(model), "--format", "json"])
@@ -424,7 +654,7 @@ def _execute_tool(
             argv.extend(["--body-region", body_region.strip()])
         if arguments.get("ignore_non_kinematic"):
             argv.append("--ignore-non-kinematic")
-        rc, out, err = _invoke_cli(argv)
+        rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     else:
         raise ValueError(f"Unknown MCP tool: {name}")
 
@@ -433,6 +663,8 @@ def _execute_tool(
             parsed = json.loads(out)
             if isinstance(parsed, dict):
                 is_err = (rc != 0) and ("error" in parsed)
+                if name == "worldflux_curate" and not is_err and not arguments.get("full_details", False):
+                    parsed = _compact_curation_report(parsed)
                 return parsed, is_err
         except json.JSONDecodeError:
             pass

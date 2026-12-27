@@ -33,28 +33,104 @@ def _json_num(value: float, ndigits: int = 4) -> int | float:
     return int(r) if float(r).is_integer() else r
 
 
-def _strip_yaml_comment(line: str) -> str:
-    in_sq = False
-    in_dq = False
-    for i, ch in enumerate(line):
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif ch == "#" and not in_sq and not in_dq:
+def _strip_yaml_comment_stateful(line: str, quote: str | None = None) -> str:
+    """Strip `#` comments only outside quotes using explicit cursor stepping for '' and \\\" escapes."""
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote:
+            if quote == '"':
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                i += 1
+                continue
+            # Single-quoted YAML string: doubled '' is an escaped literal quote.
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#":
             return line[:i]
+        i += 1
     return line
+
+
+def _strip_yaml_comment(line: str) -> str:
+    return _strip_yaml_comment_stateful(line, None)
+
+
+def _split_key_value(text: str, sep_char: str = ":") -> tuple[str, bool, str]:
+    """Split `key <sep> value` ignoring separators inside quotes or nested brackets."""
+    quote = ""
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if quote == '"':
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+                i += 1
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        elif ch == sep_char and depth == 0:
+            return text[:i], True, text[i + 1 :]
+        i += 1
+    return text, False, ""
 
 
 def _split_values(text: str) -> list[str]:
     """Split one inline list or mapping, keeping quoted and nested values intact."""
     fields, start = [], 0
     quote, depth = "", 0
-    for i, ch in enumerate(text):
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if quote:
-            if ch == quote and text[i - 1] != "\\":
+            if quote == '"':
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+                i += 1
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
                 quote = ""
-        elif ch in ("'", '"'):
+            i += 1
+            continue
+        if ch in ("'", '"'):
             quote = ch
         elif ch in "[{":
             depth += 1
@@ -65,6 +141,7 @@ def _split_values(text: str) -> list[str]:
         elif ch == "," and not depth:
             fields.append(text[start:i])
             start = i + 1
+        i += 1
     if depth or quote:
         raise ValueError("Unbalanced inline config value.")
     if text[start:].strip():
@@ -90,32 +167,107 @@ def _parse_yaml_scalar(raw: str) -> Any:
     if s.startswith("{") and s.endswith("}"):
         out: dict[str, Any] = {}
         for field in _split_values(s[1:-1]):
-            name, sep, value = field.partition(":")
-            key = name.strip().strip("'\"")
-            if not sep or not key or key in out:
+            name, has_sep, value = _split_key_value(field, ":")
+            key = _parse_yaml_scalar(name) if name.strip()[:1] in ("'", '"') else name.strip()
+            if not has_sep or not isinstance(key, str) or not key or key in out:
                 raise ValueError(f"Invalid or duplicate inline config key: {key!r}")
             out[key] = _parse_yaml_scalar(value)
         return out
     if s.startswith(("[", "{", "&", "*", "!")):
         raise ValueError("Unsupported inline config syntax. Use explicit values or JSON.")
-    if re.fullmatch(r"[+-]?\d+", s):
-        return int(s)
-    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
-        return float(s)
+    # Linear-time numeric check (avoids catastrophic regex backtracking and rejects '--1'/'²').
+    if len(s) <= 64:
+        if re.fullmatch(r"[+-]?[0-9]+", s):
+            return int(s)
+        try:
+            num = float(s)
+            if math.isfinite(num) and any(c.isdigit() for c in s) and not any(c.isspace() for c in s) and "_" not in s:
+                return num
+        except ValueError:
+            pass
     return s
 
 
+def _flow_bracket_scan(text: str, quote: str | None, stack: list[str]) -> tuple[str | None, bool]:
+    """Track typed [] / {} bracket stack across YAML lines, ignoring quoted text and escapes."""
+    matching = {"]": "[", "}": "{"}
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if quote == '"':
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                i += 1
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch in ("[", "{"):
+            stack.append(ch)
+            if len(stack) > 64:
+                raise ValueError("Config nesting exceeds 64 levels.")
+        elif ch in ("]", "}"):
+            if not stack or stack[-1] != matching[ch]:
+                return quote, True
+            stack.pop()
+        i += 1
+    return quote, False
+
+
 def _parse_simple_yaml(text: str, *, toml: bool = False) -> dict[str, Any]:
-    """Zero-dependency subset with explicit mappings, scalar lists and simple TOML tables."""
+    """Zero-dependency subset with explicit mappings, multi-line flow lists/maps, scalar lists and simple TOML tables."""
     lines: list[tuple[int, str, int]] = []
+    pending_indent = 0
+    pending_parts: list[str] = []
+    pending_line = 0
+    flow_stack: list[str] = []
+    flow_quote: str | None = None
     for number, raw_line in enumerate(text.splitlines(), 1):
-        cleaned = _strip_yaml_comment(raw_line).rstrip()
-        if not cleaned.strip() or (not toml and cleaned.strip() in ("---", "...")):
+        cleaned = _strip_yaml_comment_stateful(raw_line, flow_quote if pending_parts else None).rstrip()
+        if not cleaned.strip():
+            continue
+        if not pending_parts and (not toml and cleaned.strip() in ("---", "...")):
             continue
         if cleaned.lstrip(" ").startswith("\t"):
             raise ValueError(f"Tab indentation on line {number}.")
+        if pending_parts:
+            piece = cleaned.strip()
+            flow_quote, bad_close = _flow_bracket_scan(piece, flow_quote, flow_stack)
+            if bad_close:
+                raise ValueError(f"Unmatched or mismatched closing bracket on line {number}.")
+            pending_parts.append(piece)
+            if not flow_stack and flow_quote is None:
+                lines.append((pending_indent, " ".join(pending_parts), pending_line))
+                pending_parts = []
+            continue
         indent = len(cleaned) - len(cleaned.lstrip(" "))
-        lines.append((indent, cleaned.lstrip(" "), number))
+        stripped = cleaned.lstrip(" ")
+        if not toml:
+            stack_probe: list[str] = []
+            q_after, bad_close = _flow_bracket_scan(stripped, None, stack_probe)
+            if bad_close:
+                raise ValueError(f"Unmatched or mismatched closing bracket on line {number}.")
+            if stack_probe:
+                pending_indent = indent
+                pending_parts = [stripped]
+                pending_line = number
+                flow_stack = stack_probe
+                flow_quote = q_after
+                continue
+        lines.append((indent, stripped, number))
+    if pending_parts:
+        raise ValueError(f"Unclosed flow collection starting on line {pending_line}.")
 
     root: dict[str, Any] = {}
     stack: list[tuple[int, Any]] = [(-1, root)]
@@ -145,9 +297,10 @@ def _parse_simple_yaml(text: str, *, toml: bool = False) -> dict[str, Any]:
             parent.append(_parse_yaml_scalar(content[2:]))
             continue
 
-        key_raw, sep, val_raw = content.partition("=" if toml else ":")
-        key = key_raw.strip().strip("'\"")
-        if not sep or not key or not isinstance(parent, dict) or (toml and "." in key):
+        key_raw, has_sep, val_raw = _split_key_value(content, "=" if toml else ":")
+        key_s = key_raw.strip()
+        key = key_s[1:-1] if len(key_s) >= 2 and key_s[0] == key_s[-1] and key_s[0] in ("'", '"') else key_s
+        if not has_sep or not key or not isinstance(parent, dict) or (toml and "." in key):
             raise ValueError(f"Unsupported config syntax on line {number}.")
         if key in parent:
             raise ValueError(f"Duplicate config key {key!r} on line {number}.")
@@ -526,7 +679,7 @@ def _parse_sim_text(stripped: str, file_name: str) -> dict[str, Any]:
             return None
         return int(valid[0]) if integer else valid[0]
 
-    physics_dt = number("physics_dt", {"physics_dt", "sim_dt", "timestep"}, fallback={"dt"})
+    physics_dt = number("physics_dt", {"physics_dt", "sim_dt", "simulation_dt", "timestep"}, fallback={"dt"})
     decimation = number("decimation", {"decimation", "control_decimation"}, integer=True)
     control_hz = number("control_hz", {"control_hz", "policy_hz"}, fallback={"hz", "freq_hz"})
     if control_hz is None and physics_dt is not None and not issues:
@@ -543,17 +696,54 @@ def _parse_sim_text(stripped: str, file_name: str) -> dict[str, Any]:
             break
         joints = names
 
-    def gain(field: str, aliases: set[str]) -> list[float]:
-        result = []
-        for part in _deep_find_values(parsed_obj, aliases):
+    obs_dim = number("obs_dim", {"obs_dim", "num_obs", "num_observations"}, integer=True)
+    action_dim = number("action_dim", {"action_dim", "num_actions"}, integer=True)
+    if joints and action_dim is not None and len(joints) != action_dim:
+        issues.append(
+            ("SR05", "action_dim", f"declared action_dim ({action_dim}) conflicts with joint_names length ({len(joints)})")
+        )
+    if action_dim is None and joints:
+        action_dim = len(joints)
+
+    kp_parts = _deep_find_values(parsed_obj, {"stiffness", "kp", "kps", "p_gain", "p_gains"})
+    kd_parts = _deep_find_values(parsed_obj, {"damping", "kd", "kds", "d_gain", "d_gains"})
+
+    # When joint_names is absent, enforce named gain key-set parity & canonical order (R3-NEW-3).
+    canonical_keys: list[str] | None = None
+    if not joints and len(kp_parts) == 1 and len(kd_parts) == 1:
+        kp_raw, kd_raw = kp_parts[0], kd_parts[0]
+        if isinstance(kp_raw, dict) and isinstance(kd_raw, dict):
+            if set(kp_raw) != set(kd_raw):
+                issues.append(("SR03", "kp/kd", "named kp and kd gain keys must match"))
+            else:
+                canonical_keys = sorted(str(k) for k in kp_raw)
+        elif isinstance(kp_raw, dict) and isinstance(kd_raw, list) and len(kd_raw) > 1:
+            issues.append(("SR03", "kp/kd", "cannot align named gain map with positional gain list without joint_names"))
+        elif isinstance(kd_raw, dict) and isinstance(kp_raw, list) and len(kp_raw) > 1:
+            issues.append(("SR03", "kp/kd", "cannot align named gain map with positional gain list without joint_names"))
+
+    def gain(field: str, parts: list[Any]) -> list[float]:
+        if len(parts) > 1:
+            issues.append(("SR03", field, "conflicting or duplicate gain declarations"))
+            return []
+        result: list[float] = []
+        expected_len = len(joints) if joints else action_dim
+        for part in parts:
             if isinstance(part, dict):
                 if joints and set(part) != set(joints):
                     issues.append(("SR03", field, "named gains must match the joint names"))
-                values = [part[key] for key in joints] if joints and set(part) == set(joints) else list(part.values())
+                elif not joints and expected_len is not None and len(part) != expected_len:
+                    issues.append(("SR03", field, f"expected {expected_len} named gain entries, found {len(part)}"))
+                if joints and set(part) == set(joints):
+                    values = [part[key] for key in joints]
+                elif canonical_keys is not None and set(part) == set(canonical_keys):
+                    values = [part[key] for key in canonical_keys]
+                else:
+                    values = list(part.values())
             elif isinstance(part, list):
                 values = part
-                if joints and len(values) != len(joints):
-                    issues.append(("SR03", field, f"expected {len(joints)} values, found {len(values)}"))
+                if expected_len is not None and len(values) != expected_len:
+                    issues.append(("SR03", field, f"expected {expected_len} values, found {len(values)}"))
             else:
                 values = [part]
             if not values or any(_as_float(x) is None for x in values):
@@ -562,8 +752,8 @@ def _parse_sim_text(stripped: str, file_name: str) -> dict[str, Any]:
                 result.extend(float(x) for x in values)
         return result
 
-    kp = gain("kp", {"stiffness", "kp", "p_gain", "p_gains"})
-    kd = gain("kd", {"damping", "kd", "d_gain", "d_gains"})
+    kp = gain("kp", kp_parts)
+    kd = gain("kd", kd_parts)
     scale_cands = _extract_numeric_list_or_map(_deep_find_values(parsed_obj, {"action_scale", "scale"}))
     action_scale = max((abs(x) for x in scale_cands), default=None)
 
@@ -584,10 +774,13 @@ def _parse_sim_text(stripped: str, file_name: str) -> dict[str, Any]:
             break
         angle_unit = normalized
 
-    obs_dim = number("obs_dim", {"obs_dim", "num_obs", "num_observations"}, integer=True)
-    action_dim = number("action_dim", {"action_dim", "num_actions"}, integer=True)
-    if action_dim is None and joints:
-        action_dim = len(joints)
+    for da in _deep_find_values(parsed_obj, {"default_angles"}):
+        if not isinstance(da, list) or not da or any(_as_float(x) is None for x in da):
+            issues.append(("SR03", "default_angles", "expected a non-empty list of finite numbers"))
+        elif action_dim is not None and len(da) != action_dim:
+            issues.append(("SR03", "default_angles", f"expected {action_dim} values, found {len(da)}"))
+        elif joints and len(da) != len(joints):
+            issues.append(("SR03", "default_angles", f"expected {len(joints)} values, found {len(da)}"))
 
     joint_limits: list[dict[str, Any]] = []
     for cand in _deep_find_values(parsed_obj, {"joint_limits", "limits"}):
@@ -818,6 +1011,13 @@ def check_sim_to_real_configs(
                 kps *= len(kds)
             if len(kds) == 1 and cfg.get("format") != "MJCF XML":
                 kds *= len(kps)
+            if cfg.get("format") != "MJCF XML" and len(kps) != len(kds):
+                add_finding(
+                    "SR03",
+                    "ERROR",
+                    "Mismatched kp/kd Length",
+                    f"{label} config has {len(kps)} kp values vs {len(kds)} kd values.",
+                )
             undamped = [i for i in range(min(len(kps), len(kds))) if kps[i] > 0.0 and kds[i] <= 0.0]
             if undamped:
                 add_finding(

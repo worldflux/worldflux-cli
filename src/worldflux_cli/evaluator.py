@@ -287,6 +287,7 @@ class TimelineSample:
     clearance_measured: bool = True
     speed_measured: bool = True
     collision_measured: bool = True
+    episode: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1331,6 +1332,8 @@ def _evaluate_clean_frames(
             )
             negatives_by_index[idx] = hard_negatives[-1]
 
+        ep_raw = f.get("episode_index")
+        ep_val = int(ep_raw) if _is_finite_num(ep_raw) else None
         timeline.append(
             TimelineSample(
                 tick=tick_val,
@@ -1343,6 +1346,7 @@ def _evaluate_clean_frames(
                 clearance_measured=math.isfinite(clearance_val),
                 speed_measured=speed_opt is not None,
                 collision_measured=collision_opt is not None or math.isfinite(clearance_val),
+                episode=ep_val,
             )
         )
 
@@ -1818,6 +1822,24 @@ def audit_with_counterfactuals(
     )
 
 
+def _is_multi_episode_report(report: AuditReport) -> bool:
+    if not report.timeline:
+        return False
+    eps = {s.episode for s in report.timeline if s.stamp is not None and s.episode is not None}
+    return len(eps) > 1
+
+
+def _report_time_window(report: AuditReport, clock: Clock) -> tuple[float, float]:
+    if _is_multi_episode_report(report):
+        series = _timeline_sec_series(report)
+        if series:
+            return series[0][0], series[-1][0]
+        return 0.0, clock.span
+    if clock.start >= 1e6:
+        return 0.0, clock.span
+    return clock.start, clock.end
+
+
 def _timeline_sec_series(report: AuditReport) -> list[tuple[float, TimelineSample]]:
     if not report.timeline:
         return []
@@ -1827,6 +1849,27 @@ def _timeline_sec_series(report: AuditReport) -> list[tuple[float, TimelineSampl
     points = [sample for sample in report.timeline if sample.stamp is not None]
     if not points:
         return []
+    distinct_episodes = {sample.episode for sample in points if sample.episode is not None}
+    if len(distinct_episodes) > 1:
+        step_sec = (1.0 / clock.rate) if clock.rate > 0.0 else 1e-3
+        series: list[tuple[float, TimelineSample]] = []
+        ep_base = 0.0
+        run_start: float | None = None
+        run_end: float | None = None
+        prev_ep: object = object()
+        for sample in points:
+            ep = sample.episode
+            if run_start is None or ep != prev_ep:
+                if run_start is not None and run_end is not None:
+                    ep_base += max(0.0, (run_end - run_start) / clock.divisor) + step_sec
+                run_start = sample.stamp
+                run_end = sample.stamp
+                prev_ep = ep
+            else:
+                if sample.stamp > run_end:
+                    run_end = sample.stamp
+            series.append((ep_base + (sample.stamp - run_start) / clock.divisor, sample))
+        return sorted(series, key=lambda row: row[0])
     origin = points[0].stamp if clock.start >= 1e6 else 0
     return sorted(
         [((sample.stamp - origin) / clock.divisor, sample) for sample in points], key=lambda row: row[0]
@@ -1958,8 +2001,8 @@ def assess_comparability(
     if a.source == b.source == "timestamp" and span_ratio is not None:
         # Epoch runs may occur on different dates. Compare elapsed recording
         # time, keeping the original frame timestamps available for inspection.
-        start_a, end_a = (0.0, a.span) if a.start >= 1e6 else (a.start, a.end)
-        start_b, end_b = (0.0, b.span) if b.start >= 1e6 else (b.start, b.end)
+        start_a, end_a = _report_time_window(baseline, a)
+        start_b, end_b = _report_time_window(candidate, b)
         lo, hi = max(start_a, start_b), min(end_a, end_b)
         if hi <= lo or hi - lo + 1e-12 < min(.2, .5 * min(a.span, b.span)):
             block("non_overlapping_time_window", clock_hint)
