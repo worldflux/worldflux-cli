@@ -2225,8 +2225,147 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
     }
 
 
+def _measure_onnx_latency(
+    model_path: Path,
+    report: object,
+    hardware: str,
+    hz: int,
+    runs: int,
+) -> dict[str, object]:
+    """Measure live local ONNX Runtime inference latency (p50/p95/mean) with fail-closed integrity checks."""
+    import time
+
+    if hz <= 0 or hz.bit_length() > 1023:
+        raise ValueError("--hz must be a positive, finite control rate.")
+    if runs < 1 or runs > 200:
+        raise ValueError("--measure-runs must be between 1 and 200.")
+
+    hw_label, _mult, vram_budget_mb = _EDGE_HARDWARE_MULTIPLIERS[hardware]
+    budget_ms = round(1000.0 / float(hz), 3)
+    est_bytes = max(report.bytes_processed, getattr(report, "estimated_weights_bytes", report.bytes_processed))
+    estimated_vram_mb = round(est_bytes / (1024.0 * 1024.0), 3)
+    vram_within_budget = estimated_vram_mb <= vram_budget_mb
+    integrity_ok = report.nan_inf_weight_count == 0 and report.numeric_coverage == "COMPLETE"
+
+    if not integrity_ok:
+        return {
+            "file_name": report.file_name,
+            "parameter_count": report.parameter_count,
+            "node_count": report.node_count,
+            "hardware": hardware,
+            "hardware_label": hw_label,
+            "control_hz": int(hz),
+            "budget_ms": budget_ms,
+            "estimated_ms": 0.0,
+            "measured_p50_ms": None,
+            "measured_p95_ms": None,
+            "measured_mean_ms": None,
+            "measure_runs": 0,
+            "execution_provider": None,
+            "utilization_pct": 0.0,
+            "estimated_vram_mb": estimated_vram_mb,
+            "vram_budget_mb": vram_budget_mb,
+            "vram_within_budget": vram_within_budget,
+            "nan_inf_weight_count": report.nan_inf_weight_count,
+            "tensor_issue_count": report.tensor_issue_count,
+            "tensor_findings": report.tensor_findings,
+            "numeric_coverage": report.numeric_coverage,
+            "external_data_verified": report.external_data_verified,
+            "has_external_data": report.has_external_data,
+            "external_data_missing": report.external_data_missing,
+            "integrity_ok": False,
+            "within_budget": False,
+            "heuristic_estimate": False,
+            "disclaimer": "Integrity check failed (non-finite weights or incomplete numeric coverage); live ONNX Runtime inference was refused.",
+            "file_sha256": report.file_sha256,
+        }
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        import onnxruntime as ort  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "--measure requires onnxruntime and numpy. Install with: pip install onnxruntime numpy"
+        ) from exc
+
+    dtype_map = {
+        "tensor(float)": np.float32,
+        "tensor(float16)": np.float16,
+        "tensor(double)": np.float64,
+        "tensor(int64)": np.int64,
+        "tensor(int32)": np.int32,
+        "tensor(int16)": np.int16,
+        "tensor(int8)": np.int8,
+        "tensor(uint8)": np.uint8,
+        "tensor(bool)": np.bool_,
+    }
+    session = ort.InferenceSession(str(model_path))
+    feed: dict[str, object] = {}
+    for inp in session.get_inputs():
+        shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
+        dtype = dtype_map.get(inp.type, np.float32)
+        feed[inp.name] = np.zeros(shape, dtype=dtype)
+    for _ in range(3):
+        session.run(None, feed)
+    latencies_ms: list[float] = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        session.run(None, feed)
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+    latencies_ms.sort()
+    p50_ms = round(latencies_ms[int(0.50 * (len(latencies_ms) - 1))], 3)
+    p95_idx = min(len(latencies_ms) - 1, math.ceil(0.95 * len(latencies_ms)) - 1)
+    p95_ms = round(latencies_ms[p95_idx], 3)
+    mean_ms = round(sum(latencies_ms) / len(latencies_ms), 3)
+    utilization_pct = round(p95_ms * (hz / 10.0), 2)
+    providers = session.get_providers()
+    provider = providers[0] if providers else "unknown"
+    within_budget = (p95_ms * hz <= 1000.0) and vram_within_budget and integrity_ok
+    return {
+        "file_name": report.file_name,
+        "parameter_count": report.parameter_count,
+        "node_count": report.node_count,
+        "hardware": hardware,
+        "hardware_label": hw_label,
+        "control_hz": int(hz),
+        "budget_ms": budget_ms,
+        "estimated_ms": p95_ms,
+        "measured_p50_ms": p50_ms,
+        "measured_p95_ms": p95_ms,
+        "measured_mean_ms": mean_ms,
+        "measure_runs": runs,
+        "execution_provider": provider,
+        "utilization_pct": utilization_pct,
+        "estimated_vram_mb": estimated_vram_mb,
+        "vram_budget_mb": vram_budget_mb,
+        "vram_within_budget": vram_within_budget,
+        "nan_inf_weight_count": report.nan_inf_weight_count,
+        "tensor_issue_count": report.tensor_issue_count,
+        "tensor_findings": report.tensor_findings,
+        "numeric_coverage": report.numeric_coverage,
+        "external_data_verified": report.external_data_verified,
+        "has_external_data": report.has_external_data,
+        "external_data_missing": report.external_data_missing,
+        "integrity_ok": integrity_ok,
+        "within_budget": within_budget,
+        "heuristic_estimate": False,
+        "disclaimer": "Measured local ONNX Runtime p95 inference latency (zero-input warmup + timed runs).",
+        "file_sha256": report.file_sha256,
+    }
+
+
 def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
-    payload = _estimate_onnx_latency(args.input, args.hardware, args.hz)
+    if bool(getattr(args, "measure", False)):
+        report = inspect_onnx_file(args.input)
+        payload = _measure_onnx_latency(
+            args.input,
+            report,
+            args.hardware,
+            args.hz,
+            int(getattr(args, "measure_runs", 20)),
+        )
+    else:
+        payload = _estimate_onnx_latency(args.input, args.hardware, args.hz)
     within_budget = bool(payload["within_budget"])
     if getattr(args, "json", None):
         _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
@@ -2261,6 +2400,8 @@ def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
         )
     else:
         print(json.dumps(payload, indent=2))
+    if bool(getattr(args, "measure", False)) and not bool(payload.get("integrity_ok", True)):
+        return 2
     if args.fail_on == "over-budget" and not within_budget:
         return 2
     return 0
@@ -2876,7 +3017,12 @@ def _cmd_risk_score(args: argparse.Namespace) -> int:
 
 
 def _cmd_sanitize(args: argparse.Namespace) -> int:
-    rep = sanitize_file(args.input, args.out, strict_allowlist=bool(getattr(args, "strict_allowlist", False)))
+    rep = sanitize_file(
+        args.input,
+        args.out,
+        strict_allowlist=bool(getattr(args, "strict_allowlist", False)),
+        allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)),
+    )
     if args.format == "text":
         keys = ", ".join(rep.stripped_biometric_keys) or "none"
         print(
@@ -4556,11 +4702,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init_pol.add_argument("--out", type=Path, default=Path("worldflux.toml"))
     p_init_pol.set_defaults(func=_cmd_init_policy)
 
-    p_san = sub.add_parser("sanitize", help="Filter recognized sensitive fields in local .jsonl/.json exports")
+    p_san = sub.add_parser("sanitize", help="Filter recognized sensitive fields in local .mcap/.jsonl/.json exports")
     p_san.add_argument("input", type=Path, help="Source .mcap, .parquet, .jsonl, or .json log")
-    p_san.add_argument("--out", type=Path, required=True, help="Clean sanitized destination path")
+    p_san.add_argument("--out", type=Path, required=True, help="Clean sanitized destination path (.mcap/.jsonl/.json)")
     p_san.add_argument("--strict-allowlist", action="store_true",
                        help="Keep only known numeric, boolean and vector telemetry paths, excluding text and receipt paths")
+    p_san.add_argument("--ignore-non-kinematic", action="store_true",
+                       help="Skip recognized auxiliary non-kinematic ROS topics (e.g., /tf, /rosout, /parameter_events)")
     p_san.add_argument("--format", choices=("json", "text"), default="json")
     p_san.set_defaults(func=_cmd_sanitize)
 
@@ -4711,6 +4859,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_budget.add_argument("--hardware", choices=tuple(_EDGE_HARDWARE_MULTIPLIERS.keys()), default="thor-humanoid")
     p_budget.add_argument("--hz", type=int, default=200, help="Positive integer control rate in Hz")
     p_budget.add_argument("--fail-on", choices=("none", "over-budget"), default="none")
+    p_budget.add_argument("--measure", action="store_true", help="Benchmark live local ONNX Runtime p50/p95 inference latency (requires onnxruntime & numpy)")
+    p_budget.add_argument("--measure-runs", type=int, default=20, help="Number of timed inference runs for --measure (1-200, default: 20)")
     p_budget.add_argument("--json", type=Path, default=None, help="Write machine-readable ONNX latency budget JSON receipt")
     p_budget.add_argument("--github-summary", action="store_true", help="Append ONNX edge budget summary to $GITHUB_STEP_SUMMARY and write $GITHUB_OUTPUT")
     p_budget.add_argument("--format", choices=("json", "text"), default="json")

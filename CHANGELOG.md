@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.0 (2026-12-27)
+
+- **Degree-unit calibration for `P06` / `P11` & jerk (Python + Browser TS 1:1)**: Automatically scales degree-scale joint/servo recordings (`p90 |action| > 15.0` and `median |action| > 2π`, e.g., SO100/SO101) to radians inside LeRobot kinematic checks, verified against public radian and normalized `[-1, 1]` suites (ALOHA, UR5, xArm, DROID), alongside canonical end-effector discrete gripper detection (6/7/8-DoF trailing dim and 14-DoF dims 6, 13 only; never excluding non-trailing arm joints) and median-of-all-transitions spike thresholds (using the 0.75 rad floor directly on short <5-transition clips). Eliminates false `P06` spikes on normal degree-unit teleop motion and keeps true spikes (even on stationary or trailing joints) and sustained stale freezes (`>= 4` consecutive stale transitions / 5 frames, matching `state_pairs >= 4`) caught.
+- **`.mcap` output sanitization + `--ignore-non-kinematic`**: `wflux sanitize` now writes spec-compliant, CRC32-verified MCAP v0 files (with summary Statistics and atomic temp-file replacement) alongside `.jsonl` and `.json`, while keeping `.parquet` outputs rejected (`exit 2`).
+- **ROS 2 CDR expansion (7 → 10 kinematic schemas + routine bag metadata, Python + Browser TS 1:1)**: Added little-endian and big-endian CDR decoders for `sensor_msgs/msg/Range` (REP-117 semantics), `geometry_msgs/msg/Accel`, and `geometry_msgs/msg/AccelStamped`, plus opt-in non-kinematic skipping for `rcl_interfaces/msg/ParameterEvent` and `rosbag2_interfaces/msg/WriteSplitEvent`.
+- **Live ONNX Runtime latency benchmarking (`wflux check-onnx-budget --measure`)**: Optional `--measure` / `--measure-runs` mode measures local p50/p95/mean inference latency (`heuristic_estimate: false`) using `onnxruntime` + `numpy`, failing closed when dependencies are missing or weights contain NaN/Inf/incomplete coverage.
+
 ## 3.0.1 (2026-12-27)
 
 - Hardened ROS 2 MCAP parsing with exact `timestamp_ns` grouping and strictly causal 100 ms zero-order hold (no post-ZOH 50 ms re-bucketing), full arrival-order invariance across simultaneous `LaserScan`, `Odometry`, and `Twist` topics, logical-AND `lidar_healthy` merging, deterministic `(abs(v), v)` tie-breaking, coupled pose/speed source selection, and a strict non-finite total order (`NaN > +Inf > -Inf > finite`).
