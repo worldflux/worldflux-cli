@@ -1956,7 +1956,11 @@ def _ingest_ros2_message(
             nk_map[lbl] = int(nk_map.get(lbl, 0)) + 1
 
     norm_schema_raw = schema_name.strip().lower()
-    if allow_non_kinematic_topics and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
+    is_json_std_string = (
+        (msg_encoding == "json" or msg_encoding.endswith("+json"))
+        and norm_schema_raw in ("std_msgs/msg/string", "std_msgs/string")
+    )
+    if allow_non_kinematic_topics and not is_json_std_string and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
         _record_skipped_nk()
         return
     if allow_non_kinematic_topics and norm_schema_raw in VALIDATED_AUX_ROS2_SCHEMAS:
@@ -2127,7 +2131,11 @@ def _walk_mcap_records(
             topic, schema_id, msg_encoding = channels[channel_id]
             schema_name, _schema_enc = schemas.get(schema_id, ("", ""))
             norm_schema_mcap = schema_name.strip().lower()
-            is_excluded_nk = allow_non_kinematic_topics and (
+            is_json_std_string_mcap = (
+                (msg_encoding == "json" or msg_encoding.endswith("+json"))
+                and norm_schema_mcap in ("std_msgs/msg/string", "std_msgs/string")
+            )
+            is_excluded_nk = allow_non_kinematic_topics and not is_json_std_string_mcap and (
                 norm_schema_mcap in NON_KINEMATIC_ROS2_SCHEMAS
                 or (
                     norm_schema_mcap in VALIDATED_AUX_ROS2_SCHEMAS

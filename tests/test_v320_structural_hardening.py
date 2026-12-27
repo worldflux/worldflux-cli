@@ -963,3 +963,75 @@ def test_error_hints_typed_and_truthful() -> None:
     with patch("importlib.util.find_spec", return_value=None):
         h_missing = _format_cli_error(ModuleNotFoundError("No module named 'pyarrow'"))
         assert "worldflux-cli[parquet]" in h_missing
+
+
+def test_json_encoded_std_msgs_string_not_skipped_when_allow_non_kinematic() -> None:
+    """Explicit JSON telemetry wrapped in std_msgs/String must decode even with allow_non_kinematic_topics=True,
+    while CDR std_msgs/msg/String is skipped and CDR sensor_msgs/msg/PointCloud2 remains fail-closed."""
+    from worldflux_cli.mcap_parser import parse_container_bytes
+
+    def _mcap_rec(op: int, payload: bytes) -> bytes:
+        return bytes([op]) + struct.pack("<Q", len(payload)) + payload
+
+    def _mcap_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<I", len(b)) + b
+
+    magic = b"\x89MCAP0\r\n"
+    hdr = _mcap_rec(0x01, _mcap_str("ros2") + _mcap_str("wflux-test"))
+    s_json = _mcap_rec(0x03, struct.pack("<H", 1) + _mcap_str("std_msgs/String") + _mcap_str("json") + _mcap_str(""))
+    s_pcd = _mcap_rec(0x03, struct.pack("<H", 2) + _mcap_str("sensor_msgs/msg/PointCloud2") + _mcap_str("ros2msg") + _mcap_str(""))
+    s_str_cdr = _mcap_rec(0x03, struct.pack("<H", 3) + _mcap_str("std_msgs/msg/String") + _mcap_str("ros2msg") + _mcap_str(""))
+    c_json = _mcap_rec(0x04, struct.pack("<HH", 1, 1) + _mcap_str("/hri") + _mcap_str("json") + struct.pack("<I", 0))
+    c_pcd = _mcap_rec(0x04, struct.pack("<HH", 2, 2) + _mcap_str("/points") + _mcap_str("cdr") + struct.pack("<I", 0))
+    c_str_cdr = _mcap_rec(0x04, struct.pack("<HH", 3, 3) + _mcap_str("/desc") + _mcap_str("cdr") + struct.pack("<I", 0))
+    m_json = _mcap_rec(0x05, struct.pack("<HIQQ", 1, 0, 100_000_000, 100_000_000) + b'{"ego_speed_mps":0.4,"nearest_human_dist_m":1.6}')
+    m_pcd = _mcap_rec(0x05, struct.pack("<HIQQ", 2, 0, 200_000_000, 200_000_000) + b"\x00\x01\x00\x00\xca\xfe")
+    m_str_cdr = _mcap_rec(0x05, struct.pack("<HIQQ", 3, 0, 300_000_000, 300_000_000) + b"\x00\x01\x00\x00\x03\x00\x00\x00hi\x00")
+    data_end = _mcap_rec(0x0F, struct.pack("<I", 0))
+    footer = _mcap_rec(0x02, struct.pack("<QQI", 0, 0, 0))
+    blob = magic + hdr + s_json + s_pcd + s_str_cdr + c_json + c_pcd + c_str_cdr + m_json + m_pcd + m_str_cdr + data_end + footer + magic
+
+    parsed = parse_container_bytes(blob, allow_non_kinematic_topics=True)
+    assert len(parsed.clean_frames) == 1
+    assert parsed.clean_frames[0]["ego_speed_mps"] == 0.4
+    assert parsed.skipped_non_kinematic_count == 1
+    assert parsed.undecoded_message_count == 1
+    assert parsed.undecoded_topics == ["/points (sensor_msgs/msg/PointCloud2) x1"]
+
+    if TS_PARSER.exists() and subprocess.run(["which", "node"], capture_output=True).returncode == 0:
+        ts_src = TS_PARSER.read_text(encoding="utf-8")
+        s_align = ts_src.index("function cdrAlign(")
+        s_end = ts_src.index("function ros1ReadStr(")
+        ts_json_snip = (
+            "const textDecoder = new TextDecoder();\n"
+            "const MAX_FRAMES = 50000;\n"
+            "const INTERLOCK_TOPIC_KEYWORDS = ['estop', 'safety', 'override', 'interlock'];\n"
+            "const NON_KINEMATIC_ROS2_SCHEMAS = new Set(['std_msgs/msg/string', 'std_msgs/string']);\n"
+            "function asObj(v: unknown): Record<string, unknown> { return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}; }\n"
+            "function sanitizeNonFiniteJsonWithCount(t: string) { return { text: t, nonFiniteCount: 0 }; }\n"
+            + ts_src[s_align:s_end]
+            + "\nconst frames: Record<string, unknown>[] = [];\n"
+            + "const idx = new Set<number>();\n"
+            + "const stats: any = { binaryUndecoded: 0, skippedNonKinematic: 0, hasSkippableNonKinematic: false, undecodedCounts: new Map(), unsupportedEncodings: new Set(), evaluatedTopics: new Set(), truncatedFrames: false, allowNonKinematicTopics: true, totalBudget: { bytes: 0 }, depth: 0 };\n"
+            + "ingestRos2Message('/hri', 1, 'std_msgs/String', 'json', new TextEncoder().encode('{\"ego_speed_mps\":0.4,\"nearest_human_dist_m\":1.6}'), 100000000n, frames, idx, stats);\n"
+            + "ingestRos2Message('/desc', 3, 'std_msgs/msg/String', 'cdr', new Uint8Array([0,1,0,0,3,0,0,0,104,105,0]), 300000000n, frames, idx, stats);\n"
+            + "ingestRos2Message('/points', 2, 'sensor_msgs/msg/PointCloud2', 'cdr', new Uint8Array([0,1,0,0,0xca,0xfe]), 200000000n, frames, idx, stats);\n"
+            + "console.log(JSON.stringify({ nFrames: frames.length, speed: frames[0]?.ego_speed_mps, skipped: stats.skippedNonKinematic, undecoded: stats.binaryUndecoded, undecodedTopics: Array.from(stats.undecodedCounts.keys()) }));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--experimental-strip-types", "--input-type=module-typescript", "-e", ts_json_snip],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        res = json.loads(proc.stdout.strip())
+        assert res == {
+            "nFrames": 1,
+            "speed": 0.4,
+            "skipped": 1,
+            "undecoded": 1,
+            "undecodedTopics": ["/points (sensor_msgs/msg/PointCloud2)"],
+        }
+
