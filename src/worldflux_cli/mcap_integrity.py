@@ -86,6 +86,8 @@ class McapIntegrity:
         self._footer = False
         self._schemas: dict[int, bytes] = {}
         self._channels: dict[int, bytes] = {}
+        self._summary_schemas: dict[int, bytes] = {}
+        self._summary_channels: dict[int, bytes] = {}
         self._messages: Counter[int] = Counter()
         self._first = (1 << 64) - 1
         self._last = 0
@@ -200,20 +202,42 @@ class McapIntegrity:
         if not schema:
             ref = struct.unpack_from("<H", payload, 2)[0]
             _require(
-                not ref or ref in self._schemas, f"channel references undeclared schema {ref}", at
+                not ref
+                or ref in self._schemas
+                or (self._summary and ref in self._summary_schemas),
+                f"channel references undeclared schema {ref}",
+                at,
             )
         _, pos = _field(payload, 2 if schema else 4, at)
         _, pos = _field(payload, pos, at)
         fields, pos = _field(payload, pos, at)
         if not schema:
             _check_map(fields, at)
-        definitions = self._schemas if schema else self._channels
-        _require(not self._summary or identifier in definitions, f"unknown summary {kind}", at)
         digest = hashlib.sha256(payload[:pos]).digest()
-        if definitions.setdefault(identifier, digest) != digest:
-            raise ValueError(
-                f"Conflicting MCAP {kind} definition for ID {identifier} at byte {at}."
-            )
+        data_defs = self._schemas if schema else self._channels
+        if self._summary:
+            # MCAP v0 permits Summary-section Schema/Channel records for 0-message topics
+            # (emitted routinely by `ros2 bag record -a`). Preserve strict conflict checks
+            # against data definitions and disallow summary-only channels that had messages.
+            sum_defs = self._summary_schemas if schema else self._summary_channels
+            if identifier in data_defs:
+                if data_defs[identifier] != digest:
+                    raise ValueError(
+                        f"Conflicting MCAP {kind} definition for ID {identifier} at byte {at}."
+                    )
+                sum_defs.setdefault(identifier, digest)
+            else:
+                if not schema:
+                    _require(self._messages[identifier] == 0, f"unknown summary {kind}", at)
+                if sum_defs.setdefault(identifier, digest) != digest:
+                    raise ValueError(
+                        f"Conflicting MCAP {kind} definition for ID {identifier} at byte {at}."
+                    )
+        else:
+            if data_defs.setdefault(identifier, digest) != digest:
+                raise ValueError(
+                    f"Conflicting MCAP {kind} definition for ID {identifier} at byte {at}."
+                )
         return True
 
     def _check_message_index(self, payload: memoryview, at: int, following: int) -> None:
@@ -256,24 +280,40 @@ class McapIntegrity:
             self._definition(op, payload, at)
         elif op == OP_STATISTICS:
             _require(start == at and len(payload) >= 46, "duplicate or truncated Statistics", at)
-            counts = struct.unpack_from("<QHIIIIQQ", payload)
-            expected = (
-                sum(self._messages.values()),
-                len(self._schemas),
-                len(self._channels),
-                len(self._attachments),
-                len(self._metadata),
-                len(self._chunks),
-                self._first if self._messages else 0,
-                self._last,
+            (
+                msg_count,
+                schema_count,
+                channel_count,
+                att_count,
+                meta_count,
+                chunk_count,
+                first_ts,
+                last_ts,
+            ) = struct.unpack_from("<QHIIIIQQ", payload)
+            all_schemas = self._schemas.keys() | self._summary_schemas.keys()
+            all_channels = self._channels.keys() | self._summary_channels.keys()
+            _require(
+                (msg_count, att_count, meta_count, chunk_count, first_ts, last_ts)
+                == (
+                    sum(self._messages.values()),
+                    len(self._attachments),
+                    len(self._metadata),
+                    len(self._chunks),
+                    self._first if self._messages else 0,
+                    self._last,
+                )
+                and schema_count in (len(self._schemas), len(all_schemas))
+                and channel_count in (len(self._channels), len(all_channels)),
+                "Statistics disagree with data records",
+                at,
             )
-            _require(counts == expected, "Statistics disagree with data records", at)
             entries, _ = _field(payload, 42, at)
             if entries:
                 reported = _counts(entries, at)
+                nonzero_reported = {k: v for k, v in reported.items() if v > 0}
                 _require(
-                    reported.keys() <= self._channels.keys()
-                    and Counter(reported) == self._messages,
+                    reported.keys() <= all_channels
+                    and Counter(nonzero_reported) == self._messages,
                     "Statistics channel counts disagree with messages",
                     at,
                 )

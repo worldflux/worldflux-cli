@@ -3554,6 +3554,7 @@ def _load_frames_and_meta_from_path(
     allow_non_kinematic: bool = False,
     follow_symlinks: bool = False,
     use_runtime_frames: bool = False,
+    prefer_action_frames: bool = False,
     capture_coverage: bool = False,
 ) -> tuple[list[dict[str, Any]], str, str, dict[str, Any]]:
     """Load clean or runtime frames plus container integrity counts with strict LeRobot v2/v3 layout handling."""
@@ -3562,7 +3563,12 @@ def _load_frames_and_meta_from_path(
 
     all_frames: list[dict[str, Any]] = []
     hasher = hashlib.sha256()
-    integrity: dict[str, Any] = {"undecoded_message_count": 0, "corrupt_line_count": 0, "non_finite_value_count": 0}
+    integrity: dict[str, Any] = {
+        "undecoded_message_count": 0,
+        "corrupt_line_count": 0,
+        "non_finite_value_count": 0,
+        "channel_clock_regression_count": 0,
+    }
     coverage_files: list[dict[str, Any]] = []
 
     def record_coverage(name: str, raw: bytes, parsed: Any, source_count: int, accepted: int, limited: bool) -> None:
@@ -3680,7 +3686,16 @@ def _load_frames_and_meta_from_path(
             integrity["undecoded_message_count"] += parsed.undecoded_message_count
             integrity["corrupt_line_count"] += parsed.corrupt_line_count
             integrity["non_finite_value_count"] += parsed.non_finite_value_count
-            src_frames = (parsed.runtime_frames if (use_runtime_frames and parsed.runtime_frames) else parsed.clean_frames)
+            integrity["channel_clock_regression_count"] += getattr(parsed, "channel_clock_regression_count", 0)
+            src_frames = (
+                parsed.runtime_frames
+                if (use_runtime_frames and parsed.runtime_frames)
+                else (
+                    parsed.action_frames
+                    if (prefer_action_frames and parsed.action_frames is not None)
+                    else parsed.clean_frames
+                )
+            )
             ep_match = _EP_FILE_RE.search(cand.stem)
             fallback_ep = int(ep_match.group(1)) if ep_match else idx
             frame_start = len(all_frames)
@@ -3708,7 +3723,16 @@ def _load_frames_and_meta_from_path(
     integrity["undecoded_message_count"] = parsed.undecoded_message_count
     integrity["corrupt_line_count"] = parsed.corrupt_line_count
     integrity["non_finite_value_count"] = parsed.non_finite_value_count
-    src_frames = (parsed.runtime_frames if (use_runtime_frames and parsed.runtime_frames) else parsed.clean_frames)
+    integrity["channel_clock_regression_count"] = getattr(parsed, "channel_clock_regression_count", 0)
+    src_frames = (
+        parsed.runtime_frames
+        if (use_runtime_frames and parsed.runtime_frames)
+        else (
+            parsed.action_frames
+            if (prefer_action_frames and parsed.action_frames is not None)
+            else parsed.clean_frames
+        )
+    )
     if use_runtime_frames and parsed.mcap_channels is not None:
         integrity["mcap_sources"] = {0: parsed.mcap_channels}
         integrity["mcap_frame_ranges"] = [(0, len(src_frames))]
@@ -3769,6 +3793,16 @@ def _check_dataset_outputs(source: Path, coverage: dict[str, Any], *outputs: Pat
             continue
         if source.is_file():
             conflict = path.samefile(source)
+            if not conflict and source.suffix.lower() == ".parquet":
+                # Protect sibling/parent LeRobot meta/info.json even when --control-hz is explicit (R3-NEW-5).
+                meta_cands = [source.parent / "meta" / "info.json"]
+                if source.parent.name.startswith("chunk-") and source.parent.parent.name == "data":
+                    meta_cands.append(source.parent.parent.parent / "meta" / "info.json")
+                resolved_dest = path.resolve()
+                conflict = any(
+                    cand.exists() and (resolved_dest == cand.resolve() or path.samefile(cand))
+                    for cand in meta_cands
+                )
         else:
             conflict = path.resolve().is_relative_to((source / "meta").resolve()) or any(
                 path.samefile(source / item["file"]) for item in coverage["files"]
@@ -4019,18 +4053,106 @@ def _cmd_check_input(args: argparse.Namespace) -> int:
     return report["exit_code"]
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key {key!r} in metadata.")
+        out[key] = value
+    return out
+
+
+def _is_within_root(path: Path, root: Path | None) -> bool:
+    if root is None:
+        return True
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_chunk_timing(
+    target: Path,
+    explicit_hz: float | None,
+    *,
+    allowed_root: Path | None = None,
+) -> tuple[float, str, str, Path | None]:
+    """Resolve recording Hz from explicit CLI flag, bounded LeRobot meta/info.json fps, or 30 Hz fallback."""
+    if explicit_hz is not None:
+        return float(explicit_hz), "cli", "", None
+    # Only auto-discover meta/info.json for LeRobot .parquet shards or directories containing .parquet (M4).
+    if target.is_dir():
+        scan_root = (target / "data") if (target / "data").is_dir() else target
+        has_parquet = any(p.is_file() and p.suffix.lower() == ".parquet" for p in scan_root.rglob("*.parquet"))
+        if not has_parquet:
+            return 30.0, "default", "", None
+    elif target.suffix.lower() != ".parquet":
+        return 30.0, "default", "", None
+    # Bound lookup to dataset root or immediate LeRobot data/chunk-XXX/ shard parent (B2).
+    candidates: list[Path] = []
+    if target.is_dir():
+        candidates.append(target / "meta" / "info.json")
+    else:
+        candidates.append(target.parent / "meta" / "info.json")
+        if target.parent.name.startswith("chunk-") and target.parent.parent.name == "data":
+            candidates.append(target.parent.parent.parent / "meta" / "info.json")
+    for info_path in candidates:
+        if not info_path.exists() and not info_path.is_symlink():
+            continue
+        # Reject symlink escapes (both leaf and parent directories) outside allowed_root (B2).
+        if not _is_within_root(info_path, allowed_root):
+            continue
+        raw, resolved_info = _container_parser.read_bounded_file_nofollow(
+            info_path.parent,
+            info_path.name,
+            max_bytes=2 * 1024 * 1024,
+            allowed_root=allowed_root,
+        )
+        try:
+            meta = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid JSON in LeRobot metadata {info_path.name}: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid LeRobot metadata root in {info_path.name}: expected JSON object.")
+        if "fps" in meta:
+            fps = meta["fps"]
+            if isinstance(fps, bool) or not isinstance(fps, (int, float)):
+                raise ValueError(f"Invalid LeRobot fps value in {info_path.name}: {fps!r}")
+            try:
+                fps_f = float(fps)
+            except OverflowError as exc:
+                raise ValueError(f"Invalid LeRobot fps overflow in {info_path.name}") from exc
+            if not math.isfinite(fps_f) or fps_f <= 0:
+                raise ValueError(f"Invalid LeRobot fps value in {info_path.name}: {fps!r}")
+            return fps_f, "lerobot_meta_fps", hashlib.sha256(raw).hexdigest(), resolved_info
+        # Preserve discovered metadata path even when fps is absent so --out cannot overwrite it (M5).
+        return 30.0, "default", "", resolved_info
+    return 30.0, "default", "", None
+
+
 def _cmd_chunk_audit(args: argparse.Namespace) -> int:
     allow_nk = bool(getattr(args, "ignore_non_kinematic", False))
+    allowed_root = getattr(args, "_allowed_root", None)
     all_frames, file_label, raw_sha, integrity = _load_frames_and_meta_from_path(
-        args.input, allow_non_kinematic=allow_nk, capture_coverage=True
+        args.input, allow_non_kinematic=allow_nk, prefer_action_frames=True, capture_coverage=True
     )
     _check_dataset_outputs(args.input, integrity["coverage"], args.out)
+    resolved_hz, hz_source, meta_sha, meta_path = _resolve_chunk_timing(
+        args.input, args.control_hz, allowed_root=allowed_root
+    )
+    # Protect discovered metadata file from being overwritten by --out (M5).
+    if args.out is not None and meta_path is not None and args.out.resolve() == meta_path:
+        raise ValueError(f"Refusing to overwrite input metadata file: {meta_path}")
     res = audit_action_chunks(
         all_frames,
         file_name=file_label,
         input_raw_sha256=raw_sha,
         chunk_size=int(args.chunk_size),
-        control_hz=float(args.control_hz),
+        control_hz=resolved_hz,
+        control_hz_source=hz_source,
+        metadata_sha256=meta_sha,
+        container_clock_regressions=int(integrity.get("channel_clock_regression_count", 0)),
         max_inference_ms=args.max_inference_ms,
         max_gap_ms=args.max_gap_ms,
         boundary_spike_ratio=float(args.boundary_spike_ratio),
@@ -6089,8 +6211,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ca.add_argument("input", type=Path, help="Rollout file or directory (.parquet/.jsonl/.csv/.mcap/.db3/.bag)")
     p_ca.add_argument("--chunk-size", type=int, default=16, help="Action chunk length in steps (default: 16)")
-    p_ca.add_argument("--control-hz", type=float, default=30.0, help="Target closed-loop control frequency in Hz (default: 30.0)")
-    p_ca.add_argument("--max-inference-ms", type=float, default=None, help="Measured inference limit in ms (default: 1.5x period)")
+    p_ca.add_argument("--control-hz", type=float, default=None, help="Target closed-loop control frequency in Hz (auto-reads meta/info.json fps when omitted, else 30.0)")
+    p_ca.add_argument("--max-inference-ms", type=float, default=None, help="Measured inference limit in ms (default: min(50 ms, 1.5x period))")
     p_ca.add_argument("--max-gap-ms", type=float, default=None, help="Recording interval limit in ms, independent of inference (default: 1.5x period)")
     p_ca.add_argument("--boundary-spike-ratio", type=float, default=2.5, help="Chunk-boundary jump multiplier over interior median delta (default: 2.5)")
     p_ca.add_argument("--max-stale-repeat", type=int, default=3, help="Consecutive repeated actions considered stale (default: 3)")
@@ -6155,6 +6277,28 @@ def _format_cli_error(exc: Exception) -> str:
         return f"wflux error: {msg}\nHint: check the file path or run `wflux quickstart --demo` to scaffold sample logs."
     if isinstance(exc, FileExistsError):
         return f"wflux error: {msg}\nHint: pass `--force` to overwrite existing files."
+    from .mcap_parser import UnsupportedMessageEncodingError
+
+    if isinstance(exc, UnsupportedMessageEncodingError):
+        fmt = getattr(exc, "file_format", "").lower()
+        if ".db3" in fmt or "sqlite" in fmt:
+            return (
+                f"wflux error: {msg}\n"
+                "Hint: inspect topics/serialization in this ROS 2 .db3 bag with `ros2 bag info` "
+                "and re-export supported kinematic topics (/odom, /scan, /imu, /joint_states, /cmd_vel) if needed."
+            )
+        if ".bag" in fmt or "ros 1" in fmt:
+            return (
+                f"wflux error: {msg}\n"
+                "Hint: inspect topics in this ROS 1 .bag with `rosbag info` "
+                "and filter to supported kinematic topics (/odom, /scan, /imu, /joint_states, /cmd_vel) before running wflux."
+            )
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: pre-filter unsupported schemas (such as PointCloud2 or custom CDR messages) "
+            "before running wflux, e.g.:\n"
+            "  mcap filter in.mcap -o out.mcap -y /odom -y /scan -y /imu -y /joint_states"
+        )
     if "mcap" in lower and ("crc32" in lower or "trailer magic" in lower or "truncated" in lower):
         return (
             f"wflux error: {msg}\n"

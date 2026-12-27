@@ -26,7 +26,7 @@ The installed CLI can perform the local sample, inspection and comparison workfl
 
 **Licensing and non-retroactivity**
 
-WorldFlux CLI v3.0.0 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
+WorldFlux CLI v3.0.1 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
 
 Non-production use is free. The Additional Use Grant permits limited internal evaluation and advisory-only CI/CD under the conditions in the license. Production gating and commercial operation of the CLI for third-party audit or hosted services require a separate commercial license unless otherwise permitted by the applicable license.
 
@@ -60,6 +60,14 @@ Check `wflux --version` and the LICENSE accompanying the version you actually in
 The CLI supports seven standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`), a `512 MiB` raw input pre-read guard and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames).
 
 Pre-filter larger bags, `PointCloud2` or custom CDR messages with `mcap filter`. The `--ignore-non-kinematic` option skips recognized auxiliary topics only after chunk decompression.
+
+### Known limitations (`v3.0.1`)
+
+- **Degree-unit joint sensitivity (`P06` / `P11`)**: LeRobot kinematic checks use fixed radian-scale step and stale-state thresholds, so degree-unit arms (for example, SO100/SO101) can trigger extra `P06` / `P11` findings without per-robot unit calibration.
+- **`.mcap` sanitization not yet supported**: `wflux sanitize` rewrites `.jsonl`, `.json`, and `.parquet` files. Rewriting `.mcap` containers fails closed with exit code `2`.
+- **Seven-schema ROS 2 CDR limit**: Valid MCAPs containing only unsupported schemas (for example, `std_msgs/msg/String`, `ParameterEvent`, or custom service events) pass MCAP integrity checks and fail closed with exit code `2` unless pre-filtered with `mcap filter`.
+- **Static ONNX latency estimate**: `wflux check-onnx-budget` computes a parameter/node heuristic (`heuristic_estimate: true`), not measured on-device GPU inference latency.
+- **Validation scope**: Current hardening is verified against public robotics datasets (including fresh multi-episode LeRobot v3.0, MJCF, ONNX Model Zoo, and `ros2/rosbag2` MCAP suites) plus adversarial controls. Customer proprietary logs and formal legal sign-off are not yet included; screening outputs do not establish physical safety or regulatory conformity.
 
 ## Try a passing run
 
@@ -145,7 +153,7 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ## Installation and release differences
 
-This checkout targets `worldflux-cli` `3.0.0` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.0.0"`.
+This checkout targets `worldflux-cli` `3.0.1` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.0.1"`.
 
 The [Apache-2.0 release 2.6.3](https://pypi.org/project/worldflux-cli/2.6.3/) remains available separately. To stay on that release, use `python -m pip install "worldflux-cli[all]==2.6.3"` in a separate environment. Version 2.6.3 includes bounded reads for CLI and compliance-pack operations and dynamic version reporting in SARIF and mutation reports.
 

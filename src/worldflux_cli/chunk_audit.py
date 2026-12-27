@@ -84,6 +84,9 @@ def _vector(value: Any) -> list[float] | None:
     return [float(v) for v in value]
 
 
+VALID_CONTROL_HZ_SOURCES: frozenset[str] = frozenset({"default", "cli", "lerobot_meta_fps"})
+
+
 def audit_action_chunks(
     frames: list[dict[str, Any]],
     *,
@@ -91,6 +94,9 @@ def audit_action_chunks(
     input_raw_sha256: str = "",
     chunk_size: int = 16,
     control_hz: float = 30.0,
+    control_hz_source: str = "default",
+    metadata_sha256: str = "",
+    container_clock_regressions: int = 0,
     max_inference_ms: float | None = None,
     max_gap_ms: float | None = None,
     boundary_spike_ratio: float = 2.5,
@@ -100,15 +106,23 @@ def audit_action_chunks(
     for label, count in (("chunk_size", chunk_size), ("max_stale_repeat", max_stale_repeat)):
         if type(count) is not int or count < 1 or count > (1 << 53) - 1:
             raise ValueError(f"{label} must be a positive integer.")
+    if control_hz_source not in VALID_CONTROL_HZ_SOURCES:
+        raise ValueError(
+            f"Invalid control_hz_source {control_hz_source!r}. Expected one of {sorted(VALID_CONTROL_HZ_SOURCES)}."
+        )
+    if type(container_clock_regressions) is not int or container_clock_regressions < 0:
+        raise ValueError("container_clock_regressions must be a non-negative integer.")
     for label, value in (
         ("control_hz", control_hz),
         ("boundary_spike_ratio", boundary_spike_ratio),
     ):
         if not _is_finite_num(value) or value <= 0:
             raise ValueError(f"{label} must be positive and finite.")
-    default_ms = 1500.0 / control_hz
-    inference_limit = default_ms if max_inference_ms is None else max_inference_ms
-    gap_limit = default_ms if max_gap_ms is None else max_gap_ms
+    default_gap_ms = 1500.0 / control_hz
+    # Uniformly cap default inference deadline at min(50 ms, 1.5x period) across all control_hz sources (M3).
+    default_inf_ms = min(50.0, default_gap_ms)
+    inference_limit = default_inf_ms if max_inference_ms is None else max_inference_ms
+    gap_limit = default_gap_ms if max_gap_ms is None else max_gap_ms
     for label, limit in (("max_inference_ms", inference_limit), ("max_gap_ms", gap_limit)):
         if not _is_finite_num(limit) or limit <= 0:
             raise ValueError(f"{label} must be positive and finite.")
@@ -120,6 +134,19 @@ def audit_action_chunks(
         issue_counts[reason] += 1
         if len(issues) < 20:
             issues.append({**where, "reason": reason})
+
+    if container_clock_regressions > 0:
+        issue_counts["channel_clock_regression"] += container_clock_regressions
+        for _ in range(min(container_clock_regressions, 20)):
+            if len(issues) < 20:
+                issues.append(
+                    {
+                        "episode_index": 0,
+                        "step": 0,
+                        "frame_index_in_audit": 0,
+                        "reason": "channel_clock_regression",
+                    }
+                )
 
     present = any(isinstance(fr.get("action"), list) and fr["action"] for fr in frames)
     groups: dict[int, list[dict[str, Any]]] = {}
@@ -354,7 +381,7 @@ def audit_action_chunks(
         explicit_pairs >= max(1, chunk_size - 1)
         and triggers / explicit_pairs > 1.0 / max(1.0, 0.65 * chunk_size)
     ) or (stalls >= 2 and rate >= 15.0)
-    clock_issue = any("timestamp" in reason for reason in issue_counts)
+    clock_issue = any("timestamp" in reason or "clock" in reason for reason in issue_counts)
     timing_status = (
         "FAIL"
         if stalls or clock_issue
@@ -396,6 +423,12 @@ def audit_action_chunks(
         "timingStatus": timing_status,
         "severity": severity,
     }
+    # Bind non-default control_hz_source & metadata digest into canonical receipt hash (M6)
+    # while keeping exact browser parity for default source without external metadata.
+    if control_hz_source != "default":
+        summary["controlHzSource"] = control_hz_source
+    if metadata_sha256:
+        summary["metadataSha256"] = metadata_sha256
     canonical = json.dumps(
         summary, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf8")
@@ -406,6 +439,8 @@ def audit_action_chunks(
         "schemaVersion": "wf-chunk-v2",
         "chunk_size": chunk_size,
         "control_hz": _round_hu(control_hz, 6),
+        "control_hz_source": control_hz_source,
+        **({"metadata_sha256": metadata_sha256} if metadata_sha256 else {}),
         "max_inference_ms": _round_hu(inference_limit, 6),
         "max_gap_ms": _round_hu(gap_limit, 6),
         "max_stale_repeat": max_stale_repeat,

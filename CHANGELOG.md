@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.1 (2026-12-27)
+
+- Hardened ROS 2 MCAP parsing with exact `timestamp_ns` grouping and strictly causal 100 ms zero-order hold (no post-ZOH 50 ms re-bucketing), full arrival-order invariance across simultaneous `LaserScan`, `Odometry`, and `Twist` topics, logical-AND `lidar_healthy` merging, deterministic `(abs(v), v)` tie-breaking, coupled pose/speed source selection, and a strict non-finite total order (`NaN > +Inf > -Inf > finite`).
+- Added MCAP v0 compatibility for valid summary-only 0-message Schema and Channel records emitted by `ros2 bag record -a`, while preserving strict SHA-256 definition conflict, undeclared schema, and Statistics integrity checks.
+- Fixed multi-episode Parquet clock aggregation (`TimelineSample.episode`) and aligned `Clock.start`/`Clock.end` and `assess_comparability()` time windows with `_timeline_sec_series()`, resolving distorted sample rates and `INCOMPARABLE` self-diffs on multi-episode recordings (including trailing single-frame episodes) while continuing to catch intra-episode backwards clocks.
+- Added strict auxiliary ROS 2 CDR validation, per-channel recording-order clock regression tracking across MCAP/DB3/ROS 1 BAG, isolated `action` / `JointState` frame handling with `chunk-audit` `meta/info.json` auto-FPS detection, and zero-start timestamp parity across decoders (`runtime_audit.py` now catches zero-frozen headers).
+- Replaced regex YAML parsing in `sim-check` with an explicit cursor-based scanner supporting quoted values, escape sequences, flow arrays, inline comments, gain key-set parity, and `joints` vs `action_dim` conflict checks.
+- Hardened file ingestion with TOCTOU-free single-fd / stepwise `dir_fd` + `O_NOFOLLOW` bounded reads, bounded `worldflux_curate` MCP summaries (`<= 8,192` characters), `meta/info.json` overwrite protection, and canonical `controlHzSource` / `metadataSha256` digest binding in `chunk-audit`.
+- Verified across four live suites (including 21 fresh unseen public robotics files and 11 adversarial controls), 10 rounds of hostile code review (`PASS`: 0 BLOCKER / 0 HIGH / 0 MEDIUM / 1 LOW float32 precision note), and explicitly documented current known limitations in `README.md`.
+
 ## 3.0.0
 
 - Changed the license for this release to Business Source License 1.1 (`BUSL-1.1`), with a Change Date of 2030-12-27 and a Change License of Apache-2.0.

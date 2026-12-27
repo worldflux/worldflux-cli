@@ -665,7 +665,7 @@ def _detect_rt02_stale_triage(
 
         cmd_val = _extract_scalar_cmd_actual(fr)[0]
         is_moving_cmd = cmd_val is not None and abs(cmd_val) > 0.05
-        hdr_frozen = hdr is not None and prev_hdr is not None and hdr > 0.0 and abs(hdr - prev_hdr) < 1e-9
+        hdr_frozen = hdr is not None and prev_hdr is not None and abs(hdr - prev_hdr) < 1e-9
         st_frozen = state_sig is not None and prev_state_sig is not None and state_sig == prev_state_sig and (is_moving_cmd or step_delta_by_tick.get(idx, 0.0) > 1e-4)
 
         if log_normal and (hdr_frozen or st_frozen):
