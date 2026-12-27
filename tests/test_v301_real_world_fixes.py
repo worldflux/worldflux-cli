@@ -644,8 +644,8 @@ def test_m3_m4_m5_m6_chunk_audit_uniform_inf_limit_digest_and_csv_dir_protection
     (pq_dir / "meta").mkdir(parents=True)
     info = pq_dir / "meta" / "info.json"
     info.write_text("{}", encoding="utf-8")
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
 
     pq.write_table(
         pa.Table.from_pylist([{"episode_index": 0, "frame_index": i, "timestamp": i * 0.1, "action": [0.1, 0.2]} for i in range(5)]),
@@ -840,8 +840,8 @@ def test_r3_new4_mcap_json_channel_clock_regression(tmp_path: Path) -> None:
 
 
 def test_r3_new5_explicit_hz_still_protects_meta_info_json(tmp_path: Path) -> None:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
 
     ds = tmp_path / "ds_explicit_hz"
     shard_dir = ds / "data" / "chunk-000"
@@ -1460,8 +1460,8 @@ def test_inspect_onnx_and_budget_fail_on_nan_weights(tmp_path: Path) -> None:
 
 def test_r9_new1_multi_episode_self_diff_trailing_single_frame() -> None:
     """R9-NEW-1: multi-episode self-diff (including 30/30/1 trailing single-frame ep) must stay COMPARABLE with full window."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
     import io
     from worldflux_cli.evaluator import assess_comparability, audit_bytes
 
