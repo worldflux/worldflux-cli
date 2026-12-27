@@ -1427,7 +1427,7 @@ def _cmd_sbom(args: argparse.Namespace) -> int:
                 "type": "application",
                 "name": "worldflux-cli",
                 "version": __version__,
-                "licenses": [{"license": {"id": "Apache-2.0"}}],
+                "licenses": [{"license": {"id": "BUSL-1.1"}}],
                 "properties": [
                     {"name": "worldflux:runtime_dependencies", "value": "0"},
                     {"name": "worldflux:bundle_sha256", "value": bundle_sha},

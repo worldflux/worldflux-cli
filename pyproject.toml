@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "worldflux-cli"
-version = "2.6.3"
+version = "3.0.0"
 description = "Inspect ROS and LeRobot recordings locally, compare runs in CI and check ONNX policy files with wflux."
 readme = "README.md"
-license = "Apache-2.0"
+license = "BUSL-1.1"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
@@ -63,7 +63,7 @@ Issues = "https://github.com/worldflux/worldflux-cli/issues"
 Documentation = "https://worldflux.ai/docs"
 "WorldFlux Inspect" = "https://worldflux.ai/audit"
 "WF-512 Benchmark" = "https://worldflux.ai/benchmark"
-"CI Gate Docs" = "https://worldflux.ai/docs"
+"Safety CI Guides" = "https://worldflux.ai/guides"
 "Security & Compliance" = "https://worldflux.ai/security"
 
 [project.scripts]

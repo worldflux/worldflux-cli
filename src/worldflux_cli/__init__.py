@@ -1,8 +1,8 @@
-"""Open-core local and CI safety auditor for ROS 2 .mcap bags, LeRobot .jsonl logs, and .onnx models."""
+"""Local and CI engineering checks for ROS 2 .mcap bags, LeRobot .jsonl logs, and .onnx models."""
 
 from __future__ import annotations
 
-__version__ = "2.6.3"
+__version__ = "3.0.0"
 
 from .evaluator import (
     POLICY_PROFILES,

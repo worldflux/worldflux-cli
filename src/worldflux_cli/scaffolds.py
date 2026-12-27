@@ -12,7 +12,7 @@ from .evaluator import POLICY_PROFILES, SafetyPolicy, policy_limit
 # Immutable upstream revisions checked against the manifests linked in the README.
 _CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 _SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
-_SAFETY_ACTION = "worldflux/safety-gate-action@3ea5be885ae73b17c7de46d5a96d9d5ac9c9afd5"
+_SAFETY_ACTION = "worldflux/safety-gate-action@5701c4a643c3e666e64521eb83d9224ca05ffa4d"
 _UPLOAD_SARIF = "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c"
 
 
@@ -3184,7 +3184,7 @@ def _cmd_init_scoop(args: argparse.Namespace) -> int:
         "version": __version__,
         "description": f"Zero-egress WorldFlux P01-P12 GCC/Global robotics safety auditor (v{__version__})",
         "homepage": "https://worldflux.ai",
-        "license": "Apache-2.0",
+        "license": "BUSL-1.1",
         "platform": "windows-scoop-manifest",
         "depends": ["python312"],
         "env_set": {

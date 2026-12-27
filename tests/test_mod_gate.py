@@ -21,8 +21,8 @@ from worldflux_cli.cli import main as cli_main  # noqa: E402
 from worldflux_cli.samples import PRESETS, build_warehouse_mcap_bytes  # noqa: E402
 
 
-def test_version_bumped_to_2_6_1() -> None:
-    assert __version__ == "2.6.3"
+def test_version_bumped_to_3_0_0() -> None:
+    assert __version__ == "3.0.0"
 
 
 def test_mod_gate_non_substantial_improvement() -> None:
