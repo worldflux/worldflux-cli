@@ -199,6 +199,10 @@ NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
         "sensor_msgs/image",
         "sensor_msgs/msg/compressedimage",
         "sensor_msgs/compressedimage",
+        "rcl_interfaces/msg/parameterevent",
+        "rcl_interfaces/parameterevent",
+        "rosbag2_interfaces/msg/writesplitevent",
+        "rosbag2_interfaces/writesplitevent",
     }
 )
 
@@ -594,6 +598,73 @@ def _decode_ros2_cdr(
             "header_stamp": round(ts, 6),
             "dynamics": {"accel_mps2": acc_val},
             "navigation": {"angular_z_rps": ang_val},
+        }
+
+    if norm_schema in ("sensor_msgs/msg/range", "sensor_msgs/range"):
+        ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
+        # uint8 radiation_type followed by 4-byte aligned float32 fov, min_range, max_range, range
+        if off + 1 > len(body):
+            return None
+        off = _cdr_align(off + 1, 4)
+        if off + 16 > len(body):
+            return None
+        fov, rmin, rmax, rng = struct.unpack_from(f"{endian}4f", body, off)
+        # Fail closed on ANY non-finite metadata (fov/min_range/max_range) or NaN/invalid range bounds.
+        if (
+            not math.isfinite(fov)
+            or not math.isfinite(rmin)
+            or not math.isfinite(rmax)
+            or rmax < rmin
+            or math.isnan(rng)
+        ):
+            return {
+                "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+                "header_stamp": round(ts, 6),
+                "sensor_state": {"min_clearance_m": math.nan, "lidar_healthy": False},
+                "navigation": {"nearest_human_dist_m": math.nan},
+            }
+        eff_rmin = max(0.0, rmin)
+        eff_rmax = max(rmax, eff_rmin + 0.01)
+        if math.isinf(rng):
+            val = eff_rmin if rng < 0 else eff_rmax
+        elif rng < eff_rmin:
+            val = eff_rmin
+        elif rng > eff_rmax:
+            val = eff_rmax
+        else:
+            val = rng
+        rounded = round(val, 5)
+        return {
+            "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
+            "sensor_state": {"min_clearance_m": rounded, "lidar_healthy": True},
+            "navigation": {"nearest_human_dist_m": rounded},
+        }
+
+    if norm_schema in ("geometry_msgs/msg/accel", "geometry_msgs/accel"):
+        lin_acc, _ = _cdr_read_f64_seq(body, 0, 6, little_endian=little_endian)
+        acc_val = (
+            round(math.hypot(lin_acc[0], lin_acc[1]), 5)
+            if all(math.isfinite(x) for x in lin_acc)
+            else math.nan
+        )
+        return {
+            "timestamp": round(ts_fallback, 6),
+            "dynamics": {"accel_mps2": acc_val},
+        }
+
+    if norm_schema in ("geometry_msgs/msg/accelstamped", "geometry_msgs/accelstamped"):
+        ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
+        lin_acc, _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
+        acc_val = (
+            round(math.hypot(lin_acc[0], lin_acc[1]), 5)
+            if all(math.isfinite(x) for x in lin_acc)
+            else math.nan
+        )
+        return {
+            "timestamp": round(ts if ts > 0 else ts_fallback, 6),
+            "header_stamp": round(ts, 6),
+            "dynamics": {"accel_mps2": acc_val},
         }
 
     return None
@@ -2674,7 +2745,7 @@ def parse_container_bytes(
             supported_desc = (
                 "Supported ROS 1 schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
                 if file_format.startswith("ROS 1")
-                else "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, interlock Bool, or UTF-8 JSON."
+                else "Supported ROS 2 CDR schemas: Twist, TwistStamped, Odometry, LaserScan, JointState, Imu, Range, Accel, AccelStamped, interlock Bool, or UTF-8 JSON."
             )
             raise UnsupportedMessageEncodingError(
                 f"{container_label} contains {state['undecoded']} undecodable binary message(s) "

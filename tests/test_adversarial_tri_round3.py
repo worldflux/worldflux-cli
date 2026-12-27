@@ -381,7 +381,19 @@ def test_r3_sanitize_escaping_regulatory_precision_and_goldens(tmp_path: Path, c
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="unsupported output extension"):
-        sanitize_file(dirty, tmp_path / "out.mcap")
+        sanitize_file(dirty, tmp_path / "out.parquet")
+
+    san_mcap = tmp_path / "clean_strict.mcap"
+    rep_mcap = sanitize_file(dirty, san_mcap, strict_allowlist=True)
+    assert rep_mcap.output_written is True
+    assert san_mcap.exists() and san_mcap.read_bytes().startswith(b"\x89MCAP0\r\n")
+    from worldflux_cli.mcap_parser import inspect_mcap_channels, parse_container_bytes
+    mcap_raw = san_mcap.read_bytes()
+    assert inspect_mcap_channels(mcap_raw)
+    parsed_mcap = parse_container_bytes(mcap_raw)
+    assert parsed_mcap.undecoded_message_count == 0
+    assert "observation.images" not in json.dumps(parsed_mcap.clean_frames)
+    assert "custom_private_note" not in json.dumps(parsed_mcap.clean_frames)
 
     san_p = tmp_path / "clean_strict.jsonl"
     rep_san = sanitize_file(dirty, san_p, strict_allowlist=True)

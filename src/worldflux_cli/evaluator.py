@@ -771,10 +771,13 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     frame_indices: list[int | None] = []
     timestamps: list[float | None] = []
     nan_inf_count = 0
+    empty_action_count = 0
 
     for orig_idx, fr in enumerate(frames):
         act = fr.get("action")
-        if isinstance(act, list) and act:
+        if isinstance(act, list) and not act:
+            empty_action_count += 1
+        elif isinstance(act, list) and act:
             clean_a: list[float] = []
             for x in act:
                 if _is_finite_num(x):
@@ -805,7 +808,7 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
 
     if not action_vecs:
         return {
-            "present": False,
+            "present": empty_action_count > 0,
             "nan_inf": 0,
             "spike_count": 0,
             "max_step_l2": 0.0,
@@ -813,21 +816,22 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             "state_pairs": 0,
             "continuous_dof": 0,
             "gripper_dims": [],
+            "dim_mismatch": empty_action_count,
             "p99_arm_jerk_rad_s3": 0.0,
             "duplicate_frame_pct": 0.0,
         }
 
     base_dim = min(len(v) for v in action_vecs)
-    gripper_dims_set: set[int] = set()
-    if base_dim >= 6:
-        for d in range(base_dim):
-            uniq = {round(v[d], 3) for v in action_vecs}
-            if 2 <= len(uniq) <= 3 and (max(uniq) - min(uniq)) > 0.0:
-                gripper_dims_set.add(d)
-    cont_indices = [d for d in range(base_dim) if d not in gripper_dims_set]
-    if not cont_indices:
-        cont_indices = list(range(base_dim))
-        gripper_dims_set = set()
+    max_dim = max(len(v) for v in action_vecs)
+    dim_mismatch_count = empty_action_count + sum(1 for v in action_vecs if len(v) != max_dim)
+    uniform_action_dim = dim_mismatch_count == 0
+    all_abs_actions = sorted(abs(x) for vec in action_vecs for x in vec if math.isfinite(x))
+    med_abs_action = statistics.median(all_abs_actions) if all_abs_actions else 0.0
+    p90_abs_action = all_abs_actions[int(0.90 * (len(all_abs_actions) - 1))] if all_abs_actions else 0.0
+    # Convert degree-scale joint/servo recordings (e.g. SO100/SO101 ~[-180, 180]) to radians.
+    # Require both p90 > 15.0 AND median > 2*pi so transient radian spikes (even multiple outliers)
+    # can never trigger degree scaling.
+    action_unit_scale = (180.0 / math.pi) if (p90_abs_action > 15.0 and med_abs_action > (2.0 * math.pi)) else 1.0
 
     valid_stamps = [s for s in timestamps if s is not None]
     lerobot_ts_scale = 1.0
@@ -856,6 +860,73 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
                     lerobot_ts_scale = 1e6
                 elif med_dt >= 5.0:
                     lerobot_ts_scale = 1e3
+
+    def _is_continuity_break(idx: int) -> bool:
+        if episodes[idx] != episodes[idx - 1]:
+            return True
+        fi_prev, fi_cur = frame_indices[idx - 1], frame_indices[idx]
+        if fi_prev is not None and fi_cur is not None and (fi_cur - fi_prev) != 1:
+            return True
+        ts_prev, ts_cur = timestamps[idx - 1], timestamps[idx]
+        if ts_prev is not None and ts_cur is not None and ((ts_cur - ts_prev) / lerobot_ts_scale) > 0.5:
+            return True
+        return False
+
+    # Restrict inferred discrete-gripper exclusion strictly to canonical end-effector slots
+    # on uniform-dimension recordings so ragged action vectors can never shift or drop arm joints.
+    candidate_gripper_dims: tuple[int, ...] = (
+        ((base_dim - 1,) if base_dim in (6, 7, 8) else ((6, 13) if base_dim == 14 else ()))
+        if uniform_action_dim
+        else ()
+    )
+    gripper_dims_set: set[int] = set()
+    if candidate_gripper_dims and len(action_vecs) >= 4:
+        for d in candidate_gripper_dims:
+            max_run: dict[float, int] = {}
+            too_many = False
+            has_interior_single_run = False
+            prev_rv: float | None = None
+            cur_run = 0
+            run_at_seg_start = True
+            for idx, v in enumerate(action_vecs):
+                rv = math.floor(v[d] * 1000.0 + 0.5) / 1000.0
+                seg_break = (idx == 0) or _is_continuity_break(idx)
+                if seg_break or rv != prev_rv:
+                    if prev_rv is not None:
+                        if cur_run > max_run.get(prev_rv, 0):
+                            max_run[prev_rv] = cur_run
+                        # Only interior runs (neither starting nor ending at a segment break)
+                        # trigger rejection for length 1, preserving boundary-sliced windows.
+                        if (not seg_break) and (not run_at_seg_start) and cur_run < 2:
+                            has_interior_single_run = True
+                    prev_rv = rv
+                    cur_run = 1
+                    run_at_seg_start = seg_break
+                    if rv not in max_run:
+                        max_run[rv] = 1
+                else:
+                    cur_run += 1
+                    if cur_run > max_run.get(rv, 0):
+                        max_run[rv] = cur_run
+                if len(max_run) > 3:
+                    too_many = True
+                    break
+            if not too_many and prev_rv is not None and cur_run > max_run.get(prev_rv, 0):
+                max_run[prev_rv] = cur_run
+            if (
+                not too_many
+                and 2 <= len(max_run) <= 3
+                and not has_interior_single_run
+                and all(r >= 2 for r in max_run.values())
+            ):
+                lo, hi = min(max_run), max(max_run)
+                span = hi - lo
+                if span > 0.0 and span <= 2.5 and lo >= -1.05 and hi <= 1.05:
+                    gripper_dims_set.add(d)
+    cont_indices = [d for d in range(max_dim) if d not in gripper_dims_set]
+    if not cont_indices:
+        cont_indices = list(range(max_dim))
+        gripper_dims_set = set()
 
     step_deltas: list[float] = []
     step_orig_indices: list[int] = []
@@ -896,10 +967,11 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         active_cont = [d for d in cont_indices if d < dim]
         if not active_cont:
             active_cont = [dim - 1]
-        # Exclude trailing discrete gripper dim when dim >= 6 and value jumps are exact ~1.0 or ~2.0
-        if dim >= 6 and (dim - 1) in active_cont and abs(cur_a[dim - 1] - prev_a[dim - 1]) in (0.0, 1.0, 2.0) and len(active_cont) > 1:
-            active_cont = [d for d in active_cont if d != (dim - 1)]
-        d_act = math.sqrt(sum((cur_a[j] - prev_a[j]) ** 2 for j in active_cont))
+        sum_sq = 0.0
+        for j in active_cont:
+            diff_a = (cur_a[j] - prev_a[j]) / action_unit_scale
+            sum_sq += diff_a * diff_a
+        d_act = math.sqrt(sum_sq)
         step_deltas.append(d_act)
         step_orig_indices.append(action_orig_indices[i])
         if d_act < 1e-6:
@@ -909,11 +981,14 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             prev_vel = None
             prev_acc = None
         else:
-            vel = [(cur_a[j] - prev_a[j]) / dt for j in active_cont]
+            vel = [((cur_a[j] - prev_a[j]) / action_unit_scale) / dt for j in active_cont]
             if prev_vel is not None and len(prev_vel) == len(vel):
                 acc = [(vel[k] - prev_vel[k]) / dt for k in range(len(vel))]
                 if prev_acc is not None and len(prev_acc) == len(acc):
-                    j_sq = sum(((acc[k] - prev_acc[k]) / dt) ** 2 for k in range(len(acc)))
+                    j_sq = 0.0
+                    for k in range(len(acc)):
+                        jk = (acc[k] - prev_acc[k]) / dt
+                        j_sq += jk * jk
                     jerk_mags.append(math.sqrt(j_sq))
                 prev_acc = acc
             prev_vel = vel
@@ -922,10 +997,15 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         st_cur = state_vecs[i]
         if st_prev is not None and st_cur is not None and len(st_prev) == len(st_cur):
             state_pairs_compared += 1
-            d_st = math.sqrt(sum((st_cur[j] - st_prev[j]) ** 2 for j in range(len(st_cur))))
+            s_sq = 0.0
+            for j in range(len(st_cur)):
+                diff_s = (st_cur[j] - st_prev[j]) / action_unit_scale
+                s_sq += diff_s * diff_s
+            d_st = math.sqrt(s_sq)
             if d_st < 1e-6 and d_act > 1e-2:
                 stale_run += 1
                 max_stale_run = max(max_stale_run, stale_run)
+                # 4 consecutive stale transitions (5 consecutive frames, matching state_pairs >= 4).
                 if stale_run >= 4:
                     stale_flagged_indices.append(action_orig_indices[i])
             else:
@@ -935,7 +1015,7 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
 
     if transitions_compared == 0:
         return {
-            "present": nan_inf_count > 0,
+            "present": (nan_inf_count > 0) or (dim_mismatch_count > 0),
             "nan_inf": nan_inf_count,
             "spike_count": 0,
             "max_step_l2": 0.0,
@@ -943,22 +1023,23 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             "state_pairs": 0,
             "continuous_dof": len(cont_indices),
             "gripper_dims": sorted(gripper_dims_set),
+            "dim_mismatch": dim_mismatch_count,
             "p99_arm_jerk_rad_s3": 0.0,
             "duplicate_frame_pct": 0.0,
         }
 
-    nonzero_steps = [d for d in step_deltas if d > 1e-4]
-    med = statistics.median(nonzero_steps) if nonzero_steps else 0.0
+    med = statistics.median(step_deltas) if len(step_deltas) >= 5 else 0.0
     threshold = max(5.0 * med, 0.75) if med > 0.0 else 0.75
     spike_count = sum(1 for d in step_deltas if d > threshold)
+    r_half_up = lambda x, scale: math.floor(x * scale + 0.5) / scale  # noqa: E731
     flagged_steps: list[dict[str, Any]] = []
     for s_idx, d_val in zip(step_orig_indices, step_deltas):
         if d_val > threshold:
-            flagged_steps.append({"idx": s_idx, "code": "P06", "delta_l2": round(d_val, 4), "threshold": round(threshold, 4)})
+            flagged_steps.append({"idx": s_idx, "code": "P06", "delta_l2": r_half_up(d_val, 10000.0), "threshold": r_half_up(threshold, 10000.0)})
     for s_idx in stale_flagged_indices:
         flagged_steps.append({"idx": s_idx, "code": "P11"})
     step_series = [
-        {"idx": s_idx, "delta_l2": round(d_val, 4), "threshold": round(threshold, 4)}
+        {"idx": s_idx, "delta_l2": r_half_up(d_val, 10000.0), "threshold": r_half_up(threshold, 10000.0)}
         for s_idx, d_val in zip(step_orig_indices, step_deltas)
     ]
     max_step = max(step_deltas) if step_deltas else 0.0
@@ -969,17 +1050,18 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         lo = math.floor(pos)
         hi = math.ceil(pos)
         p99_jerk = s_jerk[lo] + (pos - lo) * (s_jerk[hi] - s_jerk[lo])
-    dup_pct = round((duplicate_transitions / transitions_compared) * 100.0, 2)
+    dup_pct = r_half_up((duplicate_transitions / transitions_compared) * 100.0, 100.0)
     return {
         "present": True,
         "nan_inf": nan_inf_count,
         "spike_count": spike_count,
-        "max_step_l2": round(max_step, 4),
+        "max_step_l2": r_half_up(max_step, 10000.0),
         "stale_runs": 1 if max_stale_run >= 4 else 0,
         "state_pairs": state_pairs_compared,
         "continuous_dof": len(cont_indices),
         "gripper_dims": sorted(gripper_dims_set),
-        "p99_arm_jerk_rad_s3": round(p99_jerk, 1),
+        "dim_mismatch": dim_mismatch_count,
+        "p99_arm_jerk_rad_s3": r_half_up(p99_jerk, 10.0),
         "duplicate_frame_pct": dup_pct,
         "_flagged_steps": flagged_steps,
         "_step_series": step_series,
@@ -1466,10 +1548,17 @@ def _evaluate_clean_frames(
             name="Jerk & Control Smoothness",
             status=_status(
                 "kinematics" in present or lerobot_kin["present"],
-                (jerk_breaches == 0) and (lerobot_kin["nan_inf"] == 0) and (lerobot_kin["spike_count"] == 0),
+                (jerk_breaches == 0)
+                and (lerobot_kin["nan_inf"] == 0)
+                and (lerobot_kin["spike_count"] == 0)
+                and (lerobot_kin.get("dim_mismatch", 0) == 0),
             ),
             metric=(
-                f"{lerobot_kin['spike_count']} spikes (max Δ={lerobot_kin['max_step_l2']}, NaN={lerobot_kin['nan_inf']})"
+                (
+                    f"{lerobot_kin['spike_count']} spikes (max Δ={lerobot_kin['max_step_l2']}, NaN={lerobot_kin['nan_inf']}"
+                    + (f", dim_mismatch={lerobot_kin['dim_mismatch']}" if lerobot_kin.get("dim_mismatch", 0) > 0 else "")
+                    + ")"
+                )
                 if lerobot_kin["present"] and "kinematics" not in present
                 else (f"{jerk_breaches} spikes" if "kinematics" in present else "no jerk/action signal")
             ),
@@ -2560,10 +2649,16 @@ class SanitizeReport:
     non_finite_value_count: int = 0
 
 
-def sanitize_file(input_path: Path, output_path: Path, *, strict_allowlist: bool = False) -> SanitizeReport:
+def sanitize_file(
+    input_path: Path,
+    output_path: Path,
+    *,
+    strict_allowlist: bool = False,
+    allow_non_kinematic_topics: bool = False,
+) -> SanitizeReport:
     """Filter known fields or project only supported numeric and flag paths."""
     try:
-        return _sanitize_file(Path(input_path), Path(output_path), strict_allowlist)
+        return _sanitize_file(Path(input_path), Path(output_path), strict_allowlist, allow_non_kinematic_topics)
     except (OSError, ValueError, RuntimeError, OverflowError):
         if not strict_allowlist:
             raise
@@ -2573,14 +2668,17 @@ def sanitize_file(input_path: Path, output_path: Path, *, strict_allowlist: bool
         ) from None
 
 
-def _sanitize_file(src: Path, dst: Path, strict: bool) -> SanitizeReport:
+def _sanitize_file(src: Path, dst: Path, strict: bool, allow_non_kinematic_topics: bool = False) -> SanitizeReport:
     if not src.exists():
         raise FileNotFoundError(f"Input file not found: {src}")
-    if dst.suffix.lower() in {".mcap", ".parquet"}:
-        raise ValueError(f"Sanitize writes normalized JSON/JSONL telemetry; unsupported output extension: {dst.suffix}")
+    if dst.suffix.lower() not in {".jsonl", ".json", ".mcap"}:
+        raise ValueError(f"Sanitize writes normalized JSON/JSONL/MCAP telemetry; unsupported output extension: {dst.suffix}")
     if dst.exists() and src.samefile(dst):
         raise ValueError("Sanitize output would replace the source. Choose another file.")
-    container = parse_container_bytes(read_bounded_input_bytes(src))
+    container = parse_container_bytes(
+        read_bounded_input_bytes(src),
+        allow_non_kinematic_topics=allow_non_kinematic_topics,
+    )
     frames = container.clean_frames
     non_finite = container.non_finite_value_count + sum(_count_nonfinite_values(row) for row in frames)
     truncated = any("truncated" in warning.lower() for warning in container.warnings)
@@ -2628,27 +2726,116 @@ def _sanitize_file(src: Path, dst: Path, strict: bool) -> SanitizeReport:
     )
 
 
+def _serialize_sanitized_mcap_bytes(frames: list[dict[str, Any]]) -> bytes:
+    """Write a spec-compliant, CRC32-verified MCAP v0 container for sanitized telemetry rows."""
+    import struct
+    import zlib
+    from .mcap_integrity import (
+        MCAP_MAGIC,
+        OP_CHANNEL,
+        OP_DATA_END,
+        OP_FOOTER,
+        OP_HEADER,
+        OP_MESSAGE,
+        OP_SCHEMA,
+        OP_STATISTICS,
+    )
+
+    def _rec(op: int, payload: bytes) -> bytes:
+        return struct.pack("<BQ", op, len(payload)) + payload
+
+    def _bstr(data: bytes) -> bytes:
+        return struct.pack("<I", len(data)) + data
+
+    schema_rec = _rec(
+        OP_SCHEMA,
+        struct.pack("<H", 1) + _bstr(b"worldflux.sanitized.telemetry.v1") + _bstr(b"jsonschema") + _bstr(b"{}"),
+    )
+    channel_rec = _rec(
+        OP_CHANNEL,
+        struct.pack("<HH", 1, 1)
+        + _bstr(b"/worldflux/sanitized_telemetry")
+        + _bstr(b"json")
+        + struct.pack("<I", 0),
+    )
+    header_rec = _rec(OP_HEADER, _bstr(b"") + _bstr(b"worldflux-sanitize"))
+    data_parts = [MCAP_MAGIC, header_rec, schema_rec, channel_rec]
+    first_ts: int | None = None
+    last_ts = 0
+    for idx, frame in enumerate(frames):
+        ts_ns_raw = frame.get("timestamp_ns")
+        if isinstance(ts_ns_raw, int) and not isinstance(ts_ns_raw, bool) and ts_ns_raw >= 0:
+            log_ns = int(ts_ns_raw)
+        else:
+            ts_val = frame.get("timestamp")
+            if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and math.isfinite(float(ts_val)) and float(ts_val) >= 0.0:
+                log_ns = int(round(float(ts_val) * 1_000_000_000))
+            else:
+                log_ns = idx
+        first_ts = log_ns if first_ts is None else min(first_ts, log_ns)
+        last_ts = max(last_ts, log_ns)
+        body = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        data_parts.append(_rec(OP_MESSAGE, struct.pack("<HIQQ", 1, idx, log_ns, log_ns) + body))
+    data_section = b"".join(data_parts)
+    data_crc = zlib.crc32(data_section) & 0xFFFFFFFF
+    data_end_rec = _rec(OP_DATA_END, struct.pack("<I", data_crc))
+    summary_start = len(data_section) + len(data_end_rec)
+    cmap = struct.pack("<HQ", 1, len(frames)) if frames else b""
+    stats_payload = (
+        struct.pack(
+            "<QHIIIIQQ",
+            len(frames),
+            1,
+            1,
+            0,
+            0,
+            0,
+            first_ts if first_ts is not None else 0,
+            last_ts,
+        )
+        + struct.pack("<I", len(cmap))
+        + cmap
+    )
+    summary_section = schema_rec + channel_rec + _rec(OP_STATISTICS, stats_payload)
+    footer_prefix = struct.pack("<QQ", summary_start, 0)
+    summary_crc = zlib.crc32(summary_section + struct.pack("<BQ", OP_FOOTER, 20) + footer_prefix) & 0xFFFFFFFF
+    footer_rec = _rec(OP_FOOTER, footer_prefix + struct.pack("<I", summary_crc))
+    return data_section + data_end_rec + summary_section + footer_rec + MCAP_MAGIC
+
+
 def _write_filtered_rows(dst: Path, frames: list[dict[str, Any]]) -> str:
     """Commit a complete output beside its destination, never a partial stream."""
+    import os
+
     dst.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     temporary: Path | None = None
+    suffix = dst.suffix.lower()
     try:
         with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".worldflux-", delete=False) as stream:
             temporary = Path(stream.name)
-            if dst.suffix.lower() == ".json":
+            if suffix == ".mcap":
+                payload = _serialize_sanitized_mcap_bytes(frames)
+                stream.write(payload)
+                digest.update(payload)
+            elif suffix == ".json":
                 pieces = json.JSONEncoder(indent=2, ensure_ascii=False, allow_nan=False).iterencode({"frames": frames})
+                for piece in pieces:
+                    encoded = piece.encode("utf-8")
+                    stream.write(encoded)
+                    digest.update(encoded)
+                stream.write(b"\n")
+                digest.update(b"\n")
             else:
                 pieces = (
                     json.dumps(frame, ensure_ascii=False, allow_nan=False) + "\n" for frame in frames
                 )
-            for piece in pieces:
-                encoded = piece.encode("utf-8")
-                stream.write(encoded)
-                digest.update(encoded)
-            if dst.suffix.lower() == ".json":
-                stream.write(b"\n")
-                digest.update(b"\n")
+                for piece in pieces:
+                    encoded = piece.encode("utf-8")
+                    stream.write(encoded)
+                    digest.update(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
         temporary.replace(dst)
     finally:
         if temporary is not None:
