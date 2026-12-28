@@ -261,6 +261,15 @@ def _compact_curation_report(report: dict[str, Any], *, max_items: int = 10) -> 
     ):
         if k in report:
             summary[k] = report[k]
+    if isinstance(report.get("verdict_reasons"), list):
+        summary["verdict_reasons"] = _trim_list(report["verdict_reasons"], 12)
+    if isinstance(report.get("findings"), list):
+        f_list = report["findings"]
+        err_first = sorted(
+            (x for x in f_list if isinstance(x, dict)),
+            key=lambda x: 0 if str(x.get("severity", "")).upper() == "ERROR" else 1,
+        )
+        summary["findings"] = _trim_list(err_first, 12)
     if "coverage" in report and isinstance(report["coverage"], dict):
         cov = report["coverage"]
         summary["coverage"] = {
@@ -435,12 +444,25 @@ def _compact_curation_report(report: dict[str, Any], *, max_items: int = 10) -> 
             "review_episode_indices",
             "top_episodes",
             "file_name",
-            "curation_sha256_scope",
             "hint",
         ):
             if _size() <= 8192:
                 break
             summary.pop(opt_key, None)
+    if _size() > 8192 and isinstance(summary.get("verdict_reasons"), (list, dict)):
+        raw_vr = summary["verdict_reasons"]
+        vr_cnt = int(raw_vr.get("count", 0)) if isinstance(raw_vr, dict) else len(raw_vr)
+        summary["verdict_reasons"] = {"count": vr_cnt, "sample": [], "omitted": vr_cnt}
+    if _size() > 8192 and isinstance(summary.get("findings"), (list, dict)):
+        raw_f = summary["findings"]
+        f_items = raw_f.get("sample", []) if isinstance(raw_f, dict) else raw_f
+        f_cnt = int(raw_f.get("count", len(f_items))) if isinstance(raw_f, dict) else len(f_items)
+        top_min = [
+            {"code": str(x.get("code", "")), "severity": str(x.get("severity", ""))}
+            for x in f_items[:1]
+            if isinstance(x, dict)
+        ]
+        summary["findings"] = {"count": f_cnt, "sample": top_min, "omitted": max(0, f_cnt - len(top_min))}
     if _size() > 8192 and isinstance(summary.get("coverage"), dict):
         summary["coverage"] = {"status": summary["coverage"].get("status", "unknown")}
     return summary

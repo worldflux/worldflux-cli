@@ -92,6 +92,9 @@ class OnnxInspectReport:
     unestimated_node_count: int = 0
     unknown_shape_count: int = 0
     estimated_activation_bytes: int = 0
+    total_activation_traffic_bytes: int = 0
+    initializers_in_graph_inputs_count: int = 0
+    initializers_in_graph_inputs_complete: bool = True
     macs_by_precision: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -140,6 +143,9 @@ class OnnxInspectReport:
             "unestimated_node_count": self.unestimated_node_count,
             "unknown_shape_count": self.unknown_shape_count,
             "estimated_activation_bytes": self.estimated_activation_bytes,
+            "total_activation_traffic_bytes": self.total_activation_traffic_bytes,
+            "initializers_in_graph_inputs_count": self.initializers_in_graph_inputs_count,
+            "initializers_in_graph_inputs_complete": self.initializers_in_graph_inputs_complete,
             "macs_by_precision": self.macs_by_precision,
         }
         if self.external_data_verified is not None:
@@ -891,6 +897,7 @@ class _MacsSummary:
     unestimated_nodes: int = 0
     unknown_shapes: int = 0
     activation_bytes: int = 0
+    total_activation_traffic_bytes: int = 0
     macs_by_precision: dict[str, int] = field(default_factory=dict)
     dominant_weight_dtype: str = "float32"
 
@@ -911,6 +918,7 @@ def _estimate_graph_macs(
     unknown_shapes = 0
     overflow = False
     activation_bytes = 0
+    total_activation_traffic_bytes = 0
 
     def _store_shape(name: str, shape: list[int | None]) -> None:
         nonlocal shape_elems_total, overflow
@@ -935,7 +943,7 @@ def _estimate_graph_macs(
     cur_node_idx = -1
 
     def _record_activation(shape: list[int | None], bytes_per_elem: int = 4, tensor_name: str = "") -> None:
-        nonlocal activation_bytes, overflow
+        nonlocal activation_bytes, total_activation_traffic_bytes, overflow
         numel = _shape_numel(shape)
         if numel == _SENTINEL_OVERFLOW:
             overflow = True
@@ -944,6 +952,11 @@ def _estimate_graph_macs(
             if sz is None:
                 overflow = True
                 return
+            if total_activation_traffic_bytes <= _MAX_SAFE_NUMEL - sz:
+                total_activation_traffic_bytes += sz
+            else:
+                total_activation_traffic_bytes = _MAX_SAFE_NUMEL
+                overflow = True
             if tensor_name:
                 live_bytes[tensor_name] = sz
             live_sum = sum(live_bytes.values())
@@ -1550,6 +1563,7 @@ def _estimate_graph_macs(
         unestimated_nodes=unestimated,
         unknown_shapes=unknown_shapes,
         activation_bytes=activation_bytes,
+        total_activation_traffic_bytes=total_activation_traffic_bytes,
         macs_by_precision=dict(sorted(macs_by_prec.items())),
         dominant_weight_dtype=dom_dtype,
     )
@@ -1576,13 +1590,15 @@ def _inspect_onnx_impl(
     init_shapes: dict[str, list[int]] = {}
     init_dtypes: dict[str, str] = {}
     init_int_values: dict[str, list[int]] = {}
+    top_init_names: set[str] = set()
+    top_init_names_complete = True
     graph_nodes_meta: list[tuple[str, list[str], list[str], dict[str, Any]]] = []
     top_op_counts: Counter[str] = Counter()
     audit = _TensorAudit()
     weight_hasher = hashlib.sha256()
 
     def tensor(buf: memoryview, depth: int, location: str, *, role: str, top: bool = False) -> None:
-        nonlocal param_count
+        nonlocal param_count, top_init_names_complete
         sink = init_meta_sink if (top and role == "initializer") else None
         size = _parse_initializer_details(
             buf,
@@ -1595,6 +1611,10 @@ def _inspect_onnx_impl(
         )
         if sink:
             tname, tdims, tdtype = sink.pop()
+            if tname and len(top_init_names) < _MAX_TRACKED_SHAPES:
+                top_init_names.add(tname)
+            elif tname:
+                top_init_names_complete = False
             if len(init_shapes) < _MAX_TRACKED_SHAPES:
                 init_shapes[tname] = tdims
                 init_dtypes[tname] = ELEM_TYPE_NAMES.get(tdtype, "float32")
@@ -1606,12 +1626,16 @@ def _inspect_onnx_impl(
         elif role == "attribute":
             audit.attributes += 1
 
-    def sparse(buf: memoryview, depth: int, location: str, role: str) -> None:
+    def sparse(buf: memoryview, depth: int, location: str, role: str, *, top: bool = False) -> None:
         for key, wire, sub in _iter_fields(buf, depth):
             if wire == 2 and key in (1, 2):
                 suffix = "values" if key == 1 else "indices"
                 tensor(
-                    sub, depth + 1, location + "/" + suffix, role=role if key == 1 else "indices"
+                    sub,
+                    depth + 1,
+                    location + "/" + suffix,
+                    role=role if key == 1 else "indices",
+                    top=top and key == 1,
                 )
 
     def attribute(
@@ -1742,7 +1766,7 @@ def _inspect_onnx_impl(
                 else:
                     if top:
                         _hash_ld(weight_hasher, b"SPARSE", value)
-                    sparse(value, depth + 1, where, "initializer")
+                    sparse(value, depth + 1, where, "initializer", top=top)
             elif top and key == 11:
                 inputs.append(_parse_value_info(value))
             elif top and key == 12:
@@ -1799,6 +1823,8 @@ def _inspect_onnx_impl(
             for ref in audit.external:
                 audit.report(ref.location, "external_unverified")
     macs_summary = _estimate_graph_macs(inputs, init_shapes, init_dtypes, init_int_values, graph_nodes_meta, param_count)
+    input_names_set = {inp.name for inp in inputs if inp.name}
+    inits_in_inputs = sum(1 for nm in top_init_names if nm in input_names_set)
     quantized_op_count = sum(top_op_counts.get(op, 0) for op in _QUANTIZED_OPS)
     return OnnxInspectReport(
         file_name=file_name,
@@ -1835,6 +1861,9 @@ def _inspect_onnx_impl(
         unestimated_node_count=macs_summary.unestimated_nodes,
         unknown_shape_count=macs_summary.unknown_shapes,
         estimated_activation_bytes=macs_summary.activation_bytes,
+        total_activation_traffic_bytes=macs_summary.total_activation_traffic_bytes,
+        initializers_in_graph_inputs_count=inits_in_inputs,
+        initializers_in_graph_inputs_complete=top_init_names_complete,
         macs_by_precision=macs_summary.macs_by_precision,
     )
 
