@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -322,7 +321,6 @@ def test_bang_bang_detection_native_and_fallback_parity() -> None:
 
 def test_incomplete_native_kinematics_falls_back_cleanly(monkeypatch) -> None:
     from worldflux_cli import _native
-    from worldflux_cli.evaluator import _audit_lerobot_kinematics
 
     # First verify native output values are ACTUALLY adopted into the returned dict (R4-L01).
     rows = [
@@ -777,7 +775,8 @@ def test_r3_round3_regressions(tmp_path: Path, monkeypatch) -> None:
             input=tiny_onnx, hardware="orin-nano", hz=100, measure=True, measure_runs=1,
             json=None, format="text", fail_on="none", github_summary=True,
         )
-        import io, contextlib
+        import io
+        import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc_b = cli._cmd_check_onnx_budget(ns)
