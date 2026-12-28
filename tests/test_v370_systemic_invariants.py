@@ -714,7 +714,6 @@ def test_r3_round3_regressions(tmp_path: Path, monkeypatch) -> None:
 
     # R3-H04: ONNX measurement refuses huge tensor allocation before np.zeros.
     import types
-    import numpy as np
 
     class _FakeInput:
         name = "huge"
@@ -728,16 +727,27 @@ def test_r3_round3_regressions(tmp_path: Path, monkeypatch) -> None:
         def get_inputs(self):
             return [_FakeInput()]
 
-    fake_ort = types.SimpleNamespace(InferenceSession=_FakeSession)
-    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     zeros_called = {"n": 0}
-    real_zeros = np.zeros
 
-    def _guard_zeros(*a, **kw):
+    def _guard_zeros(*_a, **_kw):
         zeros_called["n"] += 1
-        return real_zeros(*a, **kw)
+        return []
 
-    monkeypatch.setattr(np, "zeros", _guard_zeros)
+    fake_ort = types.SimpleNamespace(InferenceSession=_FakeSession)
+    fake_np = types.SimpleNamespace(
+        float32="f32",
+        float16="f16",
+        float64="f64",
+        int64="i64",
+        int32="i32",
+        int16="i16",
+        int8="i8",
+        uint8="u8",
+        bool_="b",
+        zeros=_guard_zeros,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
     shape = _f2(1, _f0(1, 1)) + _f2(1, _f0(1, 2))
     tt = _f0(1, 1) + _f2(2, shape)
     vi_x = _f2(1, b"x") + _f2(2, _f2(1, tt))
