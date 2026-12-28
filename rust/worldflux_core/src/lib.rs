@@ -18,6 +18,7 @@ use std::path::Path;
 use std::slice;
 
 pub const WF_ABI_VERSION: u32 = 3;
+pub const WF_FEAT_CDR_NF_FLAGS: u64 = 1 << 0;
 
 const MCAP_MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
 const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
@@ -972,6 +973,11 @@ pub extern "C" fn wf_abi_version() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn wf_abi_features() -> u64 {
+    WF_FEAT_CDR_NF_FLAGS
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wf_count_nonfinite_weights(dtype: i32, ptr: *const u8, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -1380,6 +1386,7 @@ mod tests {
     #[test]
     fn test_abi_version() {
         assert_eq!(wf_abi_version(), WF_ABI_VERSION);
+        assert_ne!(wf_abi_features() & WF_FEAT_CDR_NF_FLAGS, 0);
     }
 
     #[test]

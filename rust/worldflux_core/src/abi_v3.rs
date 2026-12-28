@@ -820,6 +820,11 @@ pub fn decode_cdr_joint_state(msg_bytes: &[u8]) -> Result<DecodedJointState, &'s
 }
 
 pub fn write_joint_state_json(out: &mut String, js: &DecodedJointState) {
+    let dropped_nf = js.efforts.iter().filter(|v| !v.is_finite()).count();
+    let has_nf = !js.header_ts.is_finite()
+        || js.positions.iter().any(|v| !v.is_finite())
+        || js.velocities.iter().any(|v| !v.is_finite())
+        || dropped_nf > 0;
     out.push_str("{\"k\":\"js\",\"ht\":");
     json_push_f64(out, js.header_ts);
     out.push_str(",\"jn\":[");
@@ -835,6 +840,13 @@ pub fn write_joint_state_json(out: &mut String, js: &DecodedJointState) {
     json_push_f64_slice(out, &js.velocities);
     out.push_str(",\"e\":");
     json_push_f64_slice(out, &js.efforts);
+    if has_nf {
+        out.push_str(",\"nf\":true");
+    }
+    if dropped_nf > 0 {
+        use std::fmt::Write;
+        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+    }
     out.push('}');
 }
 
@@ -852,13 +864,27 @@ fn decode_cdr_twist_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'sta
     }
     let vx = cdr_f64_at(body, 0, le)?;
     let vy = cdr_f64_at(body, 8, le)?;
+    let vz = cdr_f64_at(body, 16, le)?;
+    let ax = cdr_f64_at(body, 24, le)?;
+    let ay = cdr_f64_at(body, 32, le)?;
     let az = cdr_f64_at(body, 40, le)?;
+    let dropped_nf = usize::from(!vz.is_finite())
+        + usize::from(!ax.is_finite())
+        + usize::from(!ay.is_finite());
+    let has_nf = !vx.is_finite() || !vy.is_finite() || !az.is_finite() || dropped_nf > 0;
     out.push_str("{\"k\":\"tw\",\"vx\":");
     json_push_f64(out, vx);
     out.push_str(",\"vy\":");
     json_push_f64(out, vy);
     out.push_str(",\"az\":");
     json_push_f64(out, az);
+    if has_nf {
+        out.push_str(",\"nf\":true");
+    }
+    if dropped_nf > 0 {
+        use std::fmt::Write;
+        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+    }
     out.push('}');
     Ok(())
 }
@@ -867,6 +893,10 @@ fn decode_cdr_twist_stamped_json(out: &mut String, msg_bytes: &[u8]) -> Result<(
     let (le, body) = parse_cdr_encap(msg_bytes)?;
     let (ts, off) = cdr_read_header(body, 0, le, false)?;
     let (tw, _) = cdr_read_f64_seq(body, off, 6, le)?;
+    let dropped_nf = usize::from(!tw[2].is_finite())
+        + usize::from(!tw[3].is_finite())
+        + usize::from(!tw[4].is_finite());
+    let has_nf = !ts.is_finite() || !tw[0].is_finite() || !tw[1].is_finite() || !tw[5].is_finite() || dropped_nf > 0;
     out.push_str("{\"k\":\"tws\",\"ht\":");
     json_push_f64(out, ts);
     out.push_str(",\"vx\":");
@@ -875,6 +905,13 @@ fn decode_cdr_twist_stamped_json(out: &mut String, msg_bytes: &[u8]) -> Result<(
     json_push_f64(out, tw[1]);
     out.push_str(",\"az\":");
     json_push_f64(out, tw[5]);
+    if has_nf {
+        out.push_str(",\"nf\":true");
+    }
+    if dropped_nf > 0 {
+        use std::fmt::Write;
+        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+    }
     out.push('}');
     Ok(())
 }
@@ -885,7 +922,23 @@ fn decode_cdr_odometry_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'
     let (_, off1) = cdr_read_str_lossy(body, off0, le)?;
     let (pose, off2) = cdr_read_f64_seq(body, off1, 7, le)?;
     let (pose_cov, off3) = cdr_read_f64_seq(body, off2, 36, le)?;
-    let (twist, _) = cdr_read_f64_seq(body, off3, 6, le)?;
+    let (twist, off4) = cdr_read_f64_seq(body, off3, 6, le)?;
+    let twist_cov_nf = if off4 < body.len() {
+        let (twist_cov, _) = cdr_read_f64_seq(body, off4, 36, le)?;
+        twist_cov.iter().filter(|v| !v.is_finite()).count()
+    } else {
+        0
+    };
+    let dropped_nf = pose[2..7].iter().filter(|v| !v.is_finite()).count()
+        + pose_cov.iter().filter(|v| !v.is_finite()).count()
+        + twist[2..5].iter().filter(|v| !v.is_finite()).count()
+        + twist_cov_nf;
+    let has_nf = !ts.is_finite()
+        || pose.iter().any(|v| !v.is_finite())
+        || !twist[0].is_finite()
+        || !twist[1].is_finite()
+        || !twist[5].is_finite()
+        || dropped_nf > 0;
     out.push_str("{\"k\":\"odom\",\"ht\":");
     json_push_f64(out, ts);
     out.push_str(",\"pose\":");
@@ -898,6 +951,13 @@ fn decode_cdr_odometry_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'
     json_push_f64(out, twist[1]);
     out.push_str(",\"az\":");
     json_push_f64(out, twist[5]);
+    if has_nf {
+        out.push_str(",\"nf\":true");
+    }
+    if dropped_nf > 0 {
+        use std::fmt::Write;
+        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+    }
     out.push('}');
     Ok(())
 }
@@ -1175,5 +1235,91 @@ mod tests {
         assert!(out.contains("\"transitions_compared\":5"), "{}", out);
         assert!(out.contains("\"spike_count\":1"), "{}", out);
         assert!(out.contains("\"code\":\"P06\""), "{}", out);
+    }
+
+    #[test]
+    fn test_nf_flag_emitted_only_when_nonfinite() {
+        // Finite JointState -> no "nf" key
+        let js_ok = DecodedJointState {
+            header_ts: 1.5,
+            joint_names: vec!["j0".to_string()],
+            positions: vec![0.25],
+            velocities: vec![0.0],
+            efforts: vec![],
+        };
+        let mut s_ok = String::new();
+        write_joint_state_json(&mut s_ok, &js_ok);
+        assert!(!s_ok.contains("\"nf\""), "{}", s_ok);
+
+        // Non-finite JointState efforts -> "nf":true and "dnf":2
+        let js_eff_nf = DecodedJointState {
+            header_ts: 1.5,
+            joint_names: vec!["j0".to_string()],
+            positions: vec![0.25],
+            velocities: vec![0.0],
+            efforts: vec![f64::INFINITY, f64::NAN],
+        };
+        let mut s_eff_nf = String::new();
+        write_joint_state_json(&mut s_eff_nf, &js_eff_nf);
+        assert!(s_eff_nf.contains("\"nf\":true"), "{}", s_eff_nf);
+        assert!(s_eff_nf.contains("\"dnf\":2"), "{}", s_eff_nf);
+
+        // Non-finite JointState -> "nf":true (no "dnf" when efforts finite)
+        let js_nan = DecodedJointState {
+            header_ts: 1.5,
+            joint_names: vec!["j0".to_string()],
+            positions: vec![f64::NAN],
+            velocities: vec![0.0],
+            efforts: vec![],
+        };
+        let mut s_nan = String::new();
+        write_joint_state_json(&mut s_nan, &js_nan);
+        assert!(s_nan.contains("\"nf\":true"), "{}", s_nan);
+        assert!(!s_nan.contains("\"dnf\""), "{}", s_nan);
+
+        // Finite vs non-finite Twist
+        let mut tw_ok = vec![0x00, 0x01, 0x00, 0x00];
+        for v in [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.5] {
+            tw_ok.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut s_tw_ok = String::new();
+        decode_cdr_twist_json(&mut s_tw_ok, &tw_ok).unwrap();
+        assert!(!s_tw_ok.contains("\"nf\""), "{}", s_tw_ok);
+
+        let mut tw_inf = vec![0x00, 0x01, 0x00, 0x00];
+        for v in [f64::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.5] {
+            tw_inf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut s_tw_inf = String::new();
+        decode_cdr_twist_json(&mut s_tw_inf, &tw_inf).unwrap();
+        assert!(s_tw_inf.contains("\"nf\":true"), "{}", s_tw_inf);
+
+        // Finite vs non-finite Odometry
+        let build_odom = |cov0: f64| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1i32.to_le_bytes()); // sec
+            body.extend_from_slice(&0u32.to_le_bytes()); // nsec
+            body.extend_from_slice(&1u32.to_le_bytes()); // frame_id="\0"
+            body.push(0);
+            while body.len() % 4 != 0 { body.push(0); }
+            body.extend_from_slice(&1u32.to_le_bytes()); // child_frame_id="\0"
+            body.push(0);
+            while body.len() % 8 != 0 { body.push(0); }
+            for _ in 0..7 { body.extend_from_slice(&0.0f64.to_le_bytes()); } // pose
+            body.extend_from_slice(&cov0.to_le_bytes()); // cov[0]
+            for _ in 1..36 { body.extend_from_slice(&0.0f64.to_le_bytes()); } // cov[1..36]
+            for _ in 0..6 { body.extend_from_slice(&0.0f64.to_le_bytes()); } // twist
+            let mut cdr = vec![0x00, 0x01, 0x00, 0x00];
+            cdr.extend_from_slice(&body);
+            cdr
+        };
+        let mut s_odom_ok = String::new();
+        decode_cdr_odometry_json(&mut s_odom_ok, &build_odom(0.1)).unwrap();
+        assert!(!s_odom_ok.contains("\"nf\""), "{}", s_odom_ok);
+        assert!(!s_odom_ok.contains("\"dnf\""), "{}", s_odom_ok);
+        let mut s_odom_nf = String::new();
+        decode_cdr_odometry_json(&mut s_odom_nf, &build_odom(f64::NEG_INFINITY)).unwrap();
+        assert!(s_odom_nf.contains("\"nf\":true"), "{}", s_odom_nf);
+        assert!(s_odom_nf.contains("\"dnf\":1"), "{}", s_odom_nf);
     }
 }

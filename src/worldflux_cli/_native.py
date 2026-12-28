@@ -20,6 +20,7 @@ import sys
 from typing import Any
 
 EXPECTED_ABI_VERSION = 3
+FEAT_CDR_NF_FLAGS = 1 << 0
 
 SCHEMA_UNKNOWN = 0
 SCHEMA_JOINT_STATE = 1
@@ -70,14 +71,16 @@ def _candidate_lib_paths() -> list[Path]:
 _LOAD_REASON: str = "uninitialized"
 _LOADED_PATH: str | None = None
 _LOADED_ABI_VERSION: int | None = None
+_LOADED_FEATURES: int = 0
 
 
 def _load_native_lib() -> ctypes.CDLL | None:
-    global _LOAD_REASON, _LOADED_PATH, _LOADED_ABI_VERSION
+    global _LOAD_REASON, _LOADED_PATH, _LOADED_ABI_VERSION, _LOADED_FEATURES
     if os.environ.get("WORLDFLUX_DISABLE_NATIVE", "").strip() == "1":
         _LOAD_REASON = "disabled_by_env"
         _LOADED_PATH = None
         _LOADED_ABI_VERSION = None
+        _LOADED_FEATURES = 0
         return None
     saw_candidate = False
     last_reason = "library_not_found"
@@ -145,9 +148,17 @@ def _load_native_lib() -> ctypes.CDLL | None:
                 POINTER(c_void_p), POINTER(c_size_t),
             ]
             lib.wf_walk_mcap_chunk_ros2_json.restype = c_int32
+            feat_fn = getattr(lib, "wf_abi_features", None)
+            if feat_fn is not None:
+                feat_fn.argtypes = []
+                feat_fn.restype = c_uint64
+                features = int(feat_fn())
+            else:
+                features = 0
             _LOAD_REASON = "ok"
             _LOADED_PATH = str(cand)
             _LOADED_ABI_VERSION = abi
+            _LOADED_FEATURES = features
             return lib
         except (OSError, AttributeError) as exc:
             last_reason = f"load_error:{type(exc).__name__}:{exc}"
@@ -155,6 +166,7 @@ def _load_native_lib() -> ctypes.CDLL | None:
     _LOAD_REASON = last_reason if saw_candidate else "library_not_found"
     _LOADED_PATH = None
     _LOADED_ABI_VERSION = None
+    _LOADED_FEATURES = 0
     return None
 
 
@@ -165,6 +177,10 @@ def is_native_available() -> bool:
     return _LIB is not None
 
 
+def has_cdr_nf_flags() -> bool:
+    return _LIB is not None and bool(_LOADED_FEATURES & FEAT_CDR_NF_FLAGS)
+
+
 def native_status() -> dict[str, Any]:
     return {
         "available": _LIB is not None,
@@ -172,6 +188,7 @@ def native_status() -> dict[str, Any]:
         "path": _LOADED_PATH,
         "abi_version": _LOADED_ABI_VERSION,
         "expected_abi_version": EXPECTED_ABI_VERSION,
+        "features": _LOADED_FEATURES,
     }
 
 

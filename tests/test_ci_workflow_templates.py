@@ -13,6 +13,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 WEB = ROOT / "landing-page"
+if not (WEB / "app" / "docs" / "ci-workflow-templates.ts").is_file():
+    pytest.skip("Monorepo-only test: landing-page not present", allow_module_level=True)
 BASH = (
     Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
     if sys.platform == "win32"
