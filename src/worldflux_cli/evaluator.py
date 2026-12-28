@@ -13,12 +13,13 @@ import math
 from pathlib import Path
 import re
 import statistics
+import sys
 import tempfile
 from typing import Any, Sequence
 
 from . import _native
 from .comparison import Clock, IDENTITY_FIELDS, RecordingContext, gate_overlap, summarize_clock, timestamp
-from .mcap_parser import ParsedContainer, parse_container_bytes, read_bounded_input_bytes
+from .mcap_parser import ParsedContainer, _TrustedCdrFrame, parse_container_bytes, read_bounded_input_bytes
 from .redaction import scrub_text, sensitive_category, telemetry_only
 
 PERTURBATIONS: tuple[str, ...] = ("blind-corner", "wet-floor", "sun-glare", "stale-lag")
@@ -808,39 +809,117 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     timestamps: list[float | None] = []
     nan_inf_count = 0
     empty_action_count = 0
+    max_abs_action = 0.0
+    floats_safe_for_native = True
+    _isfin = math.isfinite
+    _MAX_NATIVE_F64 = 1e140
 
     for orig_idx, fr in enumerate(frames):
         act = fr.get("action")
-        if isinstance(act, list) and not act:
-            empty_action_count += 1
-        elif isinstance(act, list) and act:
-            clean_a: list[float] = []
-            for x in act:
-                if _is_finite_num(x):
-                    clean_a.append(float(x))
-                else:
-                    nan_inf_count += 1
-                    clean_a.append(0.0)
-            action_vecs.append(clean_a)
-            action_orig_indices.append(orig_idx)
-            st = fr.get("observation.state")
-            if isinstance(st, list) and st:
-                clean_s: list[float] = []
-                for x in st:
-                    if _is_finite_num(x):
-                        clean_s.append(float(x))
+        if type(act) is list:
+            if not act:
+                empty_action_count += 1
+            else:
+                clean_a: list[float] = []
+                for x in act:
+                    tx = type(x)
+                    if tx is float:
+                        if _isfin(x):
+                            ax = x if x >= 0.0 else -x
+                            if ax > max_abs_action:
+                                max_abs_action = ax
+                            if ax > _MAX_NATIVE_F64:
+                                floats_safe_for_native = False
+                            clean_a.append(x)
+                        else:
+                            nan_inf_count += 1
+                            clean_a.append(0.0)
+                    elif tx is int:
+                        try:
+                            fx = float(x)
+                        except OverflowError:
+                            nan_inf_count += 1
+                            clean_a.append(0.0)
+                        else:
+                            ax = fx if fx >= 0.0 else -fx
+                            if ax > max_abs_action:
+                                max_abs_action = ax
+                            if ax > _MAX_NATIVE_F64:
+                                floats_safe_for_native = False
+                            clean_a.append(fx)
+                    elif _is_finite_num(x):
+                        fx = float(x)
+                        ax = fx if fx >= 0.0 else -fx
+                        if ax > max_abs_action:
+                            max_abs_action = ax
+                        if ax > _MAX_NATIVE_F64:
+                            floats_safe_for_native = False
+                        clean_a.append(fx)
                     else:
                         nan_inf_count += 1
-                        clean_s.append(0.0)
-                state_vecs.append(clean_s)
-            else:
-                state_vecs.append(None)
-            ep = fr.get("episode_index")
-            episodes.append(int(ep) if _is_finite_num(ep) else 0)
-            fi = fr.get("frame_index")
-            frame_indices.append(int(fi) if _is_finite_num(fi) else None)
-            ts_opt = _opt_num(fr.get("timestamp"))
-            timestamps.append(ts_opt)
+                        clean_a.append(0.0)
+                action_vecs.append(clean_a)
+                action_orig_indices.append(orig_idx)
+                st = fr.get("observation.state")
+                if type(st) is list and st:
+                    clean_s: list[float] = []
+                    for x in st:
+                        tx = type(x)
+                        if tx is float:
+                            if _isfin(x):
+                                if x > _MAX_NATIVE_F64 or x < -_MAX_NATIVE_F64:
+                                    floats_safe_for_native = False
+                                clean_s.append(x)
+                            else:
+                                nan_inf_count += 1
+                                clean_s.append(0.0)
+                        elif tx is int:
+                            try:
+                                fx = float(x)
+                            except OverflowError:
+                                nan_inf_count += 1
+                                clean_s.append(0.0)
+                            else:
+                                if fx > _MAX_NATIVE_F64 or fx < -_MAX_NATIVE_F64:
+                                    floats_safe_for_native = False
+                                clean_s.append(fx)
+                        elif _is_finite_num(x):
+                            fx = float(x)
+                            if fx > _MAX_NATIVE_F64 or fx < -_MAX_NATIVE_F64:
+                                floats_safe_for_native = False
+                            clean_s.append(fx)
+                        else:
+                            nan_inf_count += 1
+                            clean_s.append(0.0)
+                    state_vecs.append(clean_s)
+                else:
+                    state_vecs.append(None)
+                ep = fr.get("episode_index")
+                if ep is None:
+                    episodes.append(0)
+                else:
+                    tep = type(ep)
+                    episodes.append(ep if tep is int else (int(ep) if _is_finite_num(ep) else 0))
+                fi = fr.get("frame_index")
+                if fi is None:
+                    frame_indices.append(None)
+                else:
+                    tfi = type(fi)
+                    frame_indices.append(fi if tfi is int else (int(fi) if _is_finite_num(fi) else None))
+                ts_raw = fr.get("timestamp")
+                if ts_raw is None:
+                    timestamps.append(None)
+                else:
+                    tts = type(ts_raw)
+                    if tts is float:
+                        timestamps.append(ts_raw if _isfin(ts_raw) else None)
+                    elif tts is int:
+                        try:
+                            timestamps.append(float(ts_raw))
+                        except OverflowError:
+                            timestamps.append(None)
+                    else:
+                        timestamps.append(_opt_num(ts_raw))
 
     if not action_vecs:
         return {
@@ -861,13 +940,16 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     max_dim = max(len(v) for v in action_vecs)
     dim_mismatch_count = empty_action_count + sum(1 for v in action_vecs if len(v) != max_dim)
     uniform_action_dim = dim_mismatch_count == 0
-    all_abs_actions = sorted(abs(x) for vec in action_vecs for x in vec if math.isfinite(x))
-    med_abs_action = statistics.median(all_abs_actions) if all_abs_actions else 0.0
-    p90_abs_action = all_abs_actions[int(0.90 * (len(all_abs_actions) - 1))] if all_abs_actions else 0.0
     # Convert degree-scale joint/servo recordings (e.g. SO100/SO101 ~[-180, 180]) to radians.
     # Require both p90 > 15.0 AND median > 2*pi so transient radian spikes (even multiple outliers)
-    # can never trigger degree scaling.
-    action_unit_scale = (180.0 / math.pi) if (p90_abs_action > 15.0 and med_abs_action > (2.0 * math.pi)) else 1.0
+    # can never trigger degree scaling. Skip sorting completely when max_abs_action <= 15.0.
+    if max_abs_action > 15.0:
+        all_abs_actions = sorted(abs(x) for vec in action_vecs for x in vec if _isfin(x))
+        med_abs_action = statistics.median(all_abs_actions) if all_abs_actions else 0.0
+        p90_abs_action = all_abs_actions[int(0.90 * (len(all_abs_actions) - 1))] if all_abs_actions else 0.0
+        action_unit_scale = (180.0 / math.pi) if (p90_abs_action > 15.0 and med_abs_action > (2.0 * math.pi)) else 1.0
+    else:
+        action_unit_scale = 1.0
 
     valid_stamps = [s for s in timestamps if s is not None]
     lerobot_ts_scale = 1.0
@@ -975,10 +1057,6 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         all(_I64_MIN <= ep <= _I64_MAX for ep in episodes)
         and all(fi is None or (_I64_MIN <= fi <= _I64_MAX) for fi in frame_indices)
     )
-    floats_safe_for_native = (
-        all(abs(x) <= 1e140 for vec in action_vecs for x in vec)
-        and all(sv is None or all(abs(x) <= 1e140 for x in sv) for sv in state_vecs)
-    )
     if (
         uniform_action_dim
         and uniform_state_dim
@@ -1021,6 +1099,9 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
                 ts_arr.append(tv)
             else:
                 ts_arr.append(0.0)
+        if sys.byteorder != "little":
+            act_arr.byteswap()
+            st_arr.byteswap()
         native_kin = _native.lerobot_kinematics_json(
             actions_bytes=act_arr.tobytes(),
             n_frames=n_fr,
@@ -1214,6 +1295,41 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_HAZARD_FRAME_KEYS = frozenset(
+    {
+        "navigation",
+        "sensor_state",
+        "contacts",
+        "dynamics",
+        "geometry",
+        "action_provenance",
+        "interlock",
+        "chunk_state",
+        "ego_speed_mps",
+        "speed_mps",
+        "nearest_human_dist_m",
+        "min_clearance_m",
+        "clearance_m",
+        "collision",
+        "rgb_glare_active",
+        "sun_glare",
+        "jerk_mps3",
+        "executed_accel_mps2",
+        "accel_mps2",
+        "zmp_x_m",
+        "support_radius_m",
+        "corridor_width_cm",
+        "drop_cm",
+        "step_cm",
+        "localization_error_m",
+        "abort_prob",
+        "safety_override_active",
+        "unsigned_override",
+        "friction_mu",
+    }
+)
+
+
 def _evaluate_clean_frames(
     file_name: str,
     bytes_processed: int,
@@ -1223,6 +1339,7 @@ def _evaluate_clean_frames(
     *,
     input_raw_sha256: str = "",
     perturbations: Sequence[str] = (),
+    _trust_clean_frames_nonfinite: bool = False,
 ) -> AuditReport:
     active_policy = policy or POLICY_PROFILES["iso15066"]
     min_clearance = math.inf
@@ -1271,8 +1388,12 @@ def _evaluate_clean_frames(
                 "signal": sig_str,
             }
 
-    parsed_frames: list[dict[str, Any]] = []
+    parsed_frames: list[dict[str, Any] | None] = []
+    _hazard_disjoint = _HAZARD_FRAME_KEYS.isdisjoint
     for f in frames:
+        if _hazard_disjoint(f):
+            parsed_frames.append(None)
+            continue
         nav = _as_dict(f.get("navigation"))
         sensor = _as_dict(f.get("sensor_state"))
         contacts = _as_dict(f.get("contacts"))
@@ -1364,6 +1485,32 @@ def _evaluate_clean_frames(
         )
 
     for idx, pf in enumerate(parsed_frames):
+        if pf is None:
+            f = frames[idx]
+            tick_val = _num(f.get("tick"), _num(f.get("frame_index"), float(idx)))
+            context.ingest(f)
+            stamp, stamp_unit = timestamp(f)
+            if not timeline:
+                init_clr_val = 0.0
+                init_spd_val = 0.0
+            ep_raw = f.get("episode_index")
+            ep_val = ep_raw if type(ep_raw) is int else (int(ep_raw) if _is_finite_num(ep_raw) else None)
+            timeline.append(
+                TimelineSample(
+                    tick=tick_val,
+                    clearance_m=0.0,
+                    speed_mps=0.0,
+                    glare=False,
+                    collision=False,
+                    stamp=stamp,
+                    stamp_unit=stamp_unit,
+                    clearance_measured=False,
+                    speed_measured=False,
+                    collision_measured=False,
+                    episode=ep_val,
+                )
+            )
+            continue
         f = pf["f"]
         speed_opt = pf["speed_opt"]
         human_dist_opt = pf["human_dist_opt"]
@@ -1612,22 +1759,39 @@ def _evaluate_clean_frames(
                     existing["violated_axioms"].append(f_code)
             else:
                 signals = parsed_frames[f_idx]
-                distances = [signals[k] for k in ("human_dist_opt", "sensor_clr_opt") if signals[k] is not None]
-                item = {
-                    "tick": tick_key,
-                    "frame_index_in_audit": f_idx,
-                    "speed_mps": signals["speed_opt"],
-                    "clearance_m": min(distances, default=None),
-                    "glare_active": signals["glare_opt"],
-                    "collision": signals["collision_opt"],
-                    "p02_hit": False,
-                    "violated_axioms": [f_code],
-                    "recommended_action": (
-                        "smooth_action_trajectory_and_clamp_jerk"
-                        if f_code == "P06"
-                        else "smooth_recovery_and_avoid_state_freeze"
-                    ),
-                }
+                if signals is None:
+                    item = {
+                        "tick": tick_key,
+                        "frame_index_in_audit": f_idx,
+                        "speed_mps": None,
+                        "clearance_m": None,
+                        "glare_active": None,
+                        "collision": None,
+                        "p02_hit": False,
+                        "violated_axioms": [f_code],
+                        "recommended_action": (
+                            "smooth_action_trajectory_and_clamp_jerk"
+                            if f_code == "P06"
+                            else "smooth_recovery_and_avoid_state_freeze"
+                        ),
+                    }
+                else:
+                    distances = [signals[k] for k in ("human_dist_opt", "sensor_clr_opt") if signals[k] is not None]
+                    item = {
+                        "tick": tick_key,
+                        "frame_index_in_audit": f_idx,
+                        "speed_mps": signals["speed_opt"],
+                        "clearance_m": min(distances, default=None),
+                        "glare_active": signals["glare_opt"],
+                        "collision": signals["collision_opt"],
+                        "p02_hit": False,
+                        "violated_axioms": [f_code],
+                        "recommended_action": (
+                            "smooth_action_trajectory_and_clamp_jerk"
+                            if f_code == "P06"
+                            else "smooth_recovery_and_avoid_state_freeze"
+                        ),
+                    }
                 hard_negatives.append(item)
                 negatives_by_index[f_idx] = item
     if lerobot_kin["present"]:
@@ -1795,9 +1959,10 @@ def _evaluate_clean_frames(
     not_evaluated_count = len(not_evaluated_axioms)
     signal_coverage_pct = round((evaluated_count / len(axioms)) * 100.0, 1)
     pass_rate_pct = ((200 * passed_count + evaluated_count) // (2 * evaluated_count)) if evaluated_count > 0 else 0
-    non_finite_count = sum(_count_nonfinite_values(fr) for fr in frames) + getattr(
-        container, "non_finite_value_count", 0
-    )
+    non_finite_count = sum(
+        0 if (_trust_clean_frames_nonfinite and type(fr) is _TrustedCdrFrame and not fr._has_nf) else _count_nonfinite_values(fr)
+        for fr in frames
+    ) + getattr(container, "non_finite_value_count", 0)
     warnings_out = list(container.warnings)
     if non_finite_count > 0:
         msg = f"Telemetry contained {non_finite_count} non-finite (NaN/Infinity) numeric value(s); fail-closed verdict enforced."
@@ -1922,7 +2087,13 @@ def audit_bytes(
     allow_non_kinematic_topics: bool = False,
 ) -> AuditReport:
     """Evaluate raw container bytes against P01-P12 rules without network IO."""
-    container = parse_container_bytes(raw_bytes, allow_non_kinematic_topics=allow_non_kinematic_topics)
+    container = parse_container_bytes(
+        raw_bytes,
+        allow_non_kinematic_topics=allow_non_kinematic_topics,
+        include_runtime_frames=False,
+        include_action_frames=False,
+        _preserve_trusted_frames=True,
+    )
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
     return _evaluate_clean_frames(
         file_name,
@@ -1932,6 +2103,7 @@ def audit_bytes(
         policy=policy,
         input_raw_sha256=raw_sha,
         perturbations=(),
+        _trust_clean_frames_nonfinite=True,
     )
 
 
@@ -2016,7 +2188,11 @@ def audit_with_counterfactuals(
 ) -> CounterfactualResult:
     """Run nominal evaluation plus forked counterfactual perturbation comparison."""
     active = _normalize_perturbations(perturbations)
-    container = parse_container_bytes(raw_bytes, allow_non_kinematic_topics=allow_non_kinematic_topics)
+    container = parse_container_bytes(
+        raw_bytes,
+        allow_non_kinematic_topics=allow_non_kinematic_topics,
+        include_runtime_frames=False,
+    )
     raw_sha = hashlib.sha256(raw_bytes).hexdigest()
     nominal = _evaluate_clean_frames(
         file_name,

@@ -9,3 +9,6 @@ build/
 .DS_Store
 target/
 rust/**/target/
+src/worldflux_cli/*.so
+src/worldflux_cli/*.dylib
+src/worldflux_cli/*.dll

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import bz2
 import csv
+from datetime import datetime, timezone
 import errno
 import io
 import json
@@ -810,6 +811,8 @@ def _decode_ros2_cdr(
     msg_bytes: bytes,
     log_time_ns: int,
     topic: str = "",
+    *,
+    dropped_nf_out: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Pure-Python ROS 2 CDR decoder (little/big endian) for core navigation/sensor/interlock messages."""
     if len(msg_bytes) < 5:
@@ -843,7 +846,11 @@ def _decode_ros2_cdr(
     if norm_schema in ("geometry_msgs/msg/twist", "geometry_msgs/twist"):
         if len(body) < 48:
             return None
-        vx, vy, _vz, _, _, az = struct.unpack_from(f"{endian}6d", body, 0)
+        vx, vy, vz, ax, ay, az = struct.unpack_from(f"{endian}6d", body, 0)
+        if dropped_nf_out is not None:
+            dnf = (0 if math.isfinite(vz) else 1) + (0 if math.isfinite(ax) else 1) + (0 if math.isfinite(ay) else 1)
+            if dnf:
+                dropped_nf_out[0] += dnf
         speed = math.hypot(vx, vy)
         out: dict[str, Any] = {
             "navigation": {"ego_speed_mps": round(speed, 5), "angular_z_rps": round(az, 5)},
@@ -854,7 +861,11 @@ def _decode_ros2_cdr(
 
     if norm_schema in ("geometry_msgs/msg/twiststamped", "geometry_msgs/twiststamped"):
         ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
-        (vx, vy, _vz, _ax, _ay, az), _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
+        (vx, vy, vz, ax, ay, az), _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)
+        if dropped_nf_out is not None:
+            dnf = (0 if math.isfinite(vz) else 1) + (0 if math.isfinite(ax) else 1) + (0 if math.isfinite(ay) else 1)
+            if dnf:
+                dropped_nf_out[0] += dnf
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
             "header_stamp": round(ts, 6),
@@ -865,8 +876,21 @@ def _decode_ros2_cdr(
         ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
         _, off = _cdr_read_str(body, off, little_endian=little_endian)  # child_frame_id
         pose, off = _cdr_read_f64_seq(body, off, 7, little_endian=little_endian)  # x,y,z + qx,qy,qz,qw
-        _, off = _cdr_read_f64_seq(body, off, 36, little_endian=little_endian)  # pose covariance
-        twist, _ = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)  # linear xyz + angular xyz
+        pose_cov, off = _cdr_read_f64_seq(body, off, 36, little_endian=little_endian)  # pose covariance
+        twist, off = _cdr_read_f64_seq(body, off, 6, little_endian=little_endian)  # linear xyz + angular xyz
+        twist_cov_nf = 0
+        if off < len(body):
+            twist_cov, _ = _cdr_read_f64_seq(body, off, 36, little_endian=little_endian)
+            twist_cov_nf = sum(1 for v in twist_cov if not math.isfinite(v))
+        if dropped_nf_out is not None:
+            dnf = (
+                sum(1 for v in pose[2:7] if not math.isfinite(v))
+                + sum(1 for v in pose_cov if not math.isfinite(v))
+                + sum(1 for v in twist[2:5] if not math.isfinite(v))
+                + twist_cov_nf
+            )
+            if dnf:
+                dropped_nf_out[0] += dnf
         speed = math.hypot(twist[0], twist[1])
         return {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
@@ -940,14 +964,24 @@ def _decode_ros2_cdr(
         off += 4
         if n_names > (len(body) - off) // 4:
             raise ValueError("Invalid JointState name array length in CDR payload.")
+        jnames: list[str] = []
         for _ in range(n_names):
-            _, off = _cdr_read_str(body, off, little_endian=little_endian)
+            jn, off = _cdr_read_str(body, off, little_endian=little_endian)
+            jnames.append(jn)
         positions, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
+        if off < len(body):
+            efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
+            if dropped_nf_out is not None:
+                dnf = sum(1 for v in efforts if not math.isfinite(v))
+                if dnf:
+                    dropped_nf_out[0] += dnf
         out_js: dict[str, Any] = {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
             "header_stamp": round(ts, 6),
         }
+        if jnames:
+            out_js["joint_names"] = jnames
         if positions:
             out_js["observation.state"] = positions
         if velocities:
@@ -1207,7 +1241,10 @@ def _decode_ros2_runtime_cdr(
             jnames.append(jn)
         positions, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
+        if off >= len(body):
+            efforts: list[float] = []
+        else:
+            efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
         if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
@@ -1994,12 +2031,17 @@ def _ingest_ros2_message(
     # 1. Explicit binary CDR path (or detected CDR header when encoding missing)
     has_cdr_magic = len(msg_bytes) >= 4 and msg_bytes[:2] in (b"\x00\x01", b"\x00\x00")
     if msg_encoding == "cdr" or (msg_encoding == "" and has_cdr_magic):
+        dnf_box = [0]
         try:
-            decoded_cdr = _decode_ros2_cdr(schema_name, msg_bytes, log_time_ns, topic=topic)
+            decoded_cdr = _decode_ros2_cdr(
+                schema_name, msg_bytes, log_time_ns, topic=topic, dropped_nf_out=dnf_box
+            )
         except Exception:
             decoded_cdr = None
         if decoded_cdr is not None:
             _record_channel_clock()
+            if dnf_box[0]:
+                state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + dnf_box[0]
             if log_time_ns >= 0:
                 decoded_cdr["timestamp_ns"] = int(log_time_ns)
                 decoded_cdr["timestamp"] = log_time_ns / 1_000_000_000
@@ -2045,6 +2087,40 @@ def _ingest_ros2_message(
             if text.startswith("{"):
                 parsed = json.loads(text)
                 if isinstance(parsed, dict):
+                    # R2-M01: Normalize/validate JSON log_time/timestamp consistently across rt True/False.
+                    for _tk in ("log_time", "timestamp"):
+                        if _tk in parsed and parsed[_tk] is not None:
+                            _tv = parsed[_tk]
+                            if isinstance(_tv, bool):
+                                raise ValueError(f"Boolean {_tk} is invalid in JSON ROS message")
+                            if isinstance(_tv, (int, float)):
+                                try:
+                                    _fv = float(_tv)
+                                except OverflowError:
+                                    raise ValueError(f"Overflowing {_tk} in JSON ROS message")
+                                if not math.isfinite(_fv):
+                                    # Preserve non-finite numeric timestamps so fail-closed NF audit counts them.
+                                    continue
+                            elif isinstance(_tv, str):
+                                _s = _tv.strip()
+                                if not _s:
+                                    raise ValueError(f"Empty {_tk} string in JSON ROS message")
+                                try:
+                                    _fv = float(_s)
+                                except (ValueError, OverflowError):
+                                    try:
+                                        _dt = datetime.fromisoformat(_s.replace("Z", "+00:00"))
+                                        if _dt.tzinfo is None:
+                                            _dt = _dt.replace(tzinfo=timezone.utc)
+                                        parsed[_tk] = _dt.timestamp()
+                                    except Exception:
+                                        raise ValueError(f"Invalid {_tk} string in JSON ROS message")
+                                else:
+                                    if not math.isfinite(_fv):
+                                        raise ValueError(f"Non-finite {_tk} string in JSON ROS message")
+                                    parsed[_tk] = _fv
+                            else:
+                                raise ValueError(f"Unsupported {_tk} type in JSON ROS message")
                     _record_channel_clock()
                     if len(frames) >= max_premerge:
                         state["truncated_frames"] = True
@@ -2055,7 +2131,9 @@ def _ingest_ros2_message(
                             act_list.append(len(frames))
                     frames.append(parsed)
                     if runtime_raw_frames is not None and len(runtime_raw_frames) < max_premerge:
-                        rt_json = dict(parsed)
+                        # R4-H01: Recursively scrub untrusted JSON runtime frames before coalescing or returning.
+                        cleaned_rt, _ = strip_biometrics(dict(parsed), set())
+                        rt_json = cleaned_rt if isinstance(cleaned_rt, dict) else {}
                         rt_json.setdefault("topic", topic or f"channel_{channel_id}")
                         if log_time_ns >= 0:
                             rt_json.setdefault("log_time", round(log_time_ns / 1e9, 6))
@@ -2128,18 +2206,22 @@ def _cdr_build_frames_from_native(
     topic: str,
     log_time_ns: int,
     seq: int | None,
+    build_runtime: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Convert a Rust ABI v3 decoded CDR object into exact audit & runtime dicts."""
     kind = decoded["k"]
     has_log_ts = log_time_ns >= 0
     ts_fallback = round(log_time_ns / 1e9, 6) if has_log_ts else 0.0
-    log_time_s = round(log_time_ns / 1e9, 6) if has_log_ts else None
-    rt_base: dict[str, Any] = {"topic": topic}
-    if log_time_s is not None:
-        rt_base["log_time"] = log_time_s
-        rt_base["timestamp"] = log_time_s
-    if seq is not None:
-        rt_base["seq"] = seq
+    has_nf = bool(decoded.get("nf")) if _native.has_cdr_nf_flags() else True
+    log_time_s = round(log_time_ns / 1e9, 6) if (build_runtime and has_log_ts) else None
+    rt_base: dict[str, Any] | None = None
+    if build_runtime:
+        rt_base = {"topic": topic}
+        if log_time_s is not None:
+            rt_base["log_time"] = log_time_s
+            rt_base["timestamp"] = log_time_s
+        if seq is not None:
+            rt_base["seq"] = seq
 
     if kind == "jt":
         ht = float(decoded["ht"])
@@ -2165,11 +2247,13 @@ def _cdr_build_frames_from_native(
                 first_pos, first_vel, first_eff = p_arr, v_arr, e_arr
         n_pts = len(all_points)
         audit_fr: dict[str, Any] = {
-            "timestamp": round(ht if ht > 0 else ts_fallback, 6),
+            "timestamp": log_time_ns / 1_000_000_000 if has_log_ts else round(ht if ht > 0 else ts_fallback, 6),
             "header_stamp": round(ht, 6),
             "point_count": n_pts,
             "points": all_points,
         }
+        if has_log_ts:
+            audit_fr["timestamp_ns"] = int(log_time_ns)
         if jnames:
             audit_fr["joint_names"] = jnames
         if first_pos:
@@ -2178,14 +2262,23 @@ def _cdr_build_frames_from_native(
             audit_fr["action"] = first_vel
         elif first_pos:
             audit_fr["action"] = first_pos
-        if has_log_ts:
-            audit_fr["timestamp_ns"] = int(log_time_ns)
-            audit_fr["timestamp"] = log_time_ns / 1_000_000_000
+        if not build_runtime:
+            return audit_fr, None
+        rt_points = [
+            {
+                "positions": list(pt["positions"]),
+                "velocities": list(pt["velocities"]),
+                "accelerations": list(pt["accelerations"]),
+                "effort": list(pt["effort"]),
+                "time_from_start_ns": pt["time_from_start_ns"],
+            }
+            for pt in all_points
+        ]
         rt_fr: dict[str, Any] = {
             "topic": topic,
             "signal_role": "command",
             "point_count": n_pts,
-            "points": all_points,
+            "points": rt_points,
         }
         if has_log_ts:
             rt_fr["log_time"] = log_time_s
@@ -2198,55 +2291,68 @@ def _cdr_build_frames_from_native(
             if "timestamp" not in rt_fr:
                 rt_fr["timestamp"] = round(ht, 6)
         if jnames:
-            rt_fr["joint_names"] = jnames
+            rt_fr["joint_names"] = list(jnames)
         if n_pts > 0:
             rt_fr["trajectory_duration_s"] = round(last_dur_ns / 1e9, 6)
         if first_pos:
-            rt_fr["command_positions"] = first_pos
+            rt_fr["command_positions"] = list(first_pos)
         if first_vel:
-            rt_fr["command_velocities"] = first_vel
+            rt_fr["command_velocities"] = list(first_vel)
         if first_eff:
-            rt_fr["command_efforts"] = first_eff
+            rt_fr["command_efforts"] = list(first_eff)
         return audit_fr, rt_fr
 
     if kind == "js":
-        ht = float(decoded["ht"])
+        ht_raw = decoded["ht"]
+        ht = float(_native._restore_nf(ht_raw)) if has_nf else float(ht_raw)
         jnames = decoded["jn"]
-        pos: list[float] = _native._restore_nf(decoded["p"])
-        vel: list[float] = _native._restore_nf(decoded["v"])
-        eff: list[float] = _native._restore_nf(decoded["e"])
+        if has_nf:
+            pos: list[float] = _native._restore_nf(decoded["p"])
+            vel: list[float] = _native._restore_nf(decoded["v"])
+        else:
+            pos = decoded["p"]
+            vel = decoded["v"]
         audit_fr = {
-            "timestamp": round(ht if ht > 0 else ts_fallback, 6),
+            "timestamp": log_time_ns / 1_000_000_000 if has_log_ts else round(ht if ht > 0 else ts_fallback, 6),
             "header_stamp": round(ht, 6),
         }
+        if has_log_ts:
+            audit_fr["timestamp_ns"] = int(log_time_ns)
+        if jnames:
+            audit_fr["joint_names"] = jnames
         if pos:
             audit_fr["observation.state"] = pos
         if vel:
             audit_fr["action"] = vel
         elif pos:
-            audit_fr["action"] = pos
-        if has_log_ts:
-            audit_fr["timestamp_ns"] = int(log_time_ns)
-            audit_fr["timestamp"] = log_time_ns / 1_000_000_000
+            audit_fr["action"] = list(pos)
+        if not build_runtime or rt_base is None:
+            return audit_fr, None
+        eff: list[float] = _native._restore_nf(decoded["e"]) if has_nf else decoded["e"]
         if ht >= 0:
             rt_base["header_stamp"] = round(ht, 6)
             if "timestamp" not in rt_base:
                 rt_base["timestamp"] = round(ht, 6)
         if jnames:
-            rt_base["joint_names"] = jnames
+            rt_base["joint_names"] = list(jnames)
         if pos:
-            rt_base["joint_positions"] = pos
-            rt_base["observation.state"] = pos
+            rt_base["joint_positions"] = list(pos)
+            rt_base["observation.state"] = list(pos)
         if vel:
-            rt_base["joint_velocities"] = vel
+            rt_base["joint_velocities"] = list(vel)
         if eff:
-            rt_base["joint_efforts"] = eff
+            rt_base["joint_efforts"] = list(eff)
         return audit_fr, rt_base
 
     if kind == "tw":
-        vx = float(_native._restore_nf(decoded["vx"]))
-        vy = float(_native._restore_nf(decoded["vy"]))
-        az = float(_native._restore_nf(decoded["az"]))
+        if has_nf:
+            vx = float(_native._restore_nf(decoded["vx"]))
+            vy = float(_native._restore_nf(decoded["vy"]))
+            az = float(_native._restore_nf(decoded["az"]))
+        else:
+            vx = float(decoded["vx"])
+            vy = float(decoded["vy"])
+            az = float(decoded["az"])
         speed = math.hypot(vx, vy)
         audit_fr = {
             "navigation": {"ego_speed_mps": round(speed, 5), "angular_z_rps": round(az, 5)},
@@ -2254,6 +2360,8 @@ def _cdr_build_frames_from_native(
         if has_log_ts:
             audit_fr["timestamp_ns"] = int(log_time_ns)
             audit_fr["timestamp"] = log_time_ns / 1_000_000_000
+        if not build_runtime or rt_base is None:
+            return audit_fr, None
         if _is_cmd_topic(topic):
             rt_base["commanded_speed_mps"] = round(speed, 5)
             rt_base["commanded_linear_x"] = round(vx, 5)
@@ -2265,10 +2373,16 @@ def _cdr_build_frames_from_native(
         return audit_fr, rt_base
 
     if kind == "tws":
-        ht = float(decoded["ht"])
-        vx = float(_native._restore_nf(decoded["vx"]))
-        vy = float(_native._restore_nf(decoded["vy"]))
-        az = float(_native._restore_nf(decoded["az"]))
+        if has_nf:
+            ht = float(_native._restore_nf(decoded["ht"]))
+            vx = float(_native._restore_nf(decoded["vx"]))
+            vy = float(_native._restore_nf(decoded["vy"]))
+            az = float(_native._restore_nf(decoded["az"]))
+        else:
+            ht = float(decoded["ht"])
+            vx = float(decoded["vx"])
+            vy = float(decoded["vy"])
+            az = float(decoded["az"])
         speed = math.hypot(vx, vy)
         audit_fr = {
             "timestamp": log_time_ns / 1_000_000_000 if has_log_ts else round(ht if ht > 0 else ts_fallback, 6),
@@ -2277,6 +2391,8 @@ def _cdr_build_frames_from_native(
         }
         if has_log_ts:
             audit_fr["timestamp_ns"] = int(log_time_ns)
+        if not build_runtime or rt_base is None:
+            return audit_fr, None
         if ht >= 0:
             rt_base["header_stamp"] = round(ht, 6)
             if "timestamp" not in rt_base:
@@ -2292,12 +2408,20 @@ def _cdr_build_frames_from_native(
         return audit_fr, rt_base
 
     if kind == "odom":
-        ht = float(decoded["ht"])
-        pose: list[float] = _native._restore_nf(decoded["pose"])
-        cov0 = float(_native._restore_nf(decoded["cov0"]))
-        vx = float(_native._restore_nf(decoded["vx"]))
-        vy = float(_native._restore_nf(decoded["vy"]))
-        az = float(_native._restore_nf(decoded["az"]))
+        if has_nf:
+            ht = float(_native._restore_nf(decoded["ht"]))
+            pose: list[float] = _native._restore_nf(decoded["pose"])
+            cov0 = float(_native._restore_nf(decoded["cov0"]))
+            vx = float(_native._restore_nf(decoded["vx"]))
+            vy = float(_native._restore_nf(decoded["vy"]))
+            az = float(_native._restore_nf(decoded["az"]))
+        else:
+            ht = float(decoded["ht"])
+            pose = decoded["pose"]
+            cov0 = float(decoded["cov0"])
+            vx = float(decoded["vx"])
+            vy = float(decoded["vy"])
+            az = float(decoded["az"])
         speed = math.hypot(vx, vy)
         audit_fr = {
             "timestamp": log_time_ns / 1_000_000_000 if has_log_ts else round(ht if ht > 0 else ts_fallback, 6),
@@ -2311,6 +2435,8 @@ def _cdr_build_frames_from_native(
         }
         if has_log_ts:
             audit_fr["timestamp_ns"] = int(log_time_ns)
+        if not build_runtime or rt_base is None:
+            return audit_fr, None
         if ht >= 0:
             rt_base["header_stamp"] = round(ht, 6)
             if "timestamp" not in rt_base:
@@ -2330,6 +2456,12 @@ def _cdr_build_frames_from_native(
 
 class _TrustedCdrFrame(dict[str, Any]):
     """Private dict subclass marking frames built strictly by internal CDR decoders."""
+
+    __slots__ = ("_has_nf",)
+
+    def __init__(self, data: Any = (), *, has_nf: bool = True) -> None:
+        super().__init__(data)
+        self._has_nf = has_nf
 
 
 def _ingest_native_cdr_record(
@@ -2356,7 +2488,14 @@ def _ingest_native_cdr_record(
     if len(frames) >= max_premerge:
         state["truncated_frames"] = True
         return
-    audit_fr, rt_fr = _cdr_build_frames_from_native(decoded, topic=topic, log_time_ns=log_time_ns, seq=seq)
+    build_rt = runtime_raw_frames is not None and len(runtime_raw_frames) < max_premerge
+    audit_fr, rt_fr = _cdr_build_frames_from_native(
+        decoded,
+        topic=topic,
+        log_time_ns=log_time_ns,
+        seq=seq,
+        build_runtime=build_rt,
+    )
     idx_new = len(frames)
     if norm_schema in (
         "sensor_msgs/msg/jointstate",
@@ -2372,10 +2511,14 @@ def _ingest_native_cdr_record(
     ros2_indices.add(idx_new)
     # B01: Track trusted internal CDR frame provenance strictly via private subclass type
     # (unforgeable by JSON/CSV/Parquet parsers and immune to Python id() reuse across GC).
+    dnf = int(decoded.get("dnf", 0))
+    if dnf:
+        state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + dnf
     if decoded["k"] in ("jt", "js", "tw", "tws", "odom"):
-        audit_fr = _TrustedCdrFrame(audit_fr)
+        has_nf_flag = bool(decoded.get("nf")) if _native.has_cdr_nf_flags() else True
+        audit_fr = _TrustedCdrFrame(audit_fr, has_nf=has_nf_flag)
     frames.append(audit_fr)
-    if runtime_raw_frames is not None and rt_fr is not None and len(runtime_raw_frames) < max_premerge:
+    if build_rt and runtime_raw_frames is not None and rt_fr is not None:
         runtime_raw_frames.append(rt_fr)
     if evaluated_topics_set is not None:
         evaluated_topics_set.add(topic or f"channel_{channel_id}")
@@ -2397,7 +2540,8 @@ def _walk_mcap_chunk_native_fast(
     mcap_channels: dict[int, McapChannelTiming] | None,
 ) -> bool:
     """Use ABI v3 Rust chunk walker for hot CDR schemas; return False if unavailable."""
-    if not _native.is_native_available() or len(inflated) < 4096:
+    # R2-B02: Never dispatch legacy ABI v3 libraries lacking nf/dnf capability flags.
+    if not _native.is_native_available() or not _native.has_cdr_nf_flags() or len(inflated) < 4096:
         return False
     ch_kinds: dict[int, int] = {}
     for cid, (topic, sid, msg_enc) in channels.items():
@@ -2823,7 +2967,9 @@ def _merge_simultaneous_ros2_frames(
         has_hazard_sections = any(isinstance(fr.get(sec), dict) for sec in ("navigation", "sensor_state", "dynamics", "interlock"))
         is_explicit_action = action_indices is not None and idx in action_indices
         if (is_explicit_action or "action" in fr or "observation.state" in fr) and not has_hazard_sections:
-            extra_action_frames.append(_TrustedCdrFrame(fr) if type(fr) is _TrustedCdrFrame else dict(fr))
+            extra_action_frames.append(
+                _TrustedCdrFrame(fr, has_nf=fr._has_nf) if type(fr) is _TrustedCdrFrame else dict(fr)
+            )
             continue
 
         merged = exact_groups.get(fr_ts_ns)
@@ -3421,12 +3567,32 @@ def _parse_ros2_db3_bytes(
             tmp_path.unlink(missing_ok=True)
 
 
+def _copy_frame_isolated(fr: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in fr.items():
+        if k == "points" and type(v) is list:
+            out[k] = [
+                {pk: list(pv) if type(pv) is list else pv for pk, pv in pt.items()} if type(pt) is dict else pt
+                for pt in v
+            ]
+        elif type(v) is list:
+            out[k] = list(v)
+        elif type(v) is dict:
+            out[k] = dict(v)
+        else:
+            out[k] = v
+    return out
+
+
 def parse_container_bytes(
     raw_bytes: bytes,
     *,
     allow_non_kinematic_topics: bool = False,
     capture_mcap_timing: bool = False,
     hold_kinematics: bool = True,
+    include_runtime_frames: bool = True,
+    include_action_frames: bool = True,
+    _preserve_trusted_frames: bool = False,
 ) -> ParsedContainer:
     """Parse ROS 2 MCAP v0, LeRobot Parquet/JSONL, or JSON episode bytes and strip PII."""
     schemas: dict[int, tuple[str, str]] = {}
@@ -3436,7 +3602,7 @@ def parse_container_bytes(
     state = {"undecoded": 0, "total_inflated": 0, "corrupt_lines": 0, "skipped_non_kinematic": 0}
     undecoded_counts: dict[str, int] = {}
     evaluated_topics_set: set[str] = set()
-    runtime_raw_frames: list[dict[str, Any]] = []
+    runtime_raw_frames: list[dict[str, Any]] | None = [] if include_runtime_frames else None
     runtime_frames_out: list[dict[str, Any]] | None = None
     mcap_channels: dict[int, McapChannelTiming] | None = None
     header_context = RecordingContext()
@@ -3447,9 +3613,19 @@ def parse_container_bytes(
 
     def _snapshot_actions() -> None:
         nonlocal raw_action_snapshot
+        if not include_action_frames:
+            return
         idxs = state.get("ros_action_indices")
         if isinstance(idxs, list) and idxs:
-            raw_action_snapshot = [dict(raw_frames[i]) for i in idxs if 0 <= i < len(raw_frames)]
+            n_raw = len(raw_frames)
+            raw_action_snapshot = [
+                _TrustedCdrFrame(_copy_frame_isolated(fr), has_nf=fr._has_nf)
+                if type(fr) is _TrustedCdrFrame
+                else _copy_frame_isolated(fr)
+                for i in idxs
+                if 0 <= i < n_raw
+                for fr in (raw_frames[i],)
+            ]
 
     if len(raw_bytes) >= 16 and raw_bytes[:8] == MCAP_MAGIC:
         if raw_bytes[-8:] != MCAP_MAGIC:
@@ -3483,7 +3659,8 @@ def parse_container_bytes(
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
         )
-        runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
+        if runtime_raw_frames is not None:
+            runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 8 and raw_bytes[:4] == PARQUET_MAGIC:
         if raw_bytes[-4:] != PARQUET_MAGIC:
             raise ValueError("Truncated or malformed Parquet trailer magic.")
@@ -3511,7 +3688,8 @@ def parse_container_bytes(
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
         )
-        runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
+        if runtime_raw_frames is not None:
+            runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 13 and raw_bytes[:13] == ROSBAG1_MAGIC:
         file_format = "ROS 1 Bag (.bag)"
         _walk_ros1_bag_records(
@@ -3535,7 +3713,8 @@ def parse_container_bytes(
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
         )
-        runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
+        if runtime_raw_frames is not None:
+            runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     else:
         decoded_text = raw_bytes.decode("utf-8-sig", errors="replace")
         text = decoded_text.strip()
@@ -3641,17 +3820,18 @@ def parse_container_bytes(
 
     found_keys: set[str] = set()
     stripped_count = 0
-    stripped_nonfinite_count = 0
+    stripped_nonfinite_count = int(state.get("dropped_nonfinite", 0))
     clean_frames: list[dict[str, Any]] = []
-    _jn_scrub_cache: dict[tuple[str, ...], tuple[list[str], int, tuple[str, ...]]] = {}
+    _jn_scrub_cache: dict[tuple[str, ...], tuple[list[str], int, tuple[str, ...], bool]] = {}
 
     def _clean_cdr_frame_fast(frame: dict[str, Any]) -> tuple[dict[str, Any], int, set[str], int]:
-        """Exact fast-path biometric scrubber + nonfinite counter strictly for verified internal CDR frames."""
+        """Exact fast-path biometric scrubber + nonfinite flag strictly for verified internal CDR frames."""
         if not set(frame.keys()).issubset(_CDR_NUMERIC_SAFE_TOP_KEYS):
             return ({}, 0, set(), -1)
         out_f: dict[str, Any] = {}
         cnt = 0
         fkeys: set[str] = set()
+        has_nf_out = frame._has_nf if type(frame) is _TrustedCdrFrame else True
         for k, v in frame.items():
             if k == "joint_names" and isinstance(v, list):
                 jtuple = tuple(x if isinstance(x, str) else "\x00non_str" for x in v)
@@ -3662,11 +3842,16 @@ def parse_container_bytes(
                     tmp_fk: set[str] = set()
                     cleaned_jn, c_jn = strip_biometrics({"joint_names": v}, tmp_fk)
                     c_list = cleaned_jn.get("joint_names", v) if isinstance(cleaned_jn, dict) else v
-                    cached = (c_list, c_jn, tuple(tmp_fk))
+                    jn_has_nf = any(
+                        isinstance(x, str) and x.strip().lower() in _NONFINITE_TOKEN_STRINGS for x in c_list
+                    )
+                    cached = (c_list, c_jn, tuple(tmp_fk), jn_has_nf)
                     _jn_scrub_cache[jtuple] = cached
                 out_f["joint_names"] = list(cached[0])
                 cnt += cached[1]
                 fkeys.update(cached[2])
+                if cached[3]:
+                    has_nf_out = True
             elif k == "points" and isinstance(v, list):
                 # JointTrajectory points are validated strictly finite f64 lists + int dur_ns in Rust/Python.
                 out_f[k] = v
@@ -3678,6 +3863,8 @@ def parse_container_bytes(
                 out_f[k] = v
             else:
                 out_f[k] = v
+        if _preserve_trusted_frames and type(frame) is _TrustedCdrFrame and not has_nf_out:
+            return (_TrustedCdrFrame(out_f, has_nf=False), cnt, fkeys, 0)
         return (out_f, cnt, fkeys, 0)
 
     for frame in raw_frames:
@@ -3715,12 +3902,63 @@ def parse_container_bytes(
         ordered = snapshot[:MAX_FRAMES]
         out_acts: list[dict[str, Any]] = []
         for fr in ordered:
-            # _snapshot_actions makes shallow dict copies, so scrub conservatively with full strip_biometrics.
+            if type(fr) is _TrustedCdrFrame:
+                cleaned_fast, _c_fast, _fk_fast, rc_fast = _clean_cdr_frame_fast(fr)
+                if rc_fast == 0:
+                    out_acts.append(cleaned_fast)
+                    continue
             cleaned, _ = strip_biometrics(fr, set())
             out_acts.append(cleaned if isinstance(cleaned, dict) else {})
         return out_acts
 
-    action_frames_out = _build_sanitized_action_frames(raw_action_snapshot)
+    # M03 / R2-H01 / R4-H01: Scrub joint_names (list/mixed/str) and DynamicJointState interface_values keys in runtime_frames.
+    def _scrub_runtime_obj(val: Any) -> Any:
+        if isinstance(val, dict):
+            return {
+                (_scrub_string_pii(k)[0] if isinstance(k, str) else k): _scrub_runtime_obj(v)
+                for k, v in val.items()
+            }
+        if isinstance(val, list):
+            return [_scrub_runtime_obj(x) for x in val]
+        return val
+
+    if runtime_frames_out is not None:
+        cleaned_rt_out: list[dict[str, Any]] = []
+        for rt_fr in runtime_frames_out:
+            jn_rt = rt_fr.get("joint_names")
+            if isinstance(jn_rt, list):
+                if all(isinstance(x, str) for x in jn_rt):
+                    jtuple = tuple(jn_rt)
+                    cached = _jn_scrub_cache.get(jtuple)
+                    if cached is None:
+                        tmp_fk: set[str] = set()
+                        cleaned_jn, c_jn = strip_biometrics({"joint_names": jn_rt}, tmp_fk)
+                        c_list = cleaned_jn.get("joint_names", jn_rt) if isinstance(cleaned_jn, dict) else jn_rt
+                        jn_has_nf = any(
+                            isinstance(x, str) and x.strip().lower() in _NONFINITE_TOKEN_STRINGS for x in c_list
+                        )
+                        cached = (c_list, c_jn, tuple(tmp_fk), jn_has_nf)
+                        _jn_scrub_cache[jtuple] = cached
+                    rt_fr["joint_names"] = list(cached[0])
+                else:
+                    cleaned_jn, _ = strip_biometrics({"joint_names": jn_rt}, set())
+                    if isinstance(cleaned_jn, dict) and isinstance(cleaned_jn.get("joint_names"), list):
+                        rt_fr["joint_names"] = cleaned_jn["joint_names"]
+            elif isinstance(jn_rt, str):
+                rt_fr["joint_names"] = _scrub_string_pii(jn_rt)[0]
+            iv_rt = rt_fr.get("interface_values")
+            if isinstance(iv_rt, dict):
+                cleaned_iv, _ = strip_biometrics(iv_rt, set())
+                if isinstance(cleaned_iv, dict):
+                    rt_fr["interface_values"] = _scrub_runtime_obj(cleaned_iv)
+            elif isinstance(iv_rt, list):
+                cleaned_iv, _ = strip_biometrics({"interface_values": iv_rt}, set())
+                if isinstance(cleaned_iv, dict) and "interface_values" in cleaned_iv:
+                    rt_fr["interface_values"] = _scrub_runtime_obj(cleaned_iv["interface_values"])
+            cleaned_rt_out.append(rt_fr)
+        runtime_frames_out = cleaned_rt_out
+
+    action_frames_out = _build_sanitized_action_frames(raw_action_snapshot) if include_action_frames else None
 
     return ParsedContainer(
         file_format=file_format,

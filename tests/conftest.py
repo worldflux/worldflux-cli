@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 
-_MONOREPO_ROOT = Path(__file__).resolve().parents[2]
+_MONOREPO_ROOT = Path(__file__).resolve().parents[3]
 _HAS_MONOREPO_ASSETS = (_MONOREPO_ROOT / "landing-page" / "app" / "audit" / "mcap-browser-parser.ts").is_file()
 
 collect_ignore: list[str] = []

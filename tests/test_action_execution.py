@@ -15,6 +15,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 ACTION = ROOT / "integrations" / "github-safety-action"
+if not (ACTION / "action.yml").is_file():
+    pytest.skip("Monorepo-only test: integrations/github-safety-action not present", allow_module_level=True)
 CONFIG = yaml.safe_load((ACTION / "action.yml").read_text(encoding="utf-8"))
 STEP = next(step for step in CONFIG["runs"]["steps"] if step.get("id") == "run-gate")
 BASH = (

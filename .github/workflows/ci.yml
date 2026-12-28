@@ -22,7 +22,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Lint with ruff
-        run: uvx 'ruff>=0.11,<1' check src tests
+        run: uvx 'ruff>=0.11,<1' check src tests scripts/build_native_wheel.py
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
         run: cargo test && cargo build --release
@@ -33,13 +33,138 @@ jobs:
       - name: Run native & chaos tests (pure-Python fallback)
         env:
           WORLDFLUX_DISABLE_NATIVE: "1"
-        run: uv run --python ${{ matrix.python-version }} --with-editable . --with 'pytest>=8,<10' --with 'PyYAML>=6,<7' --extra all pytest tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py -q
-      - name: Build wheel and sdist (Python 3.12)
+        run: uv run --python ${{ matrix.python-version }} --with-editable . --with 'pytest>=8,<10' --with 'PyYAML>=6,<7' --extra all pytest tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py -q
+      - name: Build pure wheel and sdist (Python 3.12)
         if: matrix.python-version == '3.12'
-        run: uv build --out-dir dist
+        run: |
+          uv build --out-dir dist
+          python - <<'PY'
+          import glob, re, tarfile, zipfile
+          bad_re = re.compile(r"(\.so(\.[0-9]+)*|\.dylib|\.dll|\.pyd|\.exe|\.node)$", re.I)
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1, f"Expected 1 pure wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          assert wheels[0].endswith("-py3-none-any.whl"), wheels[0]
+          with zipfile.ZipFile(wheels[0]) as zf:
+              bins = [n for n in zf.namelist() if bad_re.search(n)]
+              assert not bins, f"Unexpected binary in pure wheel {wheels[0]}: {bins}"
+          with tarfile.open(sdists[0]) as tf:
+              bins = [m.name for m in tf.getmembers() if bad_re.search(m.name)]
+              assert not bins, f"Unexpected binary in sdist {sdists[0]}: {bins}"
+          print("Pure wheel and sdist verified binary-free.")
+          PY
       - name: Upload dist artifact
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
         with:
-          name: worldflux-cli-dist
+          name: worldflux-cli-pure-dist
           path: dist/*
+
+  build-native-linux-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test and build Rust worldflux_core (release)
+        working-directory: rust/worldflux_core
+        run: cargo test && cargo build --release
+      - name: Verify glibc symbol compatibility (<= 2.28)
+        run: |
+          /opt/python/cp312-cp312/bin/python - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["readelf", "-V", "rust/worldflux_core/target/release/libworldflux_core.so"], text=True)
+          vers = sorted({tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)})
+          assert vers, "No GLIBC symbol versions extracted from readelf output"
+          print("Required GLIBC versions:", [".".join(map(str, v)) for v in vers])
+          too_new = [v for v in vers if v > (2, 28)]
+          assert not too_new, f"Symbol(s) require GLIBC > 2.28: {too_new}"
+          PY
+      - name: Build and smoke-test native wheel
+        run: |
+          /opt/python/cp312-cp312/bin/python scripts/build_native_wheel.py \
+            --project-dir . \
+            --lib-path rust/worldflux_core/target/release/libworldflux_core.so \
+            --platform-tag manylinux_2_28_${{ matrix.arch }} \
+            --out-dir dist \
+            --smoke-test
+      - name: Verify manylinux policy compliance via auditwheel
+        run: |
+          /opt/python/cp312-cp312/bin/python - <<'PY'
+          import glob, re, subprocess
+          whls = glob.glob("dist/*.whl")
+          if len(whls) != 1:
+              raise SystemExit(f"Expected 1 wheel, got {whls}")
+          out = subprocess.check_output(["auditwheel", "show", whls[0]], text=True)
+          print(out)
+          flat = " ".join(out.split())
+          m = re.search(r'consistent with the following platform tag:\s*"([^"]+)"', flat)
+          if not m:
+              m = re.search(r'consistent with the "([^"]+)" tag', flat)
+          if not m:
+              raise SystemExit("Could not parse computed platform tag from auditwheel show output")
+          overall = m.group(1)
+          arch = "${{ matrix.arch }}"
+          tm = re.fullmatch(rf"manylinux_(\d+)_(\d+)_{re.escape(arch)}", overall)
+          if not tm:
+              raise SystemExit(f"Unexpected auditwheel overall_tag: {overall!r}")
+          ver = (int(tm.group(1)), int(tm.group(2)))
+          if ver > (2, 28):
+              raise SystemExit(f"Computed policy {overall} exceeds manylinux_2_28_{arch}")
+          print(f"Verified auditwheel overall_tag={overall}")
+          PY
+      - name: Upload native wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldflux-cli-wheel-linux-${{ matrix.arch }}
+          path: dist/*.whl
+
+  build-native-desktop-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            runner: macos-15
+            platform_tag: macosx_11_0_arm64
+            lib_path: rust/worldflux_core/target/release/libworldflux_core.dylib
+            macosx_target: "11.0"
+          - name: windows-amd64
+            runner: windows-latest
+            platform_tag: win_amd64
+            lib_path: rust/worldflux_core/target/release/worldflux_core.dll
+            macosx_target: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build Rust worldflux_core (release)
+        working-directory: rust/worldflux_core
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_target }}
+        run: cargo test && cargo build --release
+      - name: Build and smoke-test native wheel
+        run: |
+          python scripts/build_native_wheel.py --project-dir . --lib-path ${{ matrix.lib_path }} --platform-tag ${{ matrix.platform_tag }} --out-dir dist --smoke-test
+      - name: Upload native wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldflux-cli-wheel-${{ matrix.name }}
+          path: dist/*.whl
