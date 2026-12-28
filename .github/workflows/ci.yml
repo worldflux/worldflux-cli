@@ -47,6 +47,29 @@ jobs:
             echo "native_changed=false" >> "$GITHUB_OUTPUT"
           fi
 
+  build-rust-linux:
+    name: Build Rust Linux .so (shared)
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
+      - name: Test and build Rust worldflux_core (release)
+        working-directory: rust/worldflux_core
+        run: cargo test && cargo build --release
+      - name: Upload internal Linux .so for parallel Python matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-linux-so
+          path: rust/worldflux_core/target/release/libworldflux_core.so
+          retention-days: 1
+
   fast-ci:
     name: Fast CI (Python 3.12 + Rust + xdist)
     needs: [changes]
@@ -66,23 +89,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust/worldflux_core -> target"
-      - name: Lint with ruff
-        run: uvx 'ruff>=0.11,<1' check src tests scripts/build_native_wheel.py
-      - name: Test and build Rust worldflux_core (release)
-        working-directory: rust/worldflux_core
-        run: cargo test && cargo build --release
-      - name: Create venv and install worldflux-cli[all] + test tools
+      - name: Build Rust & install Python deps in parallel
         run: |
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7'
+          (cd rust/worldflux_core && cargo test && cargo build --release) > "$RUNNER_TEMP/rust.log" 2>&1 & p_rust=$!
+          (uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7') > "$RUNNER_TEMP/py.log" 2>&1 & p_py=$!
+          (uvx 'ruff>=0.11,<1' check src tests scripts/build_native_wheel.py) > "$RUNNER_TEMP/ruff.log" 2>&1 & p_ruff=$!
+          rc=0
+          wait "$p_rust" || { echo "::group::rust FAILED"; cat "$RUNNER_TEMP/rust.log"; echo "::endgroup::"; rc=1; }
+          wait "$p_py" || { echo "::group::python deps FAILED"; cat "$RUNNER_TEMP/py.log"; echo "::endgroup::"; rc=1; }
+          wait "$p_ruff" || { echo "::group::ruff FAILED"; cat "$RUNNER_TEMP/ruff.log"; echo "::endgroup::"; rc=1; }
+          if [ "$rc" -eq 0 ]; then
+            echo "rust + python deps + ruff all passed in parallel."
+          fi
+          exit "$rc"
       - name: Run pytest (native required, parallel)
         env:
           WORLDFLUX_REQUIRE_NATIVE: "1"
-        run: .venv/bin/pytest -n auto tests -q
+        run: .venv/bin/pytest -n auto --dist worksteal tests -q
       - name: Run native & chaos & v370 tests (pure-Python fallback, parallel)
         env:
           WORLDFLUX_DISABLE_NATIVE: "1"
-        run: .venv/bin/pytest -n auto tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
+        run: .venv/bin/pytest -n auto --dist worksteal tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
       - name: Build pure wheel and sdist (Python 3.12)
         if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
         run: |
@@ -110,16 +137,9 @@ jobs:
           name: worldflux-cli-pure-dist
           path: dist/*
           retention-days: 7
-      - name: Upload internal Linux .so for Python matrix
-        if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: internal-linux-so
-          path: rust/worldflux_core/target/release/libworldflux_core.so
-          retention-days: 1
 
   python-matrix:
-    needs: [changes, fast-ci]
+    needs: [changes, build-rust-linux]
     if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
     runs-on: ubuntu-latest
     strategy:
@@ -148,11 +168,11 @@ jobs:
       - name: Run pytest (native required, parallel)
         env:
           WORLDFLUX_REQUIRE_NATIVE: "1"
-        run: .venv/bin/pytest -n auto tests -q
+        run: .venv/bin/pytest -n auto --dist worksteal tests -q
       - name: Run native & chaos & v370 tests (pure-Python fallback, parallel)
         env:
           WORLDFLUX_DISABLE_NATIVE: "1"
-        run: .venv/bin/pytest -n auto tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
+        run: .venv/bin/pytest -n auto --dist worksteal tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
 
   build-native-linux-wheels:
     needs: [changes]
