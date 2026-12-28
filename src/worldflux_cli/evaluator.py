@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -15,6 +16,7 @@ import statistics
 import tempfile
 from typing import Any, Sequence
 
+from . import _native
 from .comparison import Clock, IDENTITY_FIELDS, RecordingContext, gate_overlap, summarize_clock, timestamp
 from .mcap_parser import ParsedContainer, parse_container_bytes, read_bounded_input_bytes
 from .redaction import scrub_text, sensitive_category, telemetry_only
@@ -962,6 +964,112 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         cont_indices = list(range(max_dim))
         gripper_dims_set = set()
 
+    # Fast native ABI v3 path for uniform-dimension action arrays (and uniform-or-absent state arrays).
+    # H04: Require all integer indices to fit in signed int64 and avoid extreme float magnitudes
+    # that overflow intermediate L2/jerk squares (preserving exact Python fallback behavior).
+    _I64_MIN = -(1 << 63)
+    _I64_MAX = (1 << 63) - 1
+    state_dims_present = {len(s) for s in state_vecs if s is not None}
+    uniform_state_dim = len(state_dims_present) <= 1
+    indices_fit_i64 = (
+        all(_I64_MIN <= ep <= _I64_MAX for ep in episodes)
+        and all(fi is None or (_I64_MIN <= fi <= _I64_MAX) for fi in frame_indices)
+    )
+    floats_safe_for_native = (
+        all(abs(x) <= 1e140 for vec in action_vecs for x in vec)
+        and all(sv is None or all(abs(x) <= 1e140 for x in sv) for sv in state_vecs)
+    )
+    if (
+        uniform_action_dim
+        and uniform_state_dim
+        and indices_fit_i64
+        and floats_safe_for_native
+        and len(action_vecs) >= 32
+        and _native.is_native_available()
+    ):
+        n_fr = len(action_vecs)
+        act_dim = max_dim
+        st_dim = next(iter(state_dims_present), 0)
+        act_arr = array("d")
+        for v in action_vecs:
+            act_arr.extend(v)
+        st_arr = array("d")
+        has_state_buf = bytearray(n_fr)
+        if st_dim > 0:
+            zeros_st = [0.0] * st_dim
+            for idx_s, sv in enumerate(state_vecs):
+                if sv is not None:
+                    has_state_buf[idx_s] = 1
+                    st_arr.extend(sv)
+                else:
+                    st_arr.extend(zeros_st)
+        orig_arr = array("q", action_orig_indices)
+        ep_arr = array("q", episodes)
+        fi_arr = array("q")
+        has_fi_buf = bytearray(n_fr)
+        for idx_fi, fv in enumerate(frame_indices):
+            if fv is not None:
+                has_fi_buf[idx_fi] = 1
+                fi_arr.append(fv)
+            else:
+                fi_arr.append(0)
+        ts_arr = array("d")
+        has_ts_buf = bytearray(n_fr)
+        for idx_ts, tv in enumerate(timestamps):
+            if tv is not None:
+                has_ts_buf[idx_ts] = 1
+                ts_arr.append(tv)
+            else:
+                ts_arr.append(0.0)
+        native_kin = _native.lerobot_kinematics_json(
+            actions_bytes=act_arr.tobytes(),
+            n_frames=n_fr,
+            dim=act_dim,
+            states_bytes=st_arr.tobytes() if st_dim > 0 else b"",
+            state_dim=st_dim,
+            has_state=bytes(has_state_buf),
+            orig_idx_bytes=orig_arr.tobytes(),
+            episodes_bytes=ep_arr.tobytes(),
+            frame_idx_bytes=fi_arr.tobytes(),
+            has_frame_idx=bytes(has_fi_buf),
+            timestamps_bytes=ts_arr.tobytes(),
+            has_ts=bytes(has_ts_buf),
+            cont_idx=cont_indices,
+            action_unit_scale=action_unit_scale,
+            lerobot_ts_scale=lerobot_ts_scale,
+        )
+        if native_kin is not None:
+            t_comp = int(native_kin["transitions_compared"])
+            if t_comp == 0:
+                return {
+                    "present": (nan_inf_count > 0) or (dim_mismatch_count > 0),
+                    "nan_inf": nan_inf_count,
+                    "spike_count": 0,
+                    "max_step_l2": 0.0,
+                    "stale_runs": 0,
+                    "state_pairs": 0,
+                    "continuous_dof": len(cont_indices),
+                    "gripper_dims": sorted(gripper_dims_set),
+                    "dim_mismatch": dim_mismatch_count,
+                    "p99_arm_jerk_rad_s3": 0.0,
+                    "duplicate_frame_pct": 0.0,
+                }
+            return {
+                "present": True,
+                "nan_inf": nan_inf_count,
+                "spike_count": int(native_kin["spike_count"]),
+                "max_step_l2": float(native_kin["max_step_l2"]),
+                "stale_runs": int(native_kin["stale_runs"]),
+                "state_pairs": int(native_kin["state_pairs"]),
+                "continuous_dof": len(cont_indices),
+                "gripper_dims": sorted(gripper_dims_set),
+                "dim_mismatch": dim_mismatch_count,
+                "p99_arm_jerk_rad_s3": float(native_kin["p99_arm_jerk_rad_s3"]),
+                "duplicate_frame_pct": float(native_kin["duplicate_frame_pct"]),
+                "_flagged_steps": native_kin["flagged_steps"],
+                "_step_series": native_kin["step_series"],
+            }
+
     step_deltas: list[float] = []
     step_orig_indices: list[int] = []
     stale_flagged_indices: list[int] = []
@@ -1065,7 +1173,11 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     med = statistics.median(step_deltas) if len(step_deltas) >= 5 else 0.0
     threshold = max(5.0 * med, 0.75) if med > 0.0 else 0.75
     spike_count = sum(1 for d in step_deltas if d > threshold)
-    r_half_up = lambda x, scale: math.floor(x * scale + 0.5) / scale  # noqa: E731
+    def r_half_up(x: float, scale: float) -> float:
+        scaled = x * scale
+        if not math.isfinite(scaled):
+            return x
+        return math.floor(scaled + 0.5) / scale
     flagged_steps: list[dict[str, Any]] = []
     for s_idx, d_val in zip(step_orig_indices, step_deltas):
         if d_val > threshold:

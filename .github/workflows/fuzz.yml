@@ -1,0 +1,85 @@
+name: Continuous Fuzzing
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      rust_iters:
+        description: 'Rust fuzz_runner iterations'
+        required: false
+        default: '100000'
+      python_iters:
+        description: 'Python/Rust parity fuzz iterations'
+        required: false
+        default: '5000'
+      seed:
+        description: 'Deterministic PRNG seed'
+        required: false
+        default: '20261228'
+
+permissions:
+  contents: read
+
+jobs:
+  rust-fuzz:
+    name: Rust Core Stress Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify cargo-fuzz targets exist
+        run: |
+          test -f rust/worldflux_core/fuzz/Cargo.toml
+          test -f rust/worldflux_core/fuzz/fuzz_targets/fuzz_mcap_summary.rs
+          test -f rust/worldflux_core/fuzz/fuzz_targets/fuzz_kinematics_f64.rs
+          test -f rust/worldflux_core/fuzz/fuzz_targets/fuzz_nonfinite_weights.rs
+          test -f rust/worldflux_core/fuzz/fuzz_targets/fuzz_cdr_decode.rs
+      - name: Run Rust unit tests & stress fuzzer
+        working-directory: rust/worldflux_core
+        env:
+          FUZZ_SEED: ${{ github.event.inputs.seed || '20261228' }}
+          RUST_ITERS: ${{ github.event.inputs.rust_iters || '100000' }}
+        run: |
+          if ! [[ "$FUZZ_SEED" =~ ^[0-9]+$ ]] || ! [[ "$RUST_ITERS" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: seed and rust_iters must be non-negative integers" >&2
+            exit 1
+          fi
+          cargo test
+          cargo run --release --example fuzz_runner -- --seed "$FUZZ_SEED" --iters "$RUST_ITERS"
+
+  python-parity-fuzz:
+    name: Python + Rust Parity Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Rust ABI v3 release library
+        working-directory: rust/worldflux_core
+        run: cargo build --release
+      - name: Install worldflux-cli
+        run: pip install -e ".[dev]"
+      - name: Run Python/Rust parity fuzz campaign
+        env:
+          WORLDFLUX_REQUIRE_NATIVE: '1'
+          FUZZ_SEED: ${{ github.event.inputs.seed || '20261228' }}
+          PYTHON_ITERS: ${{ github.event.inputs.python_iters || '5000' }}
+        run: |
+          if ! [[ "$FUZZ_SEED" =~ ^[0-9]+$ ]] || ! [[ "$PYTHON_ITERS" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: seed and python_iters must be non-negative integers" >&2
+            exit 1
+          fi
+          python scripts/fuzz_worldflux.py \
+            --seed "$FUZZ_SEED" \
+            --iters "$PYTHON_ITERS" \
+            --corpus-dir fuzz-crashes
+      - name: Upload crash reproducers on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-reproducers
+          path: fuzz-crashes
+          if-no-files-found: ignore

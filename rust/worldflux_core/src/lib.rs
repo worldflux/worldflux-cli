@@ -1,12 +1,14 @@
 //! Zero-dependency native core for WorldFlux CLI & future WASM frontend.
 //!
-//! ABI version 2:
+//! ABI version 3:
 //! - Release profile uses `panic = "unwind"` so `catch_unwind` is effective at C ABI boundaries.
 //! - Uniform FFI return codes:
 //!   - `0` = OK
 //!   - `1` = INVALID_ARG (null pointer, mismatched buffer length, bad dimensions, bad UTF-8 path)
 //!   - `2` = INVALID_INPUT (malformed MCAP, CRC mismatch, budget exceeded, symlink/non-regular file, IO error)
 //!   - `3` = INTERNAL_PANIC (caught Rust panic across FFI boundary)
+
+pub mod abi_v3;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -15,7 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::slice;
 
-pub const WF_ABI_VERSION: u32 = 2;
+pub const WF_ABI_VERSION: u32 = 3;
 
 const MCAP_MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
 const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
@@ -810,9 +812,14 @@ pub fn mcap_summary_file(path: &Path) -> Result<String, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
         const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        const O_NONBLOCK: i32 = 0x0004;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const O_NOFOLLOW: i32 = 0o400000;
-        opts.custom_flags(O_NOFOLLOW);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        // O_NONBLOCK prevents blocking forever if the path points to an unread FIFO (M09).
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
     let mut f = opts.open(path).map_err(|_| "Cannot open MCAP file (or symlink refused)")?;
     // fstat on the already-open file descriptor (zero TOCTOU).
@@ -1069,6 +1076,227 @@ pub unsafe extern "C" fn wf_audit_kinematics_f64(
     match res {
         Ok(Ok(())) => WF_OK,
         Ok(Err(_)) => WF_ERR_INVALID_ARG,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_sha256_bytes(ptr: *const u8, len: usize, out32: *mut u8) -> i32 {
+    if out32.is_null() || len > isize::MAX as usize || (len > 0 && ptr.is_null()) {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let data = if len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+        let digest = abi_v3::sha256_bytes(data);
+        std::ptr::copy_nonoverlapping(digest.as_ptr(), out32, 32);
+    }));
+    match res {
+        Ok(()) => WF_OK,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_crc32_bytes(ptr: *const u8, len: usize, out_crc: *mut u32) -> i32 {
+    if out_crc.is_null() || len > isize::MAX as usize || (len > 0 && ptr.is_null()) {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let data = if len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+        *out_crc = crc32_ieee(&[data]);
+    }));
+    match res {
+        Ok(()) => WF_OK,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_lerobot_kinematics_json(
+    actions_ptr: *const u8,
+    actions_byte_len: usize,
+    n_frames: usize,
+    dim: usize,
+    states_ptr: *const u8,
+    states_byte_len: usize,
+    state_dim: usize,
+    has_state_ptr: *const u8,
+    has_state_len: usize,
+    orig_idx_ptr: *const i64,
+    orig_idx_len: usize,
+    episodes_ptr: *const i64,
+    episodes_len: usize,
+    frame_idx_ptr: *const i64,
+    frame_idx_len: usize,
+    has_frame_idx_ptr: *const u8,
+    has_frame_idx_len: usize,
+    timestamps_ptr: *const f64,
+    timestamps_len: usize,
+    has_ts_ptr: *const u8,
+    has_ts_len: usize,
+    cont_idx_ptr: *const u32,
+    n_cont: usize,
+    action_unit_scale: f64,
+    lerobot_ts_scale: f64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let i64_bytes = match n_frames.checked_mul(8) {
+        Some(v) if v <= isize::MAX as usize => v,
+        _ => return WF_ERR_INVALID_ARG,
+    };
+    let cont_bytes = match n_cont.checked_mul(4) {
+        Some(v) if v <= isize::MAX as usize => v,
+        _ => return WF_ERR_INVALID_ARG,
+    };
+    let _ = i64_bytes;
+    let _ = cont_bytes;
+    if out_ptr.is_null()
+        || out_len.is_null()
+        || n_frames > isize::MAX as usize
+        || actions_byte_len > isize::MAX as usize
+        || states_byte_len > isize::MAX as usize
+        || has_state_len != n_frames
+        || orig_idx_len != n_frames
+        || episodes_len != n_frames
+        || frame_idx_len != n_frames
+        || has_frame_idx_len != n_frames
+        || timestamps_len != n_frames
+        || has_ts_len != n_frames
+        || (actions_byte_len > 0 && actions_ptr.is_null())
+        || (states_byte_len > 0 && states_ptr.is_null())
+        || (n_frames > 0
+            && (has_state_ptr.is_null()
+                || orig_idx_ptr.is_null()
+                || episodes_ptr.is_null()
+                || frame_idx_ptr.is_null()
+                || has_frame_idx_ptr.is_null()
+                || timestamps_ptr.is_null()
+                || has_ts_ptr.is_null()))
+        || (n_cont > 0 && cont_idx_ptr.is_null())
+    {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let act_exp = n_frames
+            .checked_mul(dim)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or("actions overflow")?;
+        if act_exp != actions_byte_len {
+            return Err("actions byte length mismatch");
+        }
+        if state_dim > 0 {
+            let st_exp = n_frames
+                .checked_mul(state_dim)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or("states overflow")?;
+            if st_exp != states_byte_len {
+                return Err("states byte length mismatch");
+            }
+        } else if states_byte_len != 0 {
+            return Err("unexpected non-empty states buffer");
+        }
+        let act = if actions_byte_len == 0 { &[] } else { slice::from_raw_parts(actions_ptr, actions_byte_len) };
+        let st = if states_byte_len == 0 { &[] } else { slice::from_raw_parts(states_ptr, states_byte_len) };
+        let hs = if n_frames == 0 { &[] } else { slice::from_raw_parts(has_state_ptr, has_state_len) };
+        let oi = if n_frames == 0 { &[] } else { slice::from_raw_parts(orig_idx_ptr, orig_idx_len) };
+        let ep = if n_frames == 0 { &[] } else { slice::from_raw_parts(episodes_ptr, episodes_len) };
+        let fi = if n_frames == 0 { &[] } else { slice::from_raw_parts(frame_idx_ptr, frame_idx_len) };
+        let hfi = if n_frames == 0 { &[] } else { slice::from_raw_parts(has_frame_idx_ptr, has_frame_idx_len) };
+        let ts = if n_frames == 0 { &[] } else { slice::from_raw_parts(timestamps_ptr, timestamps_len) };
+        let hts = if n_frames == 0 { &[] } else { slice::from_raw_parts(has_ts_ptr, has_ts_len) };
+        let ci = if n_cont == 0 { &[] } else { slice::from_raw_parts(cont_idx_ptr, n_cont) };
+        let json = abi_v3::lerobot_kinematics_json(
+            act, n_frames, dim, st, state_dim, hs, oi, ep, fi, hfi, ts, hts, ci,
+            action_unit_scale, lerobot_ts_scale,
+        )?;
+        write_json_out(json, out_ptr, out_len)
+    }));
+    match res {
+        Ok(Ok(())) => WF_OK,
+        Ok(Err(_)) => WF_ERR_INVALID_ARG,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_decode_cdr_joint_trajectory_json(
+    ptr: *const u8,
+    len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() || (len > 0 && ptr.is_null()) || len > isize::MAX as usize {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let data = if len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+        let json = abi_v3::decode_cdr_joint_trajectory_json(data)?;
+        write_json_out(json, out_ptr, out_len)
+    }));
+    match res {
+        Ok(Ok(())) => WF_OK,
+        Ok(Err(_)) => WF_ERR_INVALID_INPUT,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_decode_cdr_joint_state_json(
+    ptr: *const u8,
+    len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() || (len > 0 && ptr.is_null()) || len > isize::MAX as usize {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let data = if len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+        let json = abi_v3::decode_cdr_joint_state_json(data)?;
+        write_json_out(json, out_ptr, out_len)
+    }));
+    match res {
+        Ok(Ok(())) => WF_OK,
+        Ok(Err(_)) => WF_ERR_INVALID_INPUT,
+        Err(_) => WF_ERR_INTERNAL_PANIC,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wf_walk_mcap_chunk_ros2_json(
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+    channel_ids_ptr: *const u16,
+    channel_ids_len: usize,
+    schema_kinds_ptr: *const u8,
+    schema_kinds_len: usize,
+    max_messages: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let ch_bytes_ok = channel_ids_len.checked_mul(2).map_or(false, |v| v <= isize::MAX as usize);
+    if out_ptr.is_null()
+        || out_len.is_null()
+        || chunk_len > isize::MAX as usize
+        || channel_ids_len != schema_kinds_len
+        || !ch_bytes_ok
+        || schema_kinds_len > isize::MAX as usize
+        || (chunk_len > 0 && chunk_ptr.is_null())
+        || (channel_ids_len > 0 && (channel_ids_ptr.is_null() || schema_kinds_ptr.is_null()))
+    {
+        return WF_ERR_INVALID_ARG;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let chunk = if chunk_len == 0 { &[] } else { slice::from_raw_parts(chunk_ptr, chunk_len) };
+        let cids = if channel_ids_len == 0 { &[] } else { slice::from_raw_parts(channel_ids_ptr, channel_ids_len) };
+        let kinds = if schema_kinds_len == 0 { &[] } else { slice::from_raw_parts(schema_kinds_ptr, schema_kinds_len) };
+        let json = abi_v3::walk_mcap_chunk_ros2_json(chunk, cids, kinds, max_messages)?;
+        write_json_out(json, out_ptr, out_len)
+    }));
+    match res {
+        Ok(Ok(())) => WF_OK,
+        Ok(Err(_)) => WF_ERR_INVALID_INPUT,
         Err(_) => WF_ERR_INTERNAL_PANIC,
     }
 }
