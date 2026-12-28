@@ -8,6 +8,7 @@ from dataclasses import asdict
 import errno
 import hashlib
 import hmac
+import importlib.util
 import json
 import math
 import os
@@ -2183,24 +2184,90 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
         raise ValueError("--hz must be a positive, finite control rate.")
     report = inspect_onnx_file(model_path)
     hw_label, mult, vram_budget_mb = _EDGE_HARDWARE_MULTIPLIERS[hardware]
-    base_l4_ms = max(
-        0.25,
-        0.20 + (report.parameter_count / 1_000_000.0) * 0.95 + report.node_count * 0.008,
+    estimated_macs = int(getattr(report, "estimated_macs", 0) or report.parameter_count)
+    quantized_op_count = int(getattr(report, "quantized_op_count", 0) or 0)
+    dominant_dtype = str(getattr(report, "dominant_weight_dtype", "float32") or "float32")
+    macs_status = str(getattr(report, "macs_status", "COMPLETE") or "COMPLETE")
+    macs_overflow = bool(getattr(report, "macs_overflow", False))
+    unestimated_nodes = int(getattr(report, "unestimated_node_count", 0) or 0)
+    macs_by_prec: dict[str, int] = dict(getattr(report, "macs_by_precision", None) or {})
+    act_bytes = int(getattr(report, "estimated_activation_bytes", 0) or 0)
+
+    # Per-node precision-weighted compute time (H-07): a single QuantizeLinear on an FP32 CNN gives zero false speedup.
+    if macs_by_prec:
+        int8_macs = int(macs_by_prec.get("int8", 0))
+        fp16_macs = int(macs_by_prec.get("fp16", 0))
+        fp32_macs = int(macs_by_prec.get("fp32", 0))
+        covered_macs = int8_macs + fp16_macs + fp32_macs
+        if covered_macs < estimated_macs:
+            fp32_macs += estimated_macs - covered_macs
+    else:
+        int8_macs = 0
+        fp16_macs = 0
+        fp32_macs = estimated_macs
+    compute_l4_ms = (
+        (fp32_macs / 450_000_000_000.0)
+        + (fp16_macs / (450_000_000_000.0 * 1.8))
+        + (int8_macs / (450_000_000_000.0 * 2.8))
+    ) * 1000.0
+
+    dtype_low = dominant_dtype.lower()
+    if dtype_low in ("int8", "uint8", "int4", "uint4", "float8e4m3fn", "float8e4m3fnuz", "float8e5m2", "float8e5m2fnuz"):
+        bytes_per_param = 1.0
+    elif dtype_low in ("float16", "bfloat16"):
+        bytes_per_param = 2.0
+    else:
+        bytes_per_param = 4.0
+
+    fusible_ops = (
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "DynamicQuantizeLinear",
+        "Cast",
+        "Identity",
+        "Dropout",
+        "Constant",
+        "Shape",
+        "Unsqueeze",
+        "Squeeze",
+        "Reshape",
     )
-    estimated_ms = round(base_l4_ms * mult, 3)
-    budget_ms = round(1000.0 / float(hz), 3)
-    utilization_pct = round(estimated_ms * (hz / 10.0), 2)
+    fusible_count = sum(int(report.op_histogram.get(op, 0)) for op in fusible_ops)
+    effective_nodes = max(1, report.node_count - fusible_count)
+
+    weight_bytes = max(report.parameter_count * bytes_per_param, float(getattr(report, "tensor_bytes", 0) or 0))
+    bw_l4_ms = ((weight_bytes + float(act_bytes)) / 120_000_000_000.0) * 1000.0
+    launch_l4_ms = 0.20 + effective_nodes * 0.006
+    base_l4_ms = max(0.25, max(compute_l4_ms, bw_l4_ms) + launch_l4_ms)
+    raw_estimated_ms = base_l4_ms * mult
+    estimated_ms = round(raw_estimated_ms, 3)
+    raw_budget_ms = 1000.0 / float(hz)
+    budget_ms = round(raw_budget_ms, 3)
+    utilization_pct = round(raw_estimated_ms * (hz / 10.0), 2)
     if not math.isfinite(utilization_pct):
         raise ValueError("The requested rate exceeds the representable latency range.")
-    est_bytes = max(report.bytes_processed, getattr(report, "estimated_weights_bytes", report.bytes_processed))
-    estimated_vram_mb = round(est_bytes / (1024.0 * 1024.0), 3)
-    vram_within_budget = estimated_vram_mb <= vram_budget_mb
+    raw_weights_bytes = max(report.bytes_processed, getattr(report, "estimated_weights_bytes", report.bytes_processed))
+    raw_total_vram_bytes = raw_weights_bytes + act_bytes
+    vram_budget_bytes = vram_budget_mb * 1024.0 * 1024.0
+    weights_within_budget = raw_weights_bytes <= vram_budget_bytes
+    vram_within_budget = (raw_total_vram_bytes <= vram_budget_bytes) and not macs_overflow
+    estimated_vram_mb = round(raw_total_vram_bytes / (1024.0 * 1024.0), 3)
     integrity_ok = report.nan_inf_weight_count == 0 and report.numeric_coverage == "COMPLETE"
-    within_budget = (estimated_ms * hz <= 1000.0) and vram_within_budget and integrity_ok
+    macs_ok = (not macs_overflow) and (macs_status == "COMPLETE") and (unestimated_nodes == 0)
+    # Compare unrounded latency & unrounded VRAM bytes (M-10) and fail closed on overflow/incomplete MACs (H-05/H-06).
+    within_budget = (raw_estimated_ms * hz <= 1000.0) and vram_within_budget and integrity_ok and macs_ok
     return {
         "file_name": report.file_name,
         "parameter_count": report.parameter_count,
         "node_count": report.node_count,
+        "estimated_macs": estimated_macs,
+        "macs_status": macs_status,
+        "macs_overflow": macs_overflow,
+        "unestimated_node_count": unestimated_nodes,
+        "macs_by_precision": macs_by_prec,
+        "quantized_op_count": quantized_op_count,
+        "dominant_weight_dtype": dominant_dtype,
+        "estimator_model": "roofline-macs-v2",
         "hardware": hardware,
         "hardware_label": hw_label,
         "control_hz": int(hz),
@@ -2208,7 +2275,9 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
         "estimated_ms": estimated_ms,
         "utilization_pct": utilization_pct,
         "estimated_vram_mb": estimated_vram_mb,
+        "estimated_activation_bytes": act_bytes,
         "vram_budget_mb": vram_budget_mb,
+        "weights_within_budget": weights_within_budget,
         "vram_within_budget": vram_within_budget,
         "nan_inf_weight_count": report.nan_inf_weight_count,
         "tensor_issue_count": report.tensor_issue_count,
@@ -2220,7 +2289,7 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
         "integrity_ok": integrity_ok,
         "within_budget": within_budget,
         "heuristic_estimate": True,
-        "disclaimer": "Static parameter/node heuristic — not measured hardware inference latency.",
+        "disclaimer": "Static roofline MACs/bandwidth/dtype heuristic — run --measure on target hardware for measured latency.",
         "file_sha256": report.file_sha256,
     }
 
@@ -3960,7 +4029,16 @@ def _check_dataset_outputs(source: Path, coverage: dict[str, Any], *outputs: Pat
             raise ValueError("Report and clean-export destinations refer to the same file.")
 
 
+def _resolve_json_output(args: argparse.Namespace) -> bool:
+    fmt = getattr(args, "format", None)
+    flag_json = bool(getattr(args, "json", False))
+    if flag_json and fmt == "text":
+        raise ValueError("--json and --format text cannot be combined.")
+    return flag_json or fmt == "json"
+
+
 def _cmd_curate(args: argparse.Namespace) -> int:
+    use_json = _resolve_json_output(args)
     allow_nk = bool(getattr(args, "ignore_non_kinematic", False))
     follow_sym = bool(getattr(args, "follow_symlinks", False))
     all_frames, file_label, raw_sha, integrity = _load_frames_and_meta_from_path(
@@ -4037,7 +4115,7 @@ def _cmd_curate(args: argparse.Namespace) -> int:
         clean_jsonl = export_clean_curated_jsonl(all_frames, res["quarantine_episode_indices"])
         _atomic_write_text(args.export_clean, clean_jsonl, newline="\n")
 
-    if args.json:
+    if use_json:
         print(json.dumps(res, indent=2))
     else:
         cal = res["calibration_drift"]
@@ -4101,6 +4179,7 @@ def _cmd_curate(args: argparse.Namespace) -> int:
 
 
 def _cmd_runtime_audit(args: argparse.Namespace) -> int:
+    use_json = _resolve_json_output(args)
     allow_nk = bool(getattr(args, "ignore_non_kinematic", False))
     all_frames, file_label, raw_sha, integrity = _load_frames_and_meta_from_path(
         args.input, allow_non_kinematic=allow_nk, use_runtime_frames=True, capture_coverage=True
@@ -4139,7 +4218,7 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
     )
     if args.out is not None:
         _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
-    if args.json:
+    if use_json:
         print(json.dumps(res, indent=2))
     else:
         s = res["summary"]
@@ -4181,8 +4260,9 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
 def _cmd_check_input(args: argparse.Namespace) -> int:
     from .input_contract import check_mcap_input
 
+    use_json = _resolve_json_output(args)
     report = check_mcap_input(args.input, args.contract)
-    if args.json:
+    if use_json:
         print(json.dumps(report, indent=2))
     else:
         print(f"MCAP input readiness · {report['input_name']} [{report['status']}]")
@@ -4278,6 +4358,7 @@ def _resolve_chunk_timing(
 
 
 def _cmd_chunk_audit(args: argparse.Namespace) -> int:
+    use_json = _resolve_json_output(args)
     allow_nk = bool(getattr(args, "ignore_non_kinematic", False))
     allowed_root = getattr(args, "_allowed_root", None)
     all_frames, file_label, raw_sha, integrity = _load_frames_and_meta_from_path(
@@ -4335,7 +4416,7 @@ def _cmd_chunk_audit(args: argparse.Namespace) -> int:
             res["coverage"]["reasons"].append("incomplete_timing")
     if args.out is not None:
         _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
-    if args.json:
+    if use_json:
         print(json.dumps(res, indent=2))
     else:
         print(f"WorldFlux Action-Chunk & RTC Latency Audit · {file_label} [{res['severity']}]")
@@ -4364,6 +4445,7 @@ def _cmd_chunk_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_sim_check(args: argparse.Namespace) -> int:
+    use_json = _resolve_json_output(args)
     sim_cfg = _read_bounded_config(args.sim_config, "Sim config")
     _check_dataset_outputs(args.sim_config, {}, args.out)
     target_cfg = None
@@ -4376,7 +4458,7 @@ def _cmd_sim_check(args: argparse.Namespace) -> int:
     )
     if args.out is not None:
         _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")
-    if args.json:
+    if use_json:
         print(json.dumps(res, indent=2))
     else:
         print(f"WorldFlux Sim-to-Real Guard · {res['verdict']} ({res['error_count']} error(s), {res['warn_count']} warn(s))")
@@ -6329,6 +6411,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cur.add_argument("--fps-tolerance-pct", type=float, default=10.0, help="Allowed percentage mismatch between info.json fps and measured dt Hz (default: 10.0)")
     p_cur.add_argument("--max-gripper-chatter-ratio", type=float, default=0.08, help="Max rapid gripper reversal ratio per episode before quarantine (default: 0.08)")
     p_cur.add_argument("--json", action="store_true", help="Print JSON curation report to stdout")
+    p_cur.add_argument("--format", choices=("json", "text"), default=None, help="Stdout format (json or text)")
     p_cur.add_argument("--out", type=Path, default=None, help="Write JSON curation receipt to file")
     p_cur.add_argument("--export-clean", type=Path, default=None, help="Write sanitized clean .jsonl excluding quarantined episodes")
     p_cur.add_argument("--ignore-non-kinematic", action="store_true", help="Explicitly skip non-kinematic auxiliary ROS 2 topics.")
@@ -6344,6 +6427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ra.add_argument("--urdf", type=Path, default=None, help="Optional URDF/MJCF/config file for joint limit breach checks")
     p_ra.add_argument("--subsystem", type=Path, default=None, help="Optional subsystem log to diff against whole-system run (RT05)")
     p_ra.add_argument("--json", action="store_true", help="Print JSON runtime audit report to stdout")
+    p_ra.add_argument("--format", choices=("json", "text"), default=None, help="Stdout format (json or text)")
     p_ra.add_argument("--out", type=Path, default=None, help="Write JSON runtime audit receipt to file")
     p_ra.add_argument("--ignore-non-kinematic", action="store_true", help="Explicitly skip non-kinematic auxiliary ROS 2 topics.")
     p_ra.add_argument("--fail-on-issues", action="store_true", help="Exit 1 if any RT01-RT05 ERROR finding is detected")
@@ -6353,6 +6437,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_input.add_argument("input", type=Path, help="Local MCAP recording")
     p_input.add_argument("--contract", type=Path, required=True, help="Topic and timing contract JSON")
     p_input.add_argument("--json", action="store_true", help="Print the structured readiness report")
+    p_input.add_argument("--format", choices=("json", "text"), default=None, help="Stdout format (json or text)")
     p_input.set_defaults(func=_cmd_check_input)
 
     p_ca = sub.add_parser(
@@ -6367,6 +6452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ca.add_argument("--boundary-spike-ratio", type=float, default=2.5, help="Chunk-boundary jump multiplier over interior median delta (default: 2.5)")
     p_ca.add_argument("--max-stale-repeat", type=int, default=3, help="Consecutive repeated actions considered stale (default: 3)")
     p_ca.add_argument("--json", action="store_true", help="Print JSON chunk audit receipt to stdout")
+    p_ca.add_argument("--format", choices=("json", "text"), default=None, help="Stdout format (json or text)")
     p_ca.add_argument("--out", type=Path, default=None, help="Write JSON receipt to file")
     p_ca.add_argument("--ignore-non-kinematic", action="store_true", help="Explicitly skip non-kinematic auxiliary ROS topics.")
     p_ca.add_argument("--fail-on-issues", action="store_true", help="Exit 1 for findings, incomplete timing or lack of an observed boundary")
@@ -6381,6 +6467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--onnx", type=Path, default=None, help="Optional exported policy checkpoint (.onnx)")
     p_sc.add_argument("--deploy-hz", type=float, default=None, help="Optional expected deployment control rate in Hz")
     p_sc.add_argument("--json", action="store_true", help="Print JSON verification receipt to stdout")
+    p_sc.add_argument("--format", choices=("json", "text"), default=None, help="Stdout format (json or text)")
     p_sc.add_argument("--out", type=Path, default=None, help="Write JSON receipt to file")
     p_sc.add_argument("--fail-on-issues", action="store_true", help="Exit 1 if any Sim-to-Real contract error is detected")
     p_sc.set_defaults(func=_cmd_sim_check)
@@ -6419,16 +6506,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_cli_error(exc: Exception) -> str:
+def _format_cli_error(exc: Exception, *, supports_force: bool = False) -> str:
     """Render concise, actionable CLI error hints without exposing raw tracebacks by default."""
     msg = str(exc).strip() or exc.__class__.__name__
     lower = msg.lower()
     if isinstance(exc, FileNotFoundError):
         return f"wflux error: {msg}\nHint: check the file path or run `wflux quickstart --demo` to scaffold sample logs."
     if isinstance(exc, FileExistsError):
-        return f"wflux error: {msg}\nHint: pass `--force` to overwrite existing files."
-    from .mcap_parser import UnsupportedMessageEncodingError
+        if supports_force:
+            return f"wflux error: {msg}\nHint: pass `--force` to overwrite existing files."
+        return f"wflux error: {msg}\nHint: choose a different output path or remove the existing file first."
+    from .mcap_parser import MissingCodecDependencyError, UnsupportedCompressionError, UnsupportedMessageEncodingError
 
+    if isinstance(exc, MissingCodecDependencyError):
+        if "zstd" in lower:
+            return f"wflux error: {msg}\nHint: install Zstandard support via `pip install 'worldflux-cli[zstd]'` (or `[all]`)."
+        if "lz4" in lower:
+            return f"wflux error: {msg}\nHint: install LZ4 support via `pip install 'worldflux-cli[lz4]'` (or `[all]`)."
+    if isinstance(exc, UnsupportedCompressionError):
+        return f"wflux error: {msg}\nHint: re-export the MCAP using an uncompressed, zlib, zstd, or lz4 chunk codec."
     if isinstance(exc, UnsupportedMessageEncodingError):
         fmt = getattr(exc, "file_format", "").lower()
         if ".db3" in fmt or "sqlite" in fmt:
@@ -6455,11 +6551,29 @@ def _format_cli_error(exc: Exception) -> str:
             "Hint: keep the original recording, check the transfer or recorder, "
             "and re-export a complete MCAP before retrying."
         )
-    if "zstd" in lower or "zstandard" in lower:
-        return f"wflux error: {msg}\nHint: install Zstandard support via `pip install 'worldflux-cli[zstd]'` (or `[all]`)."
-    if "lz4" in lower:
-        return f"wflux error: {msg}\nHint: install LZ4 support via `pip install 'worldflux-cli[lz4]'` (or `[all]`)."
-    if "pyarrow" in lower or "parquet" in lower:
+    if "mcap" in lower and ("zip-bomb" in lower or "quota" in lower or "decompression failed" in lower or "trailing unconsumed" in lower):
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: the compressed chunk is corrupt or exceeds the decompression safety quota; inspect the recording rather than reinstalling codecs."
+        )
+    if "unsupported output extension" in lower:
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: supported sanitize output extensions are `.jsonl`, `.json`, and `.mcap`."
+        )
+    if "files found for batch audit" in lower or "no supported rollout files" in lower:
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: verify the directory contains regular supported rollout files (symlinks are skipped by default for safety)."
+        )
+    if "symlink" in lower:
+        return (
+            f"wflux error: {msg}\n"
+            "Hint: symlinks are skipped by default for safety; copy the files or pass non-symlink paths."
+        )
+    if ("pyarrow" in lower or "parquet" in lower) and (
+        "no module named" in lower or "pip install" in lower
+    ) and importlib.util.find_spec("pyarrow") is None:
         return f"wflux error: {msg}\nHint: install Parquet support via `pip install 'worldflux-cli[parquet]'` (or `[all]`)."
     if "unsupported schema" in lower or "pointcloud2" in lower:
         return (
@@ -6508,6 +6622,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         parser = build_parser()
         args = parser.parse_args(list(argv) if argv is not None else None)
         return int(args.func(args))
+    args: argparse.Namespace | None = None
     try:
         parser = build_parser()
         args = parser.parse_args(list(argv) if argv is not None else None)
@@ -6516,7 +6631,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         print("wflux aborted by user.", file=sys.stderr)
         return 130
     except (FileNotFoundError, FileExistsError, ValueError, RuntimeError, OSError) as exc:
-        print(_format_cli_error(exc), file=sys.stderr)
+        print(_format_cli_error(exc, supports_force=bool(args is not None and hasattr(args, "force"))), file=sys.stderr)
         return _resolve_error_exit_code()
 
 

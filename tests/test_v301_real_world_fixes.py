@@ -1442,9 +1442,11 @@ def test_inspect_onnx_and_budget_fail_on_nan_weights(tmp_path: Path) -> None:
 
     def _make_onnx(val: float) -> bytes:
         raw = struct.pack("<4f", val, 1.0, 2.0, 3.0)
-        tensor = _pb_varint(1, 4) + _pb_varint(2, 1) + _pb_bytes(8, b"w") + _pb_bytes(9, raw)
-        node = _pb_bytes(4, b"MatMul")
-        graph = _pb_bytes(1, node) + _pb_bytes(2, b"g") + _pb_bytes(5, tensor)
+        tensor = _pb_varint(1, 2) + _pb_varint(1, 2) + _pb_varint(2, 1) + _pb_bytes(8, b"w") + _pb_bytes(9, raw)
+        sh_x = _pb_bytes(1, _pb_varint(1, 1)) + _pb_bytes(1, _pb_varint(1, 2))
+        vi_x = _pb_bytes(1, b"x") + _pb_bytes(2, _pb_bytes(1, _pb_varint(1, 1) + _pb_bytes(2, sh_x)))
+        node = _pb_bytes(1, b"x") + _pb_bytes(1, b"w") + _pb_bytes(2, b"y") + _pb_bytes(4, b"MatMul")
+        graph = _pb_bytes(1, node) + _pb_bytes(2, b"g") + _pb_bytes(5, tensor) + _pb_bytes(11, vi_x)
         return _pb_varint(1, 8) + _pb_bytes(7, graph)
 
     good = tmp_path / "good.onnx"

@@ -635,11 +635,19 @@ def _build_synthetic_onnx(dims: tuple[int, ...]) -> bytes:
     # TensorProto: field 1 (dims), field 2 (data_type=1 float), field 8 (name)
     t_bytes = b"".join(_pb_varint(1, d) for d in dims) + _pb_varint(2, 1) + _pb_bytes(8, b"w")
     t_bytes += _pb_bytes(9, bytes(4 * math.prod(dims)))
-    # NodeProto: field 4 (op_type="MatMul")
-    n_bytes = _pb_bytes(4, b"MatMul")
-    # GraphProto: field 1 (node), field 5 (initializer), field 2 (name)
-    g_bytes = n_bytes and (_pb_bytes(1, n_bytes) + _pb_bytes(5, t_bytes) + _pb_bytes(2, b"test_graph"))
-    # ModelProto: field 1 (ir_version=8), field 7 (graph)
+    # Wire valid ValueInfo input x=[1, dims[0]] & output y=[1, dims[-1]] for strict H-06 MACs coverage
+    def _vi(name: bytes, shape: tuple[int, ...]) -> bytes:
+        sh = b"".join(_pb_bytes(1, _pb_varint(1, d)) for d in shape)
+        return _pb_bytes(1, name) + _pb_bytes(2, _pb_bytes(1, _pb_varint(1, 1) + _pb_bytes(2, sh)))
+
+    n_bytes = _pb_bytes(1, b"x") + _pb_bytes(1, b"w") + _pb_bytes(2, b"y") + _pb_bytes(4, b"MatMul")
+    g_bytes = (
+        _pb_bytes(1, n_bytes)
+        + _pb_bytes(5, t_bytes)
+        + _pb_bytes(2, b"test_graph")
+        + _pb_bytes(11, _vi(b"x", (1, dims[0])))
+        + _pb_bytes(12, _vi(b"y", (1, dims[-1])))
+    )
     return _pb_varint(1, 8) + _pb_bytes(7, g_bytes)
 
 
@@ -669,7 +677,7 @@ def test_cli_check_onnx_budget_gates_latency(tmp_path: Path, capsys) -> None:
     assert small_res["integrity_ok"] is True
 
     heavy_onnx = tmp_path / "heavy.onnx"
-    heavy_onnx.write_bytes(_build_synthetic_onnx((2048, 1024)))
+    heavy_onnx.write_bytes(_build_synthetic_onnx((8192, 4096)))
     assert main(["check-onnx-budget", str(heavy_onnx), "--hardware", "x86-cpu", "--hz", "200", "--fail-on", "over-budget"]) == 2
     heavy_res = json.loads(capsys.readouterr().out)
     assert heavy_res["within_budget"] is False
