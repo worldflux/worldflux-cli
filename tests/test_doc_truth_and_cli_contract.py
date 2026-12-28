@@ -8,10 +8,15 @@ hygiene regressions offline in <0.5s on every PR.
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import shlex
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 compatibility
+    tomllib = None  # type: ignore[assignment]
 
 import worldflux_cli
 from worldflux_cli.cli import build_parser
@@ -47,8 +52,12 @@ SHELL_BREAK_TOKENS = {"|", "||", "&&", ";", ">", ">>", "<", "2>&1", "1>&2"}
 
 
 def _read_version() -> str:
-    data = tomllib.loads((PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    return str(data["project"]["version"])
+    raw = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if tomllib is None:
+        m = re.search(r'^version\s*=\s*"([^"]+)"', raw, re.MULTILINE)
+        assert m, "version not found in pyproject.toml"
+        return m.group(1)
+    return str(tomllib.loads(raw)["project"]["version"])
 
 
 def _extract_subcommands(
@@ -301,3 +310,36 @@ def test_readme_ci_and_mcp_security_hygiene() -> None:
     assert not re.search(r"\]\(https://worldflux\.ai/[^)\s]+\):", readme), (
         "Trailing ): after worldflux.ai URL in README.md"
     )
+
+
+def test_python_310_stdlib_compatibility() -> None:
+    """Reject unguarded top-level imports of Python 3.11+ stdlib modules/symbols."""
+    py311_modules = {"tomllib", "wsgiref.types"}
+    py311_from: dict[str, set[str]] = {
+        "enum": {"StrEnum", "ReprEnum"},
+        "typing": {"Self", "NotRequired", "Required", "LiteralString", "Never"},
+        "itertools": {"batched"},
+    }
+    violations: list[str] = []
+    for sub in ("src", "tests"):
+        base = PKG_ROOT / sub
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            # Inspect top-level statements only; imports inside try/if guards are allowed.
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in py311_modules:
+                            violations.append(f"{py_file.relative_to(PKG_ROOT)}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module in py311_modules:
+                        violations.append(f"{py_file.relative_to(PKG_ROOT)}:{node.lineno}: from {node.module} import ...")
+                    banned = py311_from.get(node.module, set())
+                    for alias in node.names:
+                        if alias.name in banned:
+                            violations.append(
+                                f"{py_file.relative_to(PKG_ROOT)}:{node.lineno}: from {node.module} import {alias.name}"
+                            )
+    assert not violations, "Unguarded Python 3.11+ stdlib imports:\n  - " + "\n  - ".join(violations)
