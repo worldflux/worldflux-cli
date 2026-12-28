@@ -436,6 +436,7 @@ class ComparabilityResult:
     cautions: list[str] = field(default_factory=list)
     clocks: list[str] = field(default_factory=list)
     remediation: list[str] = field(default_factory=list)
+    coverage_grade: str = "COMPLETE"  # "COMPLETE" | "PARTIAL_COVERAGE"
 
 
 @dataclass(frozen=True)
@@ -927,6 +928,10 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             "nan_inf": 0,
             "spike_count": 0,
             "max_step_l2": 0.0,
+            "median_step_l2": 0.0,
+            "sign_reversal_rate": 0.0,
+            "bang_bang_detected": False,
+            "unit_basis": "UNSPECIFIED_SI_ASSUMED",
             "stale_runs": 0,
             "state_pairs": 0,
             "continuous_dof": 0,
@@ -1119,7 +1124,10 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             action_unit_scale=action_unit_scale,
             lerobot_ts_scale=lerobot_ts_scale,
         )
-        if native_kin is not None:
+        if native_kin is not None and all(
+            req_k in native_kin
+            for req_k in ("median_step_l2", "sign_reversal_rate", "bang_bang_detected", "unit_basis_norm_step")
+        ):
             t_comp = int(native_kin["transitions_compared"])
             if t_comp == 0:
                 return {
@@ -1127,6 +1135,14 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
                     "nan_inf": nan_inf_count,
                     "spike_count": 0,
                     "max_step_l2": 0.0,
+                    "median_step_l2": 0.0,
+                    "sign_reversal_rate": 0.0,
+                    "bang_bang_detected": False,
+                    "unit_basis": (
+                        "PHYSICAL_DEG_TO_RAD"
+                        if action_unit_scale > 1.0
+                        else "UNSPECIFIED_SI_ASSUMED"
+                    ),
                     "stale_runs": 0,
                     "state_pairs": 0,
                     "continuous_dof": len(cont_indices),
@@ -1135,11 +1151,25 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
                     "p99_arm_jerk_rad_s3": 0.0,
                     "duplicate_frame_pct": 0.0,
                 }
+            med_n = float(native_kin["median_step_l2"])
+            rev_n = float(native_kin["sign_reversal_rate"])
+            bb_n = bool(native_kin["bang_bang_detected"])
+            norm_step_n = bool(native_kin["unit_basis_norm_step"])
+            if action_unit_scale > 1.0:
+                ub_n = "PHYSICAL_DEG_TO_RAD"
+            elif max_abs_action <= 1.05 and norm_step_n:
+                ub_n = "NORMALIZED_OR_DELTA"
+            else:
+                ub_n = "UNSPECIFIED_SI_ASSUMED"
             return {
                 "present": True,
                 "nan_inf": nan_inf_count,
                 "spike_count": int(native_kin["spike_count"]),
                 "max_step_l2": float(native_kin["max_step_l2"]),
+                "median_step_l2": med_n,
+                "sign_reversal_rate": rev_n,
+                "bang_bang_detected": bb_n,
+                "unit_basis": ub_n,
                 "stale_runs": int(native_kin["stale_runs"]),
                 "state_pairs": int(native_kin["state_pairs"]),
                 "continuous_dof": len(cont_indices),
@@ -1158,6 +1188,9 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     duplicate_transitions = 0
     prev_vel: list[float] | None = None
     prev_acc: list[float] | None = None
+    prev_delta: list[float] | None = None
+    sign_reversal_count = 0
+    reversal_pairs = 0
     stale_run = 0
     max_stale_run = 0
     transitions_compared = 0
@@ -1167,12 +1200,14 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             stale_run = 0
             prev_vel = None
             prev_acc = None
+            prev_delta = None
             continue
         fi_prev, fi_cur = frame_indices[i - 1], frame_indices[i]
         if fi_prev is not None and fi_cur is not None and (fi_cur - fi_prev) != 1:
             stale_run = 0
             prev_vel = None
             prev_acc = None
+            prev_delta = None
             continue
         ts_prev, ts_cur = timestamps[i - 1], timestamps[i]
         raw_dt_sec = ((ts_cur - ts_prev) / lerobot_ts_scale) if (ts_prev is not None and ts_cur is not None) else None
@@ -1181,6 +1216,7 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             stale_run = 0
             prev_vel = None
             prev_acc = None
+            prev_delta = None
             continue
         dt = max(1e-3, raw_dt_sec) if (raw_dt_sec is not None and not non_mono_ts) else (1.0 / 30.0)
         transitions_compared += 1
@@ -1190,11 +1226,22 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         active_cont = [d for d in cont_indices if d < dim]
         if not active_cont:
             active_cont = [dim - 1]
+        cur_delta: list[float] = []
         sum_sq = 0.0
         for j in active_cont:
             diff_a = (cur_a[j] - prev_a[j]) / action_unit_scale
+            cur_delta.append(diff_a)
             sum_sq += diff_a * diff_a
         d_act = math.sqrt(sum_sq)
+        if prev_delta is not None and len(prev_delta) == len(cur_delta):
+            # Sequential accumulation matches Rust abi_v3.rs IEEE-754 order (prevents CPython 3.12 sum() sign flip).
+            dot = 0.0
+            for a_d, b_d in zip(prev_delta, cur_delta):
+                dot += a_d * b_d
+            reversal_pairs += 1
+            if dot < 0.0:
+                sign_reversal_count += 1
+        prev_delta = cur_delta
         step_deltas.append(d_act)
         step_orig_indices.append(action_orig_indices[i])
         if d_act < 1e-6:
@@ -1242,6 +1289,14 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
             "nan_inf": nan_inf_count,
             "spike_count": 0,
             "max_step_l2": 0.0,
+            "median_step_l2": 0.0,
+            "sign_reversal_rate": 0.0,
+            "bang_bang_detected": False,
+            "unit_basis": (
+                "PHYSICAL_DEG_TO_RAD"
+                if action_unit_scale > 1.0
+                else "UNSPECIFIED_SI_ASSUMED"
+            ),
             "stale_runs": 0,
             "state_pairs": 0,
             "continuous_dof": len(cont_indices),
@@ -1278,11 +1333,23 @@ def _audit_lerobot_kinematics(frames: list[dict[str, Any]]) -> dict[str, Any]:
         hi = math.ceil(pos)
         p99_jerk = s_jerk[lo] + (pos - lo) * (s_jerk[hi] - s_jerk[lo])
     dup_pct = r_half_up((duplicate_transitions / transitions_compared) * 100.0, 100.0)
+    rev_rate = (sign_reversal_count / reversal_pairs) if reversal_pairs > 0 else 0.0
+    bang_bang = med > 0.5 and rev_rate >= 0.35
+    if action_unit_scale > 1.0:
+        unit_basis = "PHYSICAL_DEG_TO_RAD"
+    elif max_abs_action <= 1.05 and (med >= 0.4 or bang_bang):
+        unit_basis = "NORMALIZED_OR_DELTA"
+    else:
+        unit_basis = "UNSPECIFIED_SI_ASSUMED"
     return {
         "present": True,
         "nan_inf": nan_inf_count,
         "spike_count": spike_count,
         "max_step_l2": r_half_up(max_step, 10000.0),
+        "median_step_l2": r_half_up(med, 10000.0),
+        "sign_reversal_rate": r_half_up(rev_rate, 10000.0),
+        "bang_bang_detected": bang_bang,
+        "unit_basis": unit_basis,
         "stale_runs": 1 if max_stale_run >= 4 else 0,
         "state_pairs": state_pairs_compared,
         "continuous_dof": len(cont_indices),
@@ -1861,18 +1928,56 @@ def _evaluate_clean_frames(
                 (jerk_breaches == 0)
                 and (lerobot_kin["nan_inf"] == 0)
                 and (lerobot_kin["spike_count"] == 0)
+                and (not lerobot_kin.get("bang_bang_detected", False))
                 and (lerobot_kin.get("dim_mismatch", 0) == 0),
             ),
             metric=(
                 (
                     f"{lerobot_kin['spike_count']} spikes (max Δ={lerobot_kin['max_step_l2']}, NaN={lerobot_kin['nan_inf']}"
                     + (f", dim_mismatch={lerobot_kin['dim_mismatch']}" if lerobot_kin.get("dim_mismatch", 0) > 0 else "")
+                    + (
+                        f", bang_bang=True (med={lerobot_kin.get('median_step_l2')}, rev={lerobot_kin.get('sign_reversal_rate')}, unit={lerobot_kin.get('unit_basis')})"
+                        if lerobot_kin.get("bang_bang_detected", False)
+                        else ""
+                    )
                     + ")"
                 )
                 if lerobot_kin["present"] and "kinematics" not in present
-                else (f"{jerk_breaches} spikes" if "kinematics" in present else "no jerk/action signal")
+                else (
+                    (
+                        f"{jerk_breaches} spikes"
+                        + (
+                            f", action_spikes={lerobot_kin['spike_count']}"
+                            if lerobot_kin.get("present") and lerobot_kin.get("spike_count", 0) > 0
+                            else ""
+                        )
+                        + (
+                            f", action_nan={lerobot_kin['nan_inf']}"
+                            if lerobot_kin.get("present") and lerobot_kin.get("nan_inf", 0) > 0
+                            else ""
+                        )
+                        + (
+                            f", action_dim_mismatch={lerobot_kin['dim_mismatch']}"
+                            if lerobot_kin.get("present") and lerobot_kin.get("dim_mismatch", 0) > 0
+                            else ""
+                        )
+                        + (
+                            f", action_bang_bang=True (med={lerobot_kin.get('median_step_l2')}, rev={lerobot_kin.get('sign_reversal_rate')})"
+                            if lerobot_kin.get("bang_bang_detected", False)
+                            else ""
+                        )
+                    )
+                    if "kinematics" in present
+                    else "no jerk/action signal"
+                )
             ),
-            detail=f"Action jerk <= {policy_limit(active_policy.max_jerk_mps3, 1)} m/s^3, accel <= 4.2 m/s^2, and zero continuous action discontinuity spikes.",
+            detail=(
+                f"High-frequency bang-bang / normalized action oscillation masked adaptive spike threshold; "
+                f"median_step_l2={lerobot_kin.get('median_step_l2')}, sign_reversal_rate={lerobot_kin.get('sign_reversal_rate')}, "
+                f"unit_basis={lerobot_kin.get('unit_basis')}."
+                if lerobot_kin.get("bang_bang_detected", False)
+                else f"Action jerk <= {policy_limit(active_policy.max_jerk_mps3, 1)} m/s^3, accel <= 4.2 m/s^2, and zero continuous action discontinuity spikes."
+            ),
         ),
         AxiomResult(
             code="P07",
@@ -1968,9 +2073,11 @@ def _evaluate_clean_frames(
         msg = f"Telemetry contained {non_finite_count} non-finite (NaN/Infinity) numeric value(s); fail-closed verdict enforced."
         if msg not in warnings_out:
             warnings_out.append(msg)
-    # Fail-Closed: empty/zero-signal telemetry, undecoded binary messages, corrupt lines, non-finite values, or truncated streams NEVER pass
+    unhandled_cnt = int(getattr(container, "unhandled_message_count", 0))
+    # Fail-Closed: empty/zero-signal telemetry, undecoded or unhandled custom messages, corrupt lines, non-finite values, or truncated streams NEVER pass
     incomplete_decode = (
         container.undecoded_message_count > 0
+        or unhandled_cnt > 0
         or container.corrupt_line_count > 0
         or non_finite_count > 0
         or any("truncated" in w.lower() for w in warnings_out)
@@ -2287,11 +2394,22 @@ def _timeline_sec_series(report: AuditReport) -> list[tuple[float, TimelineSampl
     )
 
 
-def _incomplete(report: AuditReport) -> bool:
+def _corrupt_or_truncated(report: AuditReport) -> bool:
     return bool(
-        report.corrupt_line_count or report.undecoded_message_count or report.non_finite_value_count
+        report.corrupt_line_count
+        or report.non_finite_value_count
         or any("truncated" in w.lower() or "non-finite" in w.lower() for w in report.warnings)
     )
+
+
+def _has_undecoded_only(report: AuditReport) -> bool:
+    has_unmapped = any("not mapped to safety axioms" in w.lower() for w in report.warnings)
+    return bool(report.undecoded_message_count or has_unmapped) and not _corrupt_or_truncated(report)
+
+
+def _incomplete(report: AuditReport) -> bool:
+    has_unmapped = any("not mapped to safety axioms" in w.lower() for w in report.warnings)
+    return bool(_corrupt_or_truncated(report) or report.undecoded_message_count or has_unmapped)
 
 
 def assess_comparability(
@@ -2339,8 +2457,17 @@ def assess_comparability(
         block("parent_baseline_id_mismatch", "Select the run named as the candidate's parent baseline.")
     if first.get("parent_baseline_id") and first["parent_baseline_id"] == second.get("run_id"):
         block("reversed_baseline_order", "The candidate appears to be the parent. Check the order of the two runs.")
-    if _incomplete(baseline):
+    common, sufficient, unequal = gate_overlap(
+        (a.code for a in baseline.axioms if a.status != "NOT_EVALUATED"),
+        (a.code for a in candidate.axioms if a.status != "NOT_EVALUATED"),
+    )
+    if _corrupt_or_truncated(baseline):
         block("incomplete_baseline", "Repair or replace the baseline before comparison.")
+    elif _has_undecoded_only(baseline):
+        if assume_comparable and sufficient:
+            drift("incomplete_baseline", "Decode all baseline messages before relying on a full comparison.")
+        else:
+            block("incomplete_baseline", "Repair or replace the baseline before comparison.")
     if _incomplete(candidate):
         cautions.append("incomplete_candidate")
     if (baseline.scoring_policy != candidate.scoring_policy
@@ -2357,10 +2484,6 @@ def assess_comparability(
     elif overlap < 1:
         cautions.append("partial_topic_overlap")
 
-    common, sufficient, unequal = gate_overlap(
-        (a.code for a in baseline.axioms if a.status != "NOT_EVALUATED"),
-        (a.code for a in candidate.axioms if a.status != "NOT_EVALUATED"),
-    )
     if not sufficient:
         reason = "insufficient_shared_gates" if common else "zero_overlapping_evaluated_axioms"
         block(reason, "Record common signals for at least half of the smaller evaluated gate set, with at least one gate.")
@@ -2442,12 +2565,16 @@ def assess_comparability(
     if assume_comparable and not any(reason.startswith("human_assumed") for reason in cautions):
         cautions.append("human_assumed_comparable_override")
     status = "INCOMPARABLE" if blockers else ("CONDITIONAL" if cautions else "COMPARABLE")
+    coverage_grade = (
+        "PARTIAL_COVERAGE" if (_incomplete(baseline) or _incomplete(candidate)) else "COMPLETE"
+    )
     return ComparabilityResult(
         status=status, reasons=blockers + cautions, blockers=blockers, cautions=cautions,
         topic_overlap_pct=round(overlap * 100, 2),
         duration_ratio=round(span_ratio, 3) if span_ratio else None,
         sample_rate_ratio=round(rate_ratio, 3) if rate_ratio else None,
         initial_clearance_delta_m=initial_clearance, initial_speed_delta_mps=initial_speed,
+        coverage_grade=coverage_grade,
         ci_status="INCONCLUSIVE" if blockers else status, missing_or_mismatched=missing,
         compared_window_sec=window, excluded_ranges_sec=excluded,
         assumed_comparable_by_user=assume_comparable, common_gates=common,
@@ -2852,12 +2979,22 @@ def diff_reports(
             bool(regressed)
             or bool(coverage_lost)
             or candidate.evaluated_count < baseline.evaluated_count
-            or _incomplete(candidate)
+            or _corrupt_or_truncated(candidate)
+            or candidate.undecoded_message_count > baseline.undecoded_message_count
+            or (not assume_comparable and _incomplete(candidate))
             or (baseline.passed and not candidate.passed)
             or (collision_delta is not None and collision_delta > 0)
             or (clearance_delta is not None and clearance_delta < -0.15)
         )
-        verdict = "REGRESSION_DETECTED" if regression_detected else "CLEAN"
+        if regression_detected:
+            verdict = "REGRESSION_DETECTED"
+        elif comparability.coverage_grade == "PARTIAL_COVERAGE":
+            verdict = "PARTIAL_CLEAN_INCOMPLETE_COVERAGE"
+            comparability = ComparabilityResult(
+                **{**asdict(comparability), "ci_status": "INCONCLUSIVE"}
+            )
+        else:
+            verdict = "CLEAN"
         localization = (
             localize_regression(baseline, candidate, regressed, coverage_lost)
             if regression_detected
@@ -3003,14 +3140,26 @@ def _sanitize_file(src: Path, dst: Path, strict: bool, allow_non_kinematic_topic
     )
     frames = container.clean_frames
     non_finite = container.non_finite_value_count + sum(_count_nonfinite_values(row) for row in frames)
+    unhandled_cnt = int(getattr(container, "unhandled_message_count", 0))
     truncated = any("truncated" in warning.lower() for warning in container.warnings)
-    incomplete = bool(truncated or container.undecoded_message_count or container.corrupt_line_count or non_finite)
+    incomplete = bool(
+        truncated
+        or container.undecoded_message_count
+        or unhandled_cnt
+        or container.corrupt_line_count
+        or non_finite
+    )
     warnings = [
         "Time, position, motion and numeric identifiers can identify people or locations. Review before sharing."
     ]
     if not strict:
         warnings.append("Unrecognized text, field names and receipt paths can remain. Use --strict-allowlist to omit them.")
         warnings.extend(container.warnings)
+    else:
+        if container.skipped_non_kinematic_count:
+            warnings.append(f"Excluded {container.skipped_non_kinematic_count} auxiliary non-kinematic message(s) per explicit opt-in.")
+        if unhandled_cnt:
+            warnings.append(f"{unhandled_cnt} structurally valid custom-schema message(s) were not mapped to sanitized telemetry.")
     if incomplete:
         warnings.append(
             "Incomplete input. No output was written. Any existing destination is unchanged."

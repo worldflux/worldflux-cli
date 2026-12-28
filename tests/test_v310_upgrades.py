@@ -278,12 +278,17 @@ def test_check_onnx_budget_measure_mode(tmp_path: Path, monkeypatch, capsys) -> 
     )
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     monkeypatch.setitem(sys.modules, "numpy", fake_np)
-    assert cli.run_cli(["check-onnx-budget", str(good), "--hardware", "orin-nano", "--hz", "20", "--measure", "--measure-runs", "10", "--fail-on", "over-budget", "--format", "json"]) == 0
+    # v3.7.0 fail-closed contract: unverified target hardware (orin-nano on host CPU)
+    # records live measured latency under MEASURED_HOST_ONLY and never certifies within_budget=True.
+    assert cli.run_cli(["check-onnx-budget", str(good), "--hardware", "orin-nano", "--hz", "20", "--measure", "--measure-runs", "10", "--fail-on", "over-budget", "--format", "json"]) == 2
     j_ok = json.loads(capsys.readouterr().out)
     assert j_ok["heuristic_estimate"] is False
+    assert j_ok["verdict_basis"] == "MEASURED_HOST_ONLY"
+    assert j_ok["host_context"]["hardware_matched"] is False
     assert j_ok["execution_provider"] == "CPUExecutionProvider"
     assert j_ok["measure_runs"] == 10
-    assert j_ok["measured_p95_ms"] is not None and j_ok["within_budget"] is True
+    assert j_ok["measured_p95_ms"] is not None and j_ok["within_budget"] is False
+    assert j_ok["static_estimate_ms"] == j_ok["estimated_ms"]
 
 
 def test_codex_v310_h1_through_h5_regressions() -> None:

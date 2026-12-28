@@ -35,6 +35,8 @@ from .mcap_integrity import (
     OP_SCHEMA,
     McapIntegrity,
 )
+from .protobuf_schema_decoder import decode_protobuf_with_schema, parse_protobuf_schema
+from .ros2_schema_cdr import decode_ros2_cdr_with_schema, parse_embedded_ros2_schema
 from .redaction import (
     PROHIBITED_BIOMETRIC_KEYS as PROHIBITED_BIOMETRIC_KEYS,
     TELEMETRY_ALLOWLIST_TOP_KEYS as TELEMETRY_ALLOWLIST_TOP_KEYS,
@@ -390,6 +392,7 @@ class McapChannelTiming:
     encoding: str = ""
     header_defined: bool = True
     decoded_messages: int = 0
+    structurally_decoded_messages: int = 0
 
 
 @dataclass(frozen=True)
@@ -416,6 +419,9 @@ class ParsedContainer:
     held_speed_count: int = 0
     channel_clock_regression_count: int = 0
     action_frames: list[dict[str, Any]] | None = None
+    schema_decoded_custom_count: int = 0
+    schema_decoded_topics: list[str] = field(default_factory=list)
+    unhandled_message_count: int = 0
 
 
 def _read_prefixed_string(buf: bytes | memoryview, off: int) -> tuple[str, int]:
@@ -1991,6 +1997,7 @@ def _ingest_ros2_message(
     evaluated_topics_set: set[str] | None,
     seq: int | None = None,
     runtime_raw_frames: list[dict[str, Any]] | None = None,
+    schema_id: int | None = None,
 ) -> None:
     """Decode and ingest one ROS 2 message from MCAP or SQLite3 .db3 into raw frames."""
     def _record_skipped_nk() -> None:
@@ -1999,6 +2006,92 @@ def _ingest_ros2_message(
         if isinstance(nk_map, dict):
             lbl = f"{topic or f'channel_{channel_id}'} ({schema_name or msg_encoding or 'binary'})"
             nk_map[lbl] = int(nk_map.get(lbl, 0)) + 1
+
+    def _try_embedded_schema_decode() -> bool:
+        """Attempt zero-dependency decoding using an OP_SCHEMA blob (fail-closed)."""
+        if schema_id is None:
+            return False
+        blobs = state.get("_schema_blobs")
+        if not isinstance(blobs, dict) or schema_id not in blobs:
+            return False
+        sname, senc, sdata = blobs[schema_id]
+        senc_low = senc.strip().lower()
+        can_decode_ros2 = msg_encoding == "cdr" and senc_low in ("ros2msg", "ros2idl")
+        can_decode_pb = msg_encoding == "protobuf" and senc_low == "protobuf"
+        if not (can_decode_ros2 or can_decode_pb):
+            return False
+        cache = state.setdefault("_parsed_schemas", {})
+        if schema_id not in cache:
+            if can_decode_ros2:
+                cache[schema_id] = ("ros2", parse_embedded_ros2_schema(sname, senc_low, sdata))
+            else:
+                cache[schema_id] = ("pb", parse_protobuf_schema(sname, sdata))
+        kind, parsed_schema = cache[schema_id]
+        if parsed_schema is None:
+            return False
+        try:
+            res = (
+                decode_ros2_cdr_with_schema(parsed_schema, msg_bytes, log_time_ns, topic=topic)
+                if kind == "ros2"
+                else decode_protobuf_with_schema(parsed_schema, msg_bytes, log_time_ns, topic=topic)
+            )
+        except Exception:
+            return False
+        if res is None:
+            return False
+        frame, nf_cnt, pii_cnt = res
+        _record_channel_clock()
+        if pii_cnt:
+            state["schema_pii_stripped"] = int(state.get("schema_pii_stripped", 0)) + int(pii_cnt)
+        state["schema_decoded_custom"] = int(state.get("schema_decoded_custom", 0)) + 1
+        sd_map = state.setdefault("schema_decoded_counts", {})
+        if isinstance(sd_map, dict):
+            lbl = f"{topic or f'channel_{channel_id}'} ({sname or msg_encoding or 'binary'})"
+            sd_map[lbl] = int(sd_map.get(lbl, 0)) + 1
+        has_kinematics = ("action" in frame) or isinstance(frame.get("navigation"), dict)
+        if has_kinematics:
+            # Avoid double-counting NaN/Inf values that stay in `frame` and are
+            # scanned by `strip_biometrics` / `pre_nf - post_nf` during frame cleaning.
+            kept_nf = 0
+            if isinstance(frame.get("action"), list):
+                kept_nf += _count_nonfinite_tokens(frame["action"])
+            if isinstance(frame.get("navigation"), dict):
+                kept_nf += _count_nonfinite_tokens(frame["navigation"])
+            extra_nf = max(0, int(nf_cnt) - kept_nf)
+            if extra_nf:
+                state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + extra_nf
+            if len(frames) >= max_premerge:
+                state["truncated_frames"] = True
+                return True
+            if "action" in frame:
+                act_list = state.setdefault("ros_action_indices", [])
+                if isinstance(act_list, list):
+                    act_list.append(len(frames))
+            ros2_indices.add(len(frames))
+            frames.append(frame)
+            if runtime_raw_frames is not None and len(runtime_raw_frames) < max_premerge:
+                rt_copy = dict(frame)
+                rt_copy.setdefault("topic", topic or f"channel_{channel_id}")
+                if log_time_ns >= 0:
+                    rt_copy.setdefault("log_time", round(log_time_ns / 1e9, 6))
+                if seq is not None:
+                    rt_copy.setdefault("seq", seq)
+                runtime_raw_frames.append(rt_copy)
+            if evaluated_topics_set is not None:
+                evaluated_topics_set.add(topic or f"channel_{channel_id}")
+        else:
+            if nf_cnt:
+                state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + int(nf_cnt)
+            norm_s = sname.strip().lower()
+            if allow_non_kinematic_topics and norm_s in NON_KINEMATIC_ROS2_SCHEMAS:
+                _record_skipped_nk()
+            else:
+                state["unhandled_custom"] = int(state.get("unhandled_custom", 0)) + 1
+                uh_map = state.setdefault("unhandled_custom_counts", {})
+                if isinstance(uh_map, dict):
+                    lbl = f"{topic or f'channel_{channel_id}'} ({sname or msg_encoding or 'binary'})"
+                    uh_map[lbl] = int(uh_map.get(lbl, 0)) + 1
+        return True
 
     norm_schema_raw = schema_name.strip().lower()
     is_json_std_string = (
@@ -2074,6 +2167,8 @@ def _ingest_ros2_message(
         if allow_non_kinematic_topics and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
             state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
             return
+        if _try_embedded_schema_decode():
+            return
         state["undecoded"] += 1
         if undecoded_counts is not None:
             label = f"{topic or f'channel_{channel_id}'} ({schema_name or msg_encoding or 'binary'})"
@@ -2148,6 +2243,8 @@ def _ingest_ros2_message(
 
     if allow_non_kinematic_topics and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
         state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
+        return
+    if _try_embedded_schema_decode():
         return
     state["undecoded"] += 1
     if undecoded_counts is not None:
@@ -2678,8 +2775,16 @@ def _walk_mcap_records(
                 raise ValueError("Truncated MCAP Schema record.")
             (schema_id,) = struct.unpack_from("<H", payload, 0)
             schema_name, pos = _read_prefixed_string(payload, 2)
-            encoding, _ = _read_prefixed_string(payload, pos)
+            encoding, pos = _read_prefixed_string(payload, pos)
             schemas[schema_id] = (schema_name, encoding)
+            if pos + 4 <= len(payload):
+                try:
+                    schema_data, _ = _read_prefixed_bytes(payload, pos)
+                    blobs = state.setdefault("_schema_blobs", {})
+                    if isinstance(blobs, dict):
+                        blobs[schema_id] = (schema_name, encoding, schema_data)
+                except ValueError:
+                    pass
             continue
 
         if opcode == OP_CHANNEL:
@@ -2727,6 +2832,7 @@ def _walk_mcap_records(
                     timing.sequence.append(msg_seq)
                     state["mcap_timing_message_count"] = captured + 1
             previous_frames = len(frames) if timing is not None else 0
+            previous_schema_decoded = int(state.get("schema_decoded_custom", 0)) if timing is not None else 0
             _ingest_ros2_message(
                 topic=topic,
                 channel_id=channel_id,
@@ -2742,16 +2848,19 @@ def _walk_mcap_records(
                 evaluated_topics_set=evaluated_topics_set,
                 seq=msg_seq,
                 runtime_raw_frames=runtime_raw_frames,
+                schema_id=schema_id,
             )
-            if timing is not None and len(frames) > previous_frames:
-                if not timing_only or state.get("decoded", 0) < MAX_MCAP_TIMING_MESSAGES:
+            if timing is not None:
+                if len(frames) > previous_frames:
                     timing.decoded_messages += 1
-                if timing_only:
-                    # Readiness only needs clocks and decode counts. Keeping all
-                    # decoded dictionaries would dwarf the timestamp arrays.
-                    state["decoded"] = state.get("decoded", 0) + 1
-                    frames.clear()
-                    ros2_indices.clear()
+                    if timing_only:
+                        # Readiness only needs clocks and decode counts. Keeping all
+                        # decoded dictionaries would dwarf the timestamp arrays.
+                        state["decoded"] = state.get("decoded", 0) + 1
+                        frames.clear()
+                        ros2_indices.clear()
+                if int(state.get("schema_decoded_custom", 0)) > previous_schema_decoded:
+                    timing.structurally_decoded_messages += 1
             continue
 
         if opcode == OP_CHUNK:
@@ -2932,6 +3041,7 @@ def _merge_simultaneous_ros2_frames(
     frames: list[dict[str, Any]], ros2_indices: set[int], *, hold_kinematics: bool = True,
     held: dict[str, int] | None = None,
     action_indices: set[int] | None = None,
+    dropped_nf_out: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Group complementary ROS 2 topics at exact `timestamp_ns`, then apply strictly causal 100 ms ZOH.
 
@@ -2943,6 +3053,8 @@ def _merge_simultaneous_ros2_frames(
     """
     if not frames or not ros2_indices:
         return frames
+
+    pre_merge_nf = sum(_count_nonfinite_tokens(fr) for idx, fr in enumerate(frames) if idx in ros2_indices)
 
     exact_groups: dict[int, dict[str, Any]] = {}
     pose_states: dict[int, dict[str, Any]] = {}
@@ -3072,6 +3184,10 @@ def _merge_simultaneous_ros2_frames(
         return (int(round(float(tval) * 1_000_000_000)), pos)
 
     combined = [f for _, f in sorted(enumerate(exact_frames + extra_action_frames), key=_sort_key)]
+    if dropped_nf_out is not None and pre_merge_nf > 0:
+        post_merge_nf = sum(_count_nonfinite_tokens(fr) for fr in combined)
+        if pre_merge_nf > post_merge_nf:
+            dropped_nf_out[0] += pre_merge_nf - post_merge_nf
     combined.extend(passthrough)
     return combined
 
@@ -3652,13 +3768,17 @@ def parse_container_bytes(
         if integrity.legacy:
             warnings.append("Legacy WorldFlux MCAP trailer. Use the indexed example for external readers.")
         _snapshot_actions()
+        _dnf_merge = [0]
         raw_frames = _merge_simultaneous_ros2_frames(
             raw_frames,
             ros2_indices,
             hold_kinematics=hold_kinematics,
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
+            dropped_nf_out=_dnf_merge,
         )
+        if _dnf_merge[0]:
+            state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + _dnf_merge[0]
         if runtime_raw_frames is not None:
             runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 8 and raw_bytes[:4] == PARQUET_MAGIC:
@@ -3681,13 +3801,17 @@ def parse_container_bytes(
             runtime_raw_frames=runtime_raw_frames,
         )
         _snapshot_actions()
+        _dnf_merge = [0]
         raw_frames = _merge_simultaneous_ros2_frames(
             raw_frames,
             ros2_indices,
             hold_kinematics=hold_kinematics,
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
+            dropped_nf_out=_dnf_merge,
         )
+        if _dnf_merge[0]:
+            state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + _dnf_merge[0]
         if runtime_raw_frames is not None:
             runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     elif len(raw_bytes) >= 13 and raw_bytes[:13] == ROSBAG1_MAGIC:
@@ -3706,13 +3830,17 @@ def parse_container_bytes(
             runtime_raw_frames=runtime_raw_frames,
         )
         _snapshot_actions()
+        _dnf_merge = [0]
         raw_frames = _merge_simultaneous_ros2_frames(
             raw_frames,
             ros2_indices,
             hold_kinematics=hold_kinematics,
             held=held,
             action_indices=set(state.get("ros_action_indices") or []),
+            dropped_nf_out=_dnf_merge,
         )
+        if _dnf_merge[0]:
+            state["dropped_nonfinite"] = int(state.get("dropped_nonfinite", 0)) + _dnf_merge[0]
         if runtime_raw_frames is not None:
             runtime_frames_out = _coalesce_runtime_frames(runtime_raw_frames, warnings if capture_mcap_timing else None)
     else:
@@ -3764,6 +3892,23 @@ def parse_container_bytes(
                     if state["corrupt_lines"] <= 5:
                         warnings.append(f"Malformed JSON on line {lineno}.")
 
+    schema_decoded_map = state.get("schema_decoded_counts")
+    schema_decoded_topics = (
+        [f"{k} x{schema_decoded_map[k]}" for k in sorted(schema_decoded_map)]
+        if isinstance(schema_decoded_map, dict)
+        else []
+    )
+    schema_decoded_custom_count = int(state.get("schema_decoded_custom", 0))
+    unhandled_message_count = int(state.get("unhandled_custom", 0))
+    if schema_decoded_custom_count > 0:
+        sd_preview = f" Topics: {', '.join(schema_decoded_topics[:5])}." if schema_decoded_topics else ""
+        warnings.append(
+            f"Validated {schema_decoded_custom_count} custom-schema message(s) via embedded schema definitions.{sd_preview}"
+        )
+    if unhandled_message_count > 0:
+        warnings.append(
+            f"{unhandled_message_count} structurally valid custom-schema message(s) were not mapped to safety axioms."
+        )
     undecoded_topics = [f"{k} x{undecoded_counts[k]}" for k in sorted(undecoded_counts)]
     if state["undecoded"] > 0:
         topic_preview = f" Topics: {', '.join(undecoded_topics[:5])}." if undecoded_topics else ""
@@ -3819,7 +3964,9 @@ def parse_container_bytes(
         warnings.append(f"Input frames truncated after {MAX_FRAMES} frames.")
 
     found_keys: set[str] = set()
-    stripped_count = 0
+    stripped_count = int(state.get("schema_pii_stripped", 0))
+    if stripped_count > 0:
+        found_keys.add("embedded_schema_pii")
     stripped_nonfinite_count = int(state.get("dropped_nonfinite", 0))
     clean_frames: list[dict[str, Any]] = []
     _jn_scrub_cache: dict[tuple[str, ...], tuple[list[str], int, tuple[str, ...], bool]] = {}
@@ -3981,4 +4128,7 @@ def parse_container_bytes(
         held_speed_count=held["speed"],
         channel_clock_regression_count=int(state.get("channel_clock_regressions", 0)),
         action_frames=action_frames_out,
+        schema_decoded_custom_count=schema_decoded_custom_count,
+        schema_decoded_topics=schema_decoded_topics,
+        unhandled_message_count=unhandled_message_count,
     )

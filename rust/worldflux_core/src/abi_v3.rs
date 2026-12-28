@@ -265,10 +265,9 @@ pub fn lerobot_kinematics_json(
         }
     }
 
+    const EMPTY_KIN_JSON: &str = "{\"transitions_compared\":0,\"state_pairs\":0,\"spike_count\":0,\"max_step_l2\":0.0,\"median_step_l2\":0.0,\"unit_basis_norm_step\":false,\"sign_reversal_rate\":0.0,\"bang_bang_detected\":false,\"stale_runs\":0,\"p99_arm_jerk_rad_s3\":0.0,\"duplicate_frame_pct\":0.0,\"flagged_steps\":[],\"step_series\":[]}";
     if n_frames <= 1 || dim == 0 {
-        return Ok(
-            "{\"transitions_compared\":0,\"state_pairs\":0,\"spike_count\":0,\"max_step_l2\":0.0,\"stale_runs\":0,\"p99_arm_jerk_rad_s3\":0.0,\"duplicate_frame_pct\":0.0,\"flagged_steps\":[],\"step_series\":[]}".to_string(),
-        );
+        return Ok(EMPTY_KIN_JSON.to_string());
     }
 
     let n_cont = cont_idx.len();
@@ -282,8 +281,13 @@ pub fn lerobot_kinematics_json(
     let mut cur_vel: Vec<f64> = Vec::with_capacity(n_cont);
     let mut prev_acc: Vec<f64> = Vec::with_capacity(n_cont);
     let mut cur_acc: Vec<f64> = Vec::with_capacity(n_cont);
+    let mut prev_delta: Vec<f64> = Vec::with_capacity(n_cont);
+    let mut cur_delta: Vec<f64> = Vec::with_capacity(n_cont);
     let mut has_prev_vel = false;
     let mut has_prev_acc = false;
+    let mut has_prev_delta = false;
+    let mut sign_reversal_count: u64 = 0;
+    let mut reversal_pairs: u64 = 0;
 
     let mut stale_run: u64 = 0;
     let mut max_stale_run: u64 = 0;
@@ -295,6 +299,7 @@ pub fn lerobot_kinematics_json(
             stale_run = 0;
             has_prev_vel = false;
             has_prev_acc = false;
+            has_prev_delta = false;
             continue;
         }
         if has_frame_idx[i - 1] != 0
@@ -304,6 +309,7 @@ pub fn lerobot_kinematics_json(
             stale_run = 0;
             has_prev_vel = false;
             has_prev_acc = false;
+            has_prev_delta = false;
             continue;
         }
         let has_both_ts = has_ts[i - 1] != 0 && has_ts[i] != 0;
@@ -317,6 +323,7 @@ pub fn lerobot_kinematics_json(
             stale_run = 0;
             has_prev_vel = false;
             has_prev_acc = false;
+            has_prev_delta = false;
             continue;
         }
         let dt = if has_both_ts && !non_mono_ts {
@@ -329,13 +336,27 @@ pub fn lerobot_kinematics_json(
         let prev_base = (i - 1) * dim;
         let cur_base = i * dim;
         let mut sum_sq = 0.0f64;
+        cur_delta.clear();
         for &j_u32 in cont_idx {
             let j = j_u32 as usize;
             let diff_a = (read_f64_le(actions_bytes, cur_base + j) - read_f64_le(actions_bytes, prev_base + j))
                 / action_unit_scale;
+            cur_delta.push(diff_a);
             sum_sq += diff_a * diff_a;
         }
         let d_act = sum_sq.sqrt();
+        if has_prev_delta && prev_delta.len() == cur_delta.len() {
+            let mut dot = 0.0f64;
+            for k in 0..cur_delta.len() {
+                dot += prev_delta[k] * cur_delta[k];
+            }
+            reversal_pairs += 1;
+            if dot < 0.0 {
+                sign_reversal_count += 1;
+            }
+        }
+        std::mem::swap(&mut prev_delta, &mut cur_delta);
+        has_prev_delta = true;
         step_deltas.push(d_act);
         step_orig_indices.push(orig_idx[i]);
         if d_act < 1e-6 {
@@ -401,9 +422,7 @@ pub fn lerobot_kinematics_json(
     }
 
     if transitions_compared == 0 {
-        return Ok(
-            "{\"transitions_compared\":0,\"state_pairs\":0,\"spike_count\":0,\"max_step_l2\":0.0,\"stale_runs\":0,\"p99_arm_jerk_rad_s3\":0.0,\"duplicate_frame_pct\":0.0,\"flagged_steps\":[],\"step_series\":[]}".to_string(),
-        );
+        return Ok(EMPTY_KIN_JSON.to_string());
     }
 
     let med = if step_deltas.len() >= 5 {
@@ -449,18 +468,37 @@ pub fn lerobot_kinematics_json(
 
     let dup_pct = r_half_up(((duplicate_transitions as f64) / (transitions_compared as f64)) * 100.0, 100.0);
     let max_step_r = r_half_up(max_step, 10000.0);
+    let med_step_r = r_half_up(med, 10000.0);
+    let rev_rate = if reversal_pairs > 0 {
+        (sign_reversal_count as f64) / (reversal_pairs as f64)
+    } else {
+        0.0
+    };
+    let rev_rate_r = r_half_up(rev_rate, 10000.0);
+    let bang_bang = med > 0.5 && rev_rate >= 0.35;
     let p99_r = r_half_up(p99_jerk, 10.0);
     let stale_runs: u64 = if max_stale_run >= 4 { 1 } else { 0 };
 
     use std::fmt::Write;
-    let mut out = String::with_capacity(256 + step_deltas.len() * 44);
+    let mut out = String::with_capacity(320 + step_deltas.len() * 44);
     let _ = write!(
         out,
         "{{\"transitions_compared\":{},\"state_pairs\":{},\"spike_count\":{},\"max_step_l2\":",
         transitions_compared, state_pairs_compared, spike_count
     );
     json_push_f64(&mut out, max_step_r);
-    let _ = write!(out, ",\"stale_runs\":{},\"p99_arm_jerk_rad_s3\":", stale_runs);
+    out.push_str(",\"median_step_l2\":");
+    json_push_f64(&mut out, med_step_r);
+    out.push_str(",\"unit_basis_norm_step\":");
+    out.push_str(if med >= 0.4 || bang_bang { "true" } else { "false" });
+    out.push_str(",\"sign_reversal_rate\":");
+    json_push_f64(&mut out, rev_rate_r);
+    let _ = write!(
+        out,
+        ",\"bang_bang_detected\":{},\"stale_runs\":{},\"p99_arm_jerk_rad_s3\":",
+        if bang_bang { "true" } else { "false" },
+        stale_runs
+    );
     json_push_f64(&mut out, p99_r);
     out.push_str(",\"duplicate_frame_pct\":");
     json_push_f64(&mut out, dup_pct);

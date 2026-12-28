@@ -450,6 +450,8 @@ def render_diff_terminal_report(diff: ReportDiff) -> str:
         status = "INCOMPARABLE (CI: INCONCLUSIVE)"
     elif diff.regression_detected:
         status = "REGRESSION DETECTED"
+    elif verdict == "PARTIAL_CLEAN_INCOMPLETE_COVERAGE":
+        status = "PARTIAL / INCOMPLETE COVERAGE (CI: INCONCLUSIVE)"
     else:
         status = "CLEAN / IMPROVED"
     cov_lost = getattr(diff, "coverage_lost_axioms", ())
@@ -507,6 +509,9 @@ def render_diff_html_report(diff: ReportDiff) -> str:
     elif diff.regression_detected:
         badge_bg = "#991b1b"
         badge_text = "REGRESSION DETECTED"
+    elif verdict == "PARTIAL_CLEAN_INCOMPLETE_COVERAGE":
+        badge_bg = "#b45309"
+        badge_text = "PARTIAL / INCOMPLETE COVERAGE (INCONCLUSIVE)"
     else:
         badge_bg = "#14532d" if diff.candidate.passed else "#92400e"
         badge_text = "NO REGRESSION" if diff.candidate.passed else "NO REGRESSION · CANDIDATE FAILED"

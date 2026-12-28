@@ -742,11 +742,20 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
     if _github_output_requested(args):
         comp_status = diff.comparability.status if diff.comparability is not None else "COMPARABLE"
-        ci_status = diff.comparability.ci_status if diff.comparability is not None else comp_status
+        is_partial_clean = diff.verdict == "PARTIAL_CLEAN_INCOMPLETE_COVERAGE"
+        ci_status = (
+            "INCONCLUSIVE"
+            if (diff.verdict == "INCOMPARABLE" or is_partial_clean)
+            else (diff.comparability.ci_status if diff.comparability is not None else comp_status)
+        )
         verdict_txt = (
             "INCONCLUSIVE (INCOMPARABLE)"
             if diff.verdict == "INCOMPARABLE"
-            else ("REGRESSION DETECTED" if diff.regression_detected else "CLEAN / IMPROVED")
+            else (
+                "REGRESSION DETECTED"
+                if diff.regression_detected
+                else ("PARTIAL / INCOMPLETE COVERAGE (INCONCLUSIVE)" if is_partial_clean else "CLEAN / IMPROVED")
+            )
         )
         summary_lines = [
             f"## WorldFlux PR Safety Diff (`{_md_inline(diff.baseline.file_name)}` -> `{_md_inline(diff.candidate.file_name)}`)",
@@ -769,7 +778,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         _write_github_env(
             diff_md,
             {
-                "passed": "false" if (diff.regression_detected or diff.verdict == "INCOMPARABLE") else "true",
+                "passed": "false" if (diff.regression_detected or diff.verdict != "CLEAN") else "true",
                 "verdict": diff.verdict,
                 "ci_status": "REGRESSION_DETECTED" if diff.regression_detected else ci_status,
                 "comparability_status": comp_status,
@@ -786,7 +795,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         )
 
     if args.fail_on == "regression-or-incomparable":
-        if diff.verdict == "INCOMPARABLE":
+        if diff.verdict in ("INCOMPARABLE", "PARTIAL_CLEAN_INCOMPLETE_COVERAGE"):
             return 3
         if diff.regression_detected:
             return 2
@@ -2178,10 +2187,13 @@ def _cmd_summary_md(args: argparse.Namespace) -> int:
     return 0
 
 
-def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str, object]:
+def _estimate_onnx_latency(
+    model_path: Path, hardware: str, hz: int, *, report: object | None = None
+) -> dict[str, object]:
     if hz <= 0 or hz.bit_length() > 1023:
         raise ValueError("--hz must be a positive, finite control rate.")
-    report = inspect_onnx_file(model_path)
+    if report is None:
+        report = inspect_onnx_file(model_path)
     hw_label, mult, vram_budget_mb = _EDGE_HARDWARE_MULTIPLIERS[hardware]
     estimated_macs = int(getattr(report, "estimated_macs", 0) or report.parameter_count)
     quantized_op_count = int(getattr(report, "quantized_op_count", 0) or 0)
@@ -2191,6 +2203,8 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
     unestimated_nodes = int(getattr(report, "unestimated_node_count", 0) or 0)
     macs_by_prec: dict[str, int] = dict(getattr(report, "macs_by_precision", None) or {})
     act_bytes = int(getattr(report, "estimated_activation_bytes", 0) or 0)
+    act_traffic_bytes = int(getattr(report, "total_activation_traffic_bytes", 0) or 0)
+    inits_in_inputs = int(getattr(report, "initializers_in_graph_inputs_count", 0) or 0)
 
     # Per-node precision-weighted compute time (H-07): a single QuantizeLinear on an FP32 CNN gives zero false speedup.
     if macs_by_prec:
@@ -2235,9 +2249,11 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
     effective_nodes = max(1, report.node_count - fusible_count)
 
     weight_bytes = max(report.parameter_count * bytes_per_param, float(getattr(report, "tensor_bytes", 0) or 0))
-    bw_l4_ms = ((weight_bytes + float(act_bytes)) / 120_000_000_000.0) * 1000.0
+    effective_act_traffic = float(max(act_bytes, act_traffic_bytes))
+    bw_l4_ms = ((weight_bytes + effective_act_traffic) / 120_000_000_000.0) * 1000.0
     launch_l4_ms = 0.20 + effective_nodes * 0.006
-    base_l4_ms = max(0.25, max(compute_l4_ms, bw_l4_ms) + launch_l4_ms)
+    opt_penalty_mult = 1.15 if inits_in_inputs > 0 else 1.0
+    base_l4_ms = max(0.25, max(compute_l4_ms, bw_l4_ms) + launch_l4_ms) * opt_penalty_mult
     raw_estimated_ms = base_l4_ms * mult
     estimated_ms = round(raw_estimated_ms, 3)
     raw_budget_ms = 1000.0 / float(hz)
@@ -2251,7 +2267,11 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
     weights_within_budget = raw_weights_bytes <= vram_budget_bytes
     vram_within_budget = (raw_total_vram_bytes <= vram_budget_bytes) and not macs_overflow
     estimated_vram_mb = round(raw_total_vram_bytes / (1024.0 * 1024.0), 3)
-    integrity_ok = report.nan_inf_weight_count == 0 and report.numeric_coverage == "COMPLETE"
+    integrity_ok = (
+        report.nan_inf_weight_count == 0
+        and report.numeric_coverage == "COMPLETE"
+        and not bool(report.has_external_data)
+    )
     macs_ok = (not macs_overflow) and (macs_status == "COMPLETE") and (unestimated_nodes == 0)
     # Compare unrounded latency & unrounded VRAM bytes (M-10) and fail closed on overflow/incomplete MACs (H-05/H-06).
     within_budget = (raw_estimated_ms * hz <= 1000.0) and vram_within_budget and integrity_ok and macs_ok
@@ -2266,12 +2286,17 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
         "macs_by_precision": macs_by_prec,
         "quantized_op_count": quantized_op_count,
         "dominant_weight_dtype": dominant_dtype,
-        "estimator_model": "roofline-macs-v2",
+        "estimator_model": "roofline-macs-v3",
         "hardware": hardware,
         "hardware_label": hw_label,
         "control_hz": int(hz),
         "budget_ms": budget_ms,
+        "static_estimate_ms": estimated_ms,
         "estimated_ms": estimated_ms,
+        "effective_ms": estimated_ms,
+        "verdict_basis": "STATIC_HEURISTIC_ONLY",
+        "initializers_in_graph_inputs_count": inits_in_inputs,
+        "total_activation_traffic_bytes": act_traffic_bytes,
         "utilization_pct": utilization_pct,
         "estimated_vram_mb": estimated_vram_mb,
         "estimated_activation_bytes": act_bytes,
@@ -2287,10 +2312,63 @@ def _estimate_onnx_latency(model_path: Path, hardware: str, hz: int) -> dict[str
         "external_data_missing": report.external_data_missing,
         "integrity_ok": integrity_ok,
         "within_budget": within_budget,
+        "budget_status": "WITHIN_BUDGET" if within_budget else "OVER_BUDGET",
         "heuristic_estimate": True,
         "disclaimer": "Static roofline MACs/bandwidth/dtype heuristic — run --measure on target hardware for measured latency.",
         "file_sha256": report.file_sha256,
     }
+
+
+_MAX_ONNX_MEASURE_DIMS = 16
+_MAX_ONNX_MEASURE_INPUT_ELEMS = 64 * 1024 * 1024
+_MAX_ONNX_MEASURE_INPUT_BYTES = 256 * 1024 * 1024
+_MAX_ONNX_MEASURE_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_ONNX_MEASURE_SECONDS = 30.0
+
+
+def _match_target_hardware(hardware: str, arch: str, system: str, provider: str) -> bool:
+    """Return True only when the local host & ORT provider positively match target_hardware."""
+    arch_l = arch.strip().lower()
+    sys_l = system.strip().lower()
+    prov_l = provider.strip().lower()
+    if hardware == "x86-cpu":
+        # Must positively confirm 8 PHYSICAL cores + AVX-512 CPU matching _EDGE_HARDWARE_MULTIPLIERS label.
+        if sys_l != "linux" or arch_l not in ("x86_64", "amd64") or prov_l != "cpuexecutionprovider":
+            return False
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            return False
+        if not any(line.startswith("flags") and "avx512f" in line.split() for line in cpuinfo.splitlines()):
+            return False
+        phys_cores: set[tuple[str, str]] = set()
+        for block in cpuinfo.split("\n\n"):
+            phys_id: str | None = None
+            core_id: str | None = None
+            for line in block.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                ks = k.strip()
+                if ks == "physical id":
+                    phys_id = v.strip()
+                elif ks == "core id":
+                    core_id = v.strip()
+            if phys_id is not None and core_id is not None:
+                phys_cores.add((phys_id, core_id))
+        return len(phys_cores) == 8
+    if hardware in ("orin-nano", "orin-agx") and sys_l == "linux" and arch_l in ("aarch64", "arm64"):
+        if "cuda" not in prov_l and "tensorrt" not in prov_l:
+            return False
+        dt_path = Path("/proc/device-tree/model")
+        try:
+            model_txt = dt_path.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            return False
+        if hardware == "orin-nano":
+            return ("orin nano" in model_txt) or ("nano orin" in model_txt)
+        return ("orin agx" in model_txt) or ("agx orin" in model_txt)
+    return False
 
 
 def _measure_onnx_latency(
@@ -2301,6 +2379,7 @@ def _measure_onnx_latency(
     runs: int,
 ) -> dict[str, object]:
     """Measure live local ONNX Runtime inference latency (p50/p95/mean) with fail-closed integrity checks."""
+    import platform
     import time
 
     if hz <= 0 or hz.bit_length() > 1023:
@@ -2308,12 +2387,38 @@ def _measure_onnx_latency(
     if runs < 1 or runs > 200:
         raise ValueError("--measure-runs must be between 1 and 200.")
 
+    static_payload = _estimate_onnx_latency(model_path, hardware, hz, report=report)
+    static_estimate_ms = float(static_payload["static_estimate_ms"])
+    static_vram_ok = bool(static_payload.get("vram_within_budget", True))
+    static_macs_ok = (
+        not bool(static_payload.get("macs_overflow", False))
+        and str(static_payload.get("macs_status", "COMPLETE")) == "COMPLETE"
+        and int(static_payload.get("unestimated_node_count", 0) or 0) == 0
+    )
+    loadavg_1m = None
+    try:
+        loadavg_1m = round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        loadavg_1m = None
+    # Only report hardware_matched=True when exact target hardware identity is positively verified.
+    hardware_matched = False
+    host_context = {
+        "arch": platform.machine(),
+        "os": platform.system(),
+        "loadavg_1m": loadavg_1m,
+        "target_hardware": hardware,
+        "hardware_matched": hardware_matched,
+    }
+
     hw_label, _mult, vram_budget_mb = _EDGE_HARDWARE_MULTIPLIERS[hardware]
     budget_ms = round(1000.0 / float(hz), 3)
-    est_bytes = max(report.bytes_processed, getattr(report, "estimated_weights_bytes", report.bytes_processed))
-    estimated_vram_mb = round(est_bytes / (1024.0 * 1024.0), 3)
-    vram_within_budget = estimated_vram_mb <= vram_budget_mb
-    integrity_ok = report.nan_inf_weight_count == 0 and report.numeric_coverage == "COMPLETE"
+    estimated_vram_mb = float(static_payload.get("estimated_vram_mb", 0.0))
+    vram_within_budget = static_vram_ok
+    integrity_ok = (
+        report.nan_inf_weight_count == 0
+        and report.numeric_coverage == "COMPLETE"
+        and not bool(report.has_external_data)
+    )
 
     if not integrity_ok:
         return {
@@ -2324,7 +2429,14 @@ def _measure_onnx_latency(
             "hardware_label": hw_label,
             "control_hz": int(hz),
             "budget_ms": budget_ms,
-            "estimated_ms": 0.0,
+            "static_estimate_ms": static_estimate_ms,
+            "estimated_ms": static_estimate_ms,
+            "effective_ms": 0.0,
+            "verdict_basis": "INTEGRITY_BLOCKED",
+            "budget_status": "INTEGRITY_BLOCKED",
+            "host_context": host_context,
+            "initializers_in_graph_inputs_count": int(getattr(report, "initializers_in_graph_inputs_count", 0) or 0),
+            "total_activation_traffic_bytes": int(getattr(report, "total_activation_traffic_bytes", 0) or 0),
             "measured_p50_ms": None,
             "measured_p95_ms": None,
             "measured_mean_ms": None,
@@ -2357,38 +2469,104 @@ def _measure_onnx_latency(
         ) from exc
 
     dtype_map = {
-        "tensor(float)": np.float32,
-        "tensor(float16)": np.float16,
-        "tensor(double)": np.float64,
-        "tensor(int64)": np.int64,
-        "tensor(int32)": np.int32,
-        "tensor(int16)": np.int16,
-        "tensor(int8)": np.int8,
-        "tensor(uint8)": np.uint8,
-        "tensor(bool)": np.bool_,
+        "tensor(float)": (np.float32, 4),
+        "tensor(float16)": (np.float16, 2),
+        "tensor(double)": (np.float64, 8),
+        "tensor(int64)": (np.int64, 8),
+        "tensor(int32)": (np.int32, 4),
+        "tensor(int16)": (np.int16, 2),
+        "tensor(int8)": (np.int8, 1),
+        "tensor(uint8)": (np.uint8, 1),
+        "tensor(bool)": (np.bool_, 1),
     }
+    measure_deadline = time.perf_counter() + _MAX_ONNX_MEASURE_SECONDS
     session = ort.InferenceSession(str(model_path))
+    if time.perf_counter() > measure_deadline:
+        raise TimeoutError(
+            f"ONNX measurement exceeded {_MAX_ONNX_MEASURE_SECONDS:.0f}s wall-clock safety limit."
+        )
     feed: dict[str, object] = {}
+    total_input_bytes = 0
     for inp in session.get_inputs():
-        shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
-        dtype = dtype_map.get(inp.type, np.float32)
+        if len(inp.shape) > _MAX_ONNX_MEASURE_DIMS:
+            raise ValueError(
+                f"ONNX input '{inp.name}' rank ({len(inp.shape)}) exceeds measurement safety limit ({_MAX_ONNX_MEASURE_DIMS})."
+            )
+        shape = [d if isinstance(d, int) and not isinstance(d, bool) and d > 0 else 1 for d in inp.shape]
+        dtype, itemsize = dtype_map.get(inp.type, (np.float32, 4))
+        elems = 1
+        for dim in shape:
+            elems *= dim
+            if elems > _MAX_ONNX_MEASURE_INPUT_ELEMS:
+                raise ValueError(
+                    f"ONNX input '{inp.name}' element count exceeds measurement safety limit ({_MAX_ONNX_MEASURE_INPUT_ELEMS})."
+                )
+        nbytes = elems * itemsize
+        if nbytes > _MAX_ONNX_MEASURE_INPUT_BYTES or (total_input_bytes + nbytes) > _MAX_ONNX_MEASURE_TOTAL_BYTES:
+            raise ValueError(
+                f"ONNX input '{inp.name}' allocation ({nbytes} bytes) exceeds measurement safety limit."
+            )
+        total_input_bytes += nbytes
         feed[inp.name] = np.zeros(shape, dtype=dtype)
     for _ in range(3):
+        if time.perf_counter() > measure_deadline:
+            raise TimeoutError(
+                f"ONNX measurement exceeded {_MAX_ONNX_MEASURE_SECONDS:.0f}s wall-clock safety limit."
+            )
         session.run(None, feed)
+        if time.perf_counter() > measure_deadline:
+            raise TimeoutError(
+                f"ONNX measurement exceeded {_MAX_ONNX_MEASURE_SECONDS:.0f}s wall-clock safety limit."
+            )
     latencies_ms: list[float] = []
     for _ in range(runs):
+        if time.perf_counter() > measure_deadline:
+            raise TimeoutError(
+                f"ONNX measurement exceeded {_MAX_ONNX_MEASURE_SECONDS:.0f}s wall-clock safety limit."
+            )
         t0 = time.perf_counter()
         session.run(None, feed)
-        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        t1 = time.perf_counter()
+        if t1 > measure_deadline:
+            raise TimeoutError(
+                f"ONNX measurement exceeded {_MAX_ONNX_MEASURE_SECONDS:.0f}s wall-clock safety limit."
+            )
+        latencies_ms.append((t1 - t0) * 1000.0)
+    # Re-verify model bytes haven't changed on disk between inspect and ORT session creation (M08).
+    post_sha = hashlib.sha256(read_bounded_input_bytes(model_path)).hexdigest()
+    if post_sha != report.file_sha256:
+        raise ValueError("ONNX model file changed between static inspection and runtime measurement.")
     latencies_ms.sort()
-    p50_ms = round(latencies_ms[int(0.50 * (len(latencies_ms) - 1))], 3)
+    raw_p50_ms = latencies_ms[int(0.50 * (len(latencies_ms) - 1))]
     p95_idx = min(len(latencies_ms) - 1, math.ceil(0.95 * len(latencies_ms)) - 1)
-    p95_ms = round(latencies_ms[p95_idx], 3)
+    raw_p95_ms = latencies_ms[p95_idx]
+    p50_ms = round(raw_p50_ms, 3)
+    p95_ms = round(raw_p95_ms, 3)
     mean_ms = round(sum(latencies_ms) / len(latencies_ms), 3)
-    utilization_pct = round(p95_ms * (hz / 10.0), 2)
+    utilization_pct = round(raw_p95_ms * (hz / 10.0), 2)
     providers = session.get_providers()
     provider = providers[0] if providers else "unknown"
-    within_budget = (p95_ms * hz <= 1000.0) and vram_within_budget and integrity_ok
+    hardware_matched = _match_target_hardware(
+        hardware, host_context["arch"], host_context["os"], provider
+    )
+    host_context["hardware_matched"] = hardware_matched
+    # Use unrounded raw_p95_ms, full static VRAM+overflow check, and require exact target hardware match.
+    measured_basis = "MEASURED" if hardware_matched else "MEASURED_HOST_ONLY"
+    within_budget = (
+        (raw_p95_ms * hz <= 1000.0)
+        and vram_within_budget
+        and static_macs_ok
+        and integrity_ok
+        and hardware_matched
+    )
+    if not (vram_within_budget and static_macs_ok):
+        budget_status = "OVER_BUDGET"
+    elif not hardware_matched:
+        budget_status = "INCONCLUSIVE_HOST_ONLY"
+    elif raw_p95_ms * hz <= 1000.0:
+        budget_status = "WITHIN_BUDGET"
+    else:
+        budget_status = "OVER_BUDGET"
     return {
         "file_name": report.file_name,
         "parameter_count": report.parameter_count,
@@ -2397,7 +2575,17 @@ def _measure_onnx_latency(
         "hardware_label": hw_label,
         "control_hz": int(hz),
         "budget_ms": budget_ms,
-        "estimated_ms": p95_ms,
+        "static_estimate_ms": static_estimate_ms,
+        "estimated_ms": static_estimate_ms,
+        "effective_ms": p95_ms,
+        "verdict_basis": measured_basis,
+        "budget_status": budget_status,
+        "macs_status": static_payload.get("macs_status", "COMPLETE"),
+        "macs_overflow": bool(static_payload.get("macs_overflow", False)),
+        "unestimated_node_count": int(static_payload.get("unestimated_node_count", 0) or 0),
+        "host_context": host_context,
+        "initializers_in_graph_inputs_count": int(getattr(report, "initializers_in_graph_inputs_count", 0) or 0),
+        "total_activation_traffic_bytes": int(getattr(report, "total_activation_traffic_bytes", 0) or 0),
         "measured_p50_ms": p50_ms,
         "measured_p95_ms": p95_ms,
         "measured_mean_ms": mean_ms,
@@ -2435,23 +2623,32 @@ def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
     else:
         payload = _estimate_onnx_latency(args.input, args.hardware, args.hz)
     within_budget = bool(payload["within_budget"])
+    budget_status = str(payload.get("budget_status") or ("WITHIN_BUDGET" if within_budget else "OVER_BUDGET"))
+    _status_labels = {
+        "WITHIN_BUDGET": "WITHIN BUDGET",
+        "INCONCLUSIVE_HOST_ONLY": "INCONCLUSIVE (HOST ONLY)",
+        "INTEGRITY_BLOCKED": "INTEGRITY BLOCKED",
+        "OVER_BUDGET": "OVER BUDGET",
+    }
+    status_label = _status_labels.get(budget_status, budget_status.replace("_", " "))
     if getattr(args, "json", None):
         _atomic_write_text(args.json, json.dumps(payload, indent=2) + "\n")
         payload["json_path"] = str(args.json)
     if _github_output_requested(args):
-        status = "WITHIN BUDGET" if within_budget else "OVER BUDGET"
+        eff_ms = float(payload.get("effective_ms", payload["estimated_ms"]))
+        basis = str(payload.get("verdict_basis", "STATIC_HEURISTIC_ONLY"))
         budget_md = "\n".join(
             [
                 f"## WorldFlux ONNX Edge Latency Budget (`{_md_inline(payload['file_name'])}`)",
                 "",
-                f"- Verdict: **`{status}`** (`{payload['estimated_ms']:.3f} ms` / `{payload['budget_ms']:.3f} ms` · `{payload['utilization_pct']:.1f}%` on `{args.hardware}` @ `{args.hz} Hz`)",
+                f"- Verdict: **`{status_label}`** (`{eff_ms:.3f} ms` [{basis}] / `{payload['budget_ms']:.3f} ms` · `{payload['utilization_pct']:.1f}%` on `{args.hardware}` @ `{args.hz} Hz`)",
             ]
         )
         _write_github_env(
             budget_md,
             {
                 "passed": "true" if within_budget else "false",
-                "verdict": "WITHIN_BUDGET" if within_budget else "OVER_BUDGET",
+                "verdict": budget_status,
                 "failure_count": "0" if within_budget else "1",
                 "report_sha256": str(payload["file_sha256"]),
                 "report_path": "",
@@ -2461,10 +2658,16 @@ def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
             write_summary=bool(getattr(args, "github_summary", False)),
         )
     if args.format == "text":
-        status = "WITHIN BUDGET" if within_budget else "OVER BUDGET"
+        eff_ms = float(payload.get("effective_ms", payload["estimated_ms"]))
+        basis = str(payload.get("verdict_basis", "STATIC_HEURISTIC_ONLY"))
+        extra = (
+            f" (static={payload['static_estimate_ms']:.3f}ms)"
+            if basis in ("MEASURED", "MEASURED_HOST_ONLY") and "static_estimate_ms" in payload
+            else ""
+        )
         print(
-            f"WorldFlux ONNX Budget | {status} | {payload['file_name']} on {args.hardware} @ {args.hz}Hz | "
-            f"{payload['estimated_ms']:.3f}ms / {payload['budget_ms']:.3f}ms ({payload['utilization_pct']:.1f}%)"
+            f"WorldFlux ONNX Budget | {status_label} [{basis}] | {payload['file_name']} on {args.hardware} @ {args.hz}Hz | "
+            f"{eff_ms:.3f}ms / {payload['budget_ms']:.3f}ms ({payload['utilization_pct']:.1f}%){extra}"
         )
     else:
         print(json.dumps(payload, indent=2))
@@ -3779,6 +3982,7 @@ def _load_frames_and_meta_from_path(
     hasher = hashlib.sha256()
     integrity: dict[str, Any] = {
         "undecoded_message_count": 0,
+        "unhandled_message_count": 0,
         "corrupt_line_count": 0,
         "non_finite_value_count": 0,
         "channel_clock_regression_count": 0,
@@ -3800,10 +4004,19 @@ def _load_frames_and_meta_from_path(
                 reasons.append("container_row_limit")
             if parsed.undecoded_message_count:
                 reasons.append("undecoded_messages")
+            if getattr(parsed, "unhandled_message_count", 0):
+                reasons.append("unhandled_messages")
             if parsed.corrupt_line_count:
                 reasons.append("corrupt_records")
+            if parsed.non_finite_value_count:
+                reasons.append("non_finite_values")
             total = parquet_rows if parquet_rows is not None else (
-                source_count if not truncated and not parsed.undecoded_message_count and not parsed.corrupt_line_count else None
+                source_count
+                if not truncated
+                and not parsed.undecoded_message_count
+                and not getattr(parsed, "unhandled_message_count", 0)
+                and not parsed.corrupt_line_count
+                else None
             )
         row_limited = any("row_limit" in reason for reason in reasons)
         boundary = (parquet_cut_splits_episode(raw, accepted)
@@ -3898,6 +4111,7 @@ def _load_frames_and_meta_from_path(
             parsed = parse_container_bytes(raw, allow_non_kinematic_topics=allow_non_kinematic,
                                            capture_mcap_timing=use_runtime_frames)
             integrity["undecoded_message_count"] += parsed.undecoded_message_count
+            integrity["unhandled_message_count"] += int(getattr(parsed, "unhandled_message_count", 0))
             integrity["corrupt_line_count"] += parsed.corrupt_line_count
             integrity["non_finite_value_count"] += parsed.non_finite_value_count
             integrity["channel_clock_regression_count"] += getattr(parsed, "channel_clock_regression_count", 0)
@@ -3935,6 +4149,7 @@ def _load_frames_and_meta_from_path(
     parsed = parse_container_bytes(raw, allow_non_kinematic_topics=allow_non_kinematic,
                                    capture_mcap_timing=use_runtime_frames)
     integrity["undecoded_message_count"] = parsed.undecoded_message_count
+    integrity["unhandled_message_count"] = int(getattr(parsed, "unhandled_message_count", 0))
     integrity["corrupt_line_count"] = parsed.corrupt_line_count
     integrity["non_finite_value_count"] = parsed.non_finite_value_count
     integrity["channel_clock_regression_count"] = getattr(parsed, "channel_clock_regression_count", 0)
@@ -4077,19 +4292,35 @@ def _cmd_curate(args: argparse.Namespace) -> int:
 
     coverage = integrity["coverage"]
     _mark_action_coverage(coverage, all_frames)
-    res["coverage"] = coverage
-    res["curation_sha256_scope"] = _action_digest_scope(coverage)
+    if integrity.get("unhandled_message_count", 0):
+        coverage["status"] = "partial"
+        coverage["reasons"] = sorted(set(coverage.get("reasons", ())) | {"unhandled_messages"})
+    if integrity.get("non_finite_value_count", 0):
+        res["dropped_non_finite_value_count"] = int(integrity["non_finite_value_count"])
+        res["nan_inf_count"] = int(res.get("nan_inf_count", 0)) + int(integrity["non_finite_value_count"])
+        coverage["status"] = "partial"
+        coverage["reasons"] = sorted(set(coverage.get("reasons", ())) | {"non_finite_values"})
     checks = res["dataset_checks"]
     if checks.get("incomplete"):
         coverage["status"] = "partial"
         coverage["reasons"] = sorted(set(coverage["reasons"]) | {"dataset_checks_incomplete"})
+    res["coverage"] = coverage
+    res["curation_sha256_scope"] = _action_digest_scope(coverage)
     incomplete = coverage["status"] != "complete"
     res["overall_status"] = "INCOMPLETE" if incomplete else "EVALUATED"
     inconsistent = checks.get("episode_layout", {}).get("status") == "FAIL" or any(
         f["metrics"].get("subtype") in {"shape_mismatch", "invalid_declared_shape"}
         for f in checks.get("findings", ())
     )
-    export_blocked = bool(args.export_clean is not None and (incomplete or inconsistent))
+    export_blocked = bool(
+        args.export_clean is not None
+        and (
+            incomplete
+            or inconsistent
+            or int(integrity.get("unhandled_message_count", 0)) > 0
+            or int(integrity.get("non_finite_value_count", 0)) > 0
+        )
+    )
     if incomplete or inconsistent:
         res["lerobot_delete_command"] = ""
     res["clean_export_blocked"] = export_blocked
@@ -4106,6 +4337,100 @@ def _cmd_curate(args: argparse.Namespace) -> int:
         "REVIEW" if checks.get("warn_count") or res.get("review_episode_indices")
         or res.get("saturated_action_dims") else "PASS"
     )
+    top_findings: list[dict[str, str]] = []
+    verdict_reasons: list[str] = []
+    if incomplete:
+        r_txt = ", ".join(str(r) for r in coverage.get("reasons", ())) or "partial_coverage"
+        verdict_reasons.append(f"incomplete_coverage:{r_txt}")
+        top_findings.append({
+            "code": "CU00",
+            "severity": "ERROR",
+            "title": "Incomplete Dataset Coverage",
+            "detail": f"Dataset audit covered {coverage.get('loaded_rows')}/{coverage.get('total_rows', 'unknown')} rows ({r_txt}).",
+        })
+    if res["quarantine_episode_indices"]:
+        q_cnt = len(res["quarantine_episode_indices"])
+        verdict_reasons.append(f"quarantined_episodes:{q_cnt}")
+        top_findings.append({
+            "code": "CU01",
+            "severity": "ERROR",
+            "title": "Quarantined Episodes",
+            "detail": f"{q_cnt} episode(s) flagged for quarantine: {res['quarantine_episode_indices'][:10]}.",
+        })
+    unmatched_zv_act = sorted(set(res["zero_variance_action_dims"]) - matched)
+    if unmatched_zv_act:
+        verdict_reasons.append(f"zero_variance_action_dims:{unmatched_zv_act}")
+        top_findings.append({
+            "code": "CU02",
+            "severity": "ERROR",
+            "title": "Zero-Variance Action Dimensions",
+            "detail": f"Unmatched constant action dimension(s): {unmatched_zv_act}.",
+        })
+    unmatched_zv_st = sorted(set(res["zero_variance_state_dims"]) - matched)
+    if unmatched_zv_st:
+        verdict_reasons.append(f"zero_variance_state_dims:{unmatched_zv_st}")
+        top_findings.append({
+            "code": "CU03",
+            "severity": "ERROR",
+            "title": "Zero-Variance State Dimensions",
+            "detail": f"Unmatched constant state dimension(s): {unmatched_zv_st}.",
+        })
+    if res["nan_inf_count"] > 0:
+        verdict_reasons.append(f"nan_inf_count:{res['nan_inf_count']}")
+        top_findings.append({
+            "code": "CU04",
+            "severity": "ERROR",
+            "title": "Non-Finite Action/State Values",
+            "detail": f"Detected {res['nan_inf_count']} NaN/Inf value(s).",
+        })
+    if res["calibration_drift"]["verdict"] == "significant_offset":
+        verdict_reasons.append("calibration_drift:significant_offset")
+        top_findings.append({
+            "code": "CU05",
+            "severity": "ERROR",
+            "title": "Significant Calibration Drift",
+            "detail": f"Worst joint={res['calibration_drift'].get('worst_joint')}, max_abs_offset={res['calibration_drift'].get('max_abs_offset')}.",
+        })
+    for ds_f in checks.get("findings", ()):
+        if isinstance(ds_f, dict):
+            sev = str(ds_f.get("severity", "WARN")).upper()
+            code_s = str(ds_f.get("code", "CU06"))
+            top_findings.append({
+                "code": code_s,
+                "severity": sev,
+                "title": str(ds_f.get("title", "Dataset Check Finding")),
+                "detail": str(ds_f.get("detail", "")),
+            })
+            if sev in ("ERROR", "WARN", "WARNING"):
+                verdict_reasons.append(f"dataset_check:{sev}:{code_s}")
+    if res.get("review_episode_indices"):
+        rc_cnt = len(res["review_episode_indices"])
+        verdict_reasons.append(f"review_episodes:{rc_cnt}")
+        top_findings.append({
+            "code": "CU07",
+            "severity": "WARN",
+            "title": "Episodes Requiring Review",
+            "detail": f"{rc_cnt} retained episode(s) flagged for review.",
+        })
+    if res.get("saturated_action_dims"):
+        verdict_reasons.append(f"saturated_action_dims:{res['saturated_action_dims']}")
+        top_findings.append({
+            "code": "CU08",
+            "severity": "WARN",
+            "title": "Saturated Action Dimensions",
+            "detail": f"Possible clipping on action dimension(s): {res['saturated_action_dims']}.",
+        })
+    if res["verdict"] != "PASS" and not verdict_reasons:
+        verdict_reasons.append(f"verdict:{res['verdict'].lower()}")
+        top_findings.append({
+            "code": "CU99",
+            "severity": "WARN" if res["verdict"] == "REVIEW" else "ERROR",
+            "title": f"Curation {res['verdict']}",
+            "detail": "Inspect nested dataset_checks and episodes for detailed diagnostics.",
+        })
+    res["verdict_reasons"] = verdict_reasons
+    res["findings"] = top_findings
+    res["warnings"] = [f for f in top_findings if f["severity"] == "WARN"]
 
     if args.out is not None:
         _atomic_write_text(args.out, json.dumps(res, indent=2) + "\n", newline="\n")

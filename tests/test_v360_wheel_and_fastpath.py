@@ -148,7 +148,7 @@ def _run_native_and_fallback(monkeypatch: pytest.MonkeyPatch, fn):
 
 
 def test_version_is_360() -> None:
-    assert __version__ == "3.6.0"
+    assert __version__ == "3.7.0"
 
 
 @pytest.mark.parametrize(
