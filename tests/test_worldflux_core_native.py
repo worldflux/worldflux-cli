@@ -145,9 +145,9 @@ def _assert_parity(data: bytes) -> dict:
 
 def test_f11_native_status_and_abi() -> None:
     st = _native.native_status()
-    assert st["expected_abi_version"] == 2
+    assert st["expected_abi_version"] == 3
     if os.environ.get("WORLDFLUX_REQUIRE_NATIVE", "").strip() == "1":
-        assert st["available"] is True and st["abi_version"] == 2 and st["reason"] == "ok"
+        assert st["available"] is True and st["abi_version"] == 3 and st["reason"] == "ok"
     elif os.environ.get("WORLDFLUX_DISABLE_NATIVE", "").strip() == "1":
         assert st["available"] is False and st["reason"] == "disabled_by_env"
 
@@ -465,7 +465,7 @@ def test_f01_f02_f07_f08_m02_kinematics_safety_and_math() -> None:
     code = "\n".join(
         [
             "from worldflux_cli import _native",
-            "assert _native.native_status()['abi_version'] == 2",
+            "assert _native.native_status()['abi_version'] == 3",
             "try:",
             "    _native.mcap_summary_json(b'\\x89MCAP0\\r\\n' * 2)",
             "    raise SystemExit(9)",

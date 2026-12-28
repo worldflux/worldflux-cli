@@ -1,6 +1,6 @@
 """Optional ctypes bridge to the zero-dependency Rust `worldflux_core` native library.
 
-ABI version 2 guarantees:
+ABI version 3 guarantees:
 - Returns `None` ONLY when the native library is unavailable (disabled, missing, or ABI mismatch).
 - Raises `NativeInvalidInputError` for rejected inputs/arguments (`rc` in {1, 2}).
 - Raises `NativeInternalError` for caught Rust panics or unexpected ABI failures (`rc` == 3).
@@ -9,8 +9,9 @@ ABI version 2 guarantees:
 
 from __future__ import annotations
 
+from array import array
 import ctypes
-from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_size_t, c_uint32, c_uint64, c_void_p
+from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
 import json
 import math
 import os
@@ -18,7 +19,14 @@ from pathlib import Path
 import sys
 from typing import Any
 
-EXPECTED_ABI_VERSION = 2
+EXPECTED_ABI_VERSION = 3
+
+SCHEMA_UNKNOWN = 0
+SCHEMA_JOINT_STATE = 1
+SCHEMA_JOINT_TRAJECTORY = 2
+SCHEMA_TWIST = 3
+SCHEMA_TWIST_STAMPED = 4
+SCHEMA_ODOMETRY = 5
 
 WF_OK = 0
 WF_ERR_INVALID_ARG = 1
@@ -102,6 +110,41 @@ def _load_native_lib() -> ctypes.CDLL | None:
                 POINTER(_KinematicsStats),
             ]
             lib.wf_audit_kinematics_f64.restype = c_int32
+            lib.wf_sha256_bytes.argtypes = [c_void_p, c_size_t, c_void_p]
+            lib.wf_sha256_bytes.restype = c_int32
+            lib.wf_crc32_bytes.argtypes = [c_void_p, c_size_t, POINTER(c_uint32)]
+            lib.wf_crc32_bytes.restype = c_int32
+            lib.wf_lerobot_kinematics_json.argtypes = [
+                c_void_p, c_size_t, c_size_t, c_size_t,        # actions, bytes, n_frames, dim
+                c_void_p, c_size_t, c_size_t,                  # states, bytes, state_dim
+                c_void_p, c_size_t,                            # has_state, len
+                c_void_p, c_size_t,                            # orig_idx, len
+                c_void_p, c_size_t,                            # episodes, len
+                c_void_p, c_size_t,                            # frame_idx, len
+                c_void_p, c_size_t,                            # has_frame_idx, len
+                c_void_p, c_size_t,                            # timestamps, len
+                c_void_p, c_size_t,                            # has_ts, len
+                c_void_p, c_size_t,                            # cont_idx, n_cont
+                c_double, c_double,                            # action_unit_scale, lerobot_ts_scale
+                POINTER(c_void_p), POINTER(c_size_t),
+            ]
+            lib.wf_lerobot_kinematics_json.restype = c_int32
+            lib.wf_decode_cdr_joint_trajectory_json.argtypes = [
+                c_void_p, c_size_t, POINTER(c_void_p), POINTER(c_size_t),
+            ]
+            lib.wf_decode_cdr_joint_trajectory_json.restype = c_int32
+            lib.wf_decode_cdr_joint_state_json.argtypes = [
+                c_void_p, c_size_t, POINTER(c_void_p), POINTER(c_size_t),
+            ]
+            lib.wf_decode_cdr_joint_state_json.restype = c_int32
+            lib.wf_walk_mcap_chunk_ros2_json.argtypes = [
+                c_void_p, c_size_t,
+                c_void_p, c_size_t,
+                c_void_p, c_size_t,
+                c_int64,
+                POINTER(c_void_p), POINTER(c_size_t),
+            ]
+            lib.wf_walk_mcap_chunk_ros2_json.restype = c_int32
             _LOAD_REASON = "ok"
             _LOADED_PATH = str(cand)
             _LOADED_ABI_VERSION = abi
@@ -255,3 +298,187 @@ def audit_kinematics_f64(
         "valid_pairs": int(out.valid_pairs),
         "overflow_pairs": int(out.overflow_pairs),
     }
+
+
+def _restore_nf(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        if len(obj) == 1 and "__nf" in obj:
+            tag = obj["__nf"]
+            if tag == "nan":
+                return math.nan
+            if tag == "inf":
+                return math.inf
+            if tag == "-inf":
+                return -math.inf
+        return {k: _restore_nf(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_restore_nf(v) for v in obj]
+    return obj
+
+
+def _as_c_bytes(data: bytes | bytearray | memoryview) -> tuple[bytes, int]:
+    mv = memoryview(data)
+    if mv.nbytes == 0:
+        return b"", 0
+    if isinstance(data, bytes) and mv.c_contiguous:
+        return data, len(data)
+    raw = mv.tobytes()
+    return raw, len(raw)
+
+
+def sha256_bytes(data: bytes | bytearray | memoryview) -> bytes | None:
+    if _LIB is None:
+        return None
+    raw, blen = _as_c_bytes(data)
+    out = (c_uint8 * 32)()
+    rc = int(_LIB.wf_sha256_bytes(raw if blen else None, blen, out))
+    if rc == WF_OK:
+        return bytes(out)
+    if rc == WF_ERR_INVALID_ARG:
+        raise NativeInvalidInputError("sha256_bytes: invalid native argument (rc=1)")
+    raise NativeInternalError(f"sha256_bytes: native failure (rc={rc})")
+
+
+def crc32_bytes(data: bytes | bytearray | memoryview) -> int | None:
+    if _LIB is None:
+        return None
+    raw, blen = _as_c_bytes(data)
+    out = c_uint32(0)
+    rc = int(_LIB.wf_crc32_bytes(raw if blen else None, blen, byref(out)))
+    if rc == WF_OK:
+        return int(out.value)
+    if rc == WF_ERR_INVALID_ARG:
+        raise NativeInvalidInputError("crc32_bytes: invalid native argument (rc=1)")
+    raise NativeInternalError(f"crc32_bytes: native failure (rc={rc})")
+
+
+def lerobot_kinematics_json(
+    *,
+    actions_bytes: bytes,
+    n_frames: int,
+    dim: int,
+    states_bytes: bytes,
+    state_dim: int,
+    has_state: bytes,
+    orig_idx_bytes: bytes,
+    episodes_bytes: bytes,
+    frame_idx_bytes: bytes,
+    has_frame_idx: bytes,
+    timestamps_bytes: bytes,
+    has_ts: bytes,
+    cont_idx: list[int],
+    action_unit_scale: float,
+    lerobot_ts_scale: float,
+) -> dict[str, Any] | None:
+    if _LIB is None:
+        return None
+    if not math.isfinite(action_unit_scale) or action_unit_scale <= 0.0:
+        raise NativeInvalidInputError("action_unit_scale must be finite and > 0")
+    if not math.isfinite(lerobot_ts_scale) or lerobot_ts_scale <= 0.0:
+        raise NativeInvalidInputError("lerobot_ts_scale must be finite and > 0")
+    # B02: Validate EVERY buffer byte length in Python before crossing the C ABI boundary.
+    if n_frames < 0 or dim < 0 or state_dim < 0:
+        raise NativeInvalidInputError("n_frames, dim, and state_dim must be non-negative")
+    if len(actions_bytes) != n_frames * dim * 8:
+        raise NativeInvalidInputError("actions_bytes length mismatch")
+    if len(states_bytes) != n_frames * state_dim * 8:
+        raise NativeInvalidInputError("states_bytes length mismatch")
+    if len(has_state) != n_frames or len(has_frame_idx) != n_frames or len(has_ts) != n_frames:
+        raise NativeInvalidInputError("per-frame flag buffer length mismatch")
+    if (
+        len(orig_idx_bytes) != n_frames * 8
+        or len(episodes_bytes) != n_frames * 8
+        or len(frame_idx_bytes) != n_frames * 8
+        or len(timestamps_bytes) != n_frames * 8
+    ):
+        raise NativeInvalidInputError("per-frame 64-bit buffer length mismatch")
+    cont_arr = array("I", cont_idx)
+    cont_bytes = cont_arr.tobytes()
+    out_ptr = c_void_p()
+    out_len = c_size_t(0)
+    rc = int(
+        _LIB.wf_lerobot_kinematics_json(
+            actions_bytes if actions_bytes else None,
+            len(actions_bytes),
+            n_frames,
+            dim,
+            states_bytes if states_bytes else None,
+            len(states_bytes),
+            state_dim,
+            has_state if has_state else None,
+            len(has_state),
+            orig_idx_bytes if orig_idx_bytes else None,
+            n_frames,
+            episodes_bytes if episodes_bytes else None,
+            n_frames,
+            frame_idx_bytes if frame_idx_bytes else None,
+            n_frames,
+            has_frame_idx if has_frame_idx else None,
+            len(has_frame_idx),
+            timestamps_bytes if timestamps_bytes else None,
+            n_frames,
+            has_ts if has_ts else None,
+            len(has_ts),
+            cont_bytes if cont_bytes else None,
+            len(cont_idx),
+            float(action_unit_scale),
+            float(lerobot_ts_scale),
+            byref(out_ptr),
+            byref(out_len),
+        )
+    )
+    return _restore_nf(_check_json_rc(rc, out_ptr, out_len, "lerobot_kinematics_json"))
+
+
+def decode_cdr_joint_trajectory_json(msg_bytes: bytes) -> dict[str, Any] | None:
+    if _LIB is None:
+        return None
+    raw, blen = _as_c_bytes(msg_bytes)
+    out_ptr = c_void_p()
+    out_len = c_size_t(0)
+    rc = int(_LIB.wf_decode_cdr_joint_trajectory_json(raw if blen else None, blen, byref(out_ptr), byref(out_len)))
+    return _check_json_rc(rc, out_ptr, out_len, "decode_cdr_joint_trajectory_json")
+
+
+def decode_cdr_joint_state_json(msg_bytes: bytes) -> dict[str, Any] | None:
+    if _LIB is None:
+        return None
+    raw, blen = _as_c_bytes(msg_bytes)
+    out_ptr = c_void_p()
+    out_len = c_size_t(0)
+    rc = int(_LIB.wf_decode_cdr_joint_state_json(raw if blen else None, blen, byref(out_ptr), byref(out_len)))
+    return _restore_nf(_check_json_rc(rc, out_ptr, out_len, "decode_cdr_joint_state_json"))
+
+
+def walk_mcap_chunk_ros2_json(
+    chunk_bytes: bytes,
+    channel_schema_kinds: dict[int, int],
+    *,
+    max_messages: int = 0,
+) -> dict[str, Any] | None:
+    if _LIB is None:
+        return None
+    raw, blen = _as_c_bytes(chunk_bytes)
+    n_ch = len(channel_schema_kinds)
+    if n_ch:
+        cids_arr = (c_uint16 * n_ch)(*channel_schema_kinds.keys())
+        kinds_arr = (c_uint8 * n_ch)(*channel_schema_kinds.values())
+    else:
+        cids_arr = None
+        kinds_arr = None
+    out_ptr = c_void_p()
+    out_len = c_size_t(0)
+    rc = int(
+        _LIB.wf_walk_mcap_chunk_ros2_json(
+            raw if blen else None,
+            blen,
+            cids_arr,
+            n_ch,
+            kinds_arr,
+            n_ch,
+            int(max_messages),
+            byref(out_ptr),
+            byref(out_len),
+        )
+    )
+    return _check_json_rc(rc, out_ptr, out_len, "walk_mcap_chunk_ros2_json")

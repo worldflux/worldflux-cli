@@ -1,0 +1,38 @@
+[package]
+name = "worldflux_core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.worldflux_core]
+path = ".."
+
+[[bin]]
+name = "fuzz_mcap_summary"
+path = "fuzz_targets/fuzz_mcap_summary.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_kinematics_f64"
+path = "fuzz_targets/fuzz_kinematics_f64.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_nonfinite_weights"
+path = "fuzz_targets/fuzz_nonfinite_weights.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_cdr_decode"
+path = "fuzz_targets/fuzz_cdr_decode.rs"
+test = false
+doc = false
