@@ -2,7 +2,7 @@ name: Continuous Fuzzing
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
       rust_iters:
@@ -21,13 +21,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/tags/') && format('cli-fuzz-{0}-{1}', github.ref, github.run_id) || format('cli-fuzz-{0}', github.ref) }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   rust-fuzz:
     name: Rust Core Stress Fuzz
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
       - name: Verify cargo-fuzz targets exist
         run: |
           test -f rust/worldflux_core/fuzz/Cargo.toml
@@ -53,7 +62,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -61,7 +79,9 @@ jobs:
         working-directory: rust/worldflux_core
         run: cargo build --release
       - name: Install worldflux-cli
-        run: pip install -e .
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e .
       - name: Run Python/Rust parity fuzz campaign
         env:
           WORLDFLUX_REQUIRE_NATIVE: '1'
@@ -72,7 +92,7 @@ jobs:
             echo "ERROR: seed and python_iters must be non-negative integers" >&2
             exit 1
           fi
-          python scripts/fuzz_worldflux.py \
+          .venv/bin/python scripts/fuzz_worldflux.py \
             --seed "$FUZZ_SEED" \
             --iters "$PYTHON_ITERS" \
             --corpus-dir fuzz-crashes
@@ -89,9 +109,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
-      - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core/fuzz -> target"
       - name: Build all cargo-fuzz targets (with libFuzzer + sanitizers)
         working-directory: rust/worldflux_core
         run: cargo +nightly fuzz build

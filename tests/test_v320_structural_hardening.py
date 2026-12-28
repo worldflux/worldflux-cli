@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import struct
 import subprocess
@@ -23,11 +24,7 @@ from worldflux_cli.mcap_parser import (
 from worldflux_cli.onnx_inspector import inspect_onnx_bytes
 from worldflux_cli.sim_check import check_sim_to_real_configs, parse_sim_artifact
 
-TS_PARSER = Path(
-    "/Users/yoshi/.gemini/antigravity/brain/90eb967b-6fec-439a-ae52-356878b89d3f"
-    "/scratch/zero_to_one_physical_ai/ceo_takeover_v2/staging/worldflux-data"
-    "/landing-page/app/audit/mcap-browser-parser.ts"
-)
+TS_PARSER = Path(__file__).resolve().parents[3] / "landing-page" / "app" / "audit" / "mcap-browser-parser.ts"
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +457,8 @@ def test_dynamic_joint_state_rejects_outer_mismatch_nan_effort_sparse_and_double
 
 def test_python_and_browser_ts_full_schema_and_cdr_parity() -> None:
     if not TS_PARSER.exists():
+        if os.environ.get("WORLDFLUX_REQUIRE_TS_PARITY") == "1":
+            raise AssertionError(f"Required browser TS parser not found: {TS_PARSER}")
         pytest.skip("Browser TS parser sibling checkout not present")
     import re
 
@@ -471,6 +470,8 @@ def test_python_and_browser_ts_full_schema_and_cdr_parity() -> None:
     assert "std_msgs/msg/bool" not in ts_set and "sensor_msgs/msg/pointcloud2" not in ts_set
 
     if subprocess.run(["which", "node"], capture_output=True).returncode != 0:
+        if os.environ.get("WORLDFLUX_REQUIRE_TS_PARITY") == "1":
+            raise AssertionError("Node.js required when WORLDFLUX_REQUIRE_TS_PARITY=1")
         pytest.skip("Node.js not available for live TS parity execution")
 
     # Build real fixtures covering LE/BE, log_time_ns=0, ns precision, Header NUL, nanosec=1e9, negative/reversed JointTrajectory, NaN effort, double-NUL, sparse.
