@@ -14,13 +14,13 @@ Audit and diff **ROS 2 (`.mcap`/`.db3`), ROS 1 (`.bag`), LeRobot (`.parquet`/`.j
 
 ## 10-Second Demo (Zero Global Install, No Robot Needed)
 
-```sh
+```bash
 uvx --from worldflux-cli wflux quickstart --demo --format text
 ```
 
 Or install `v3.7.0` with prebuilt Rust native wheels (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `amd64`):
 
-```sh
+```bash
 python -m pip install "worldflux-cli[all]"
 wflux diff baseline.mcap candidate.mcap --profile iso15066 --fail-on regression-or-incomparable
 ```
@@ -59,9 +59,11 @@ EVIDENCE      : change.html · change.json · worldflux.sarif (SHA-256 verified)
 
 ---
 
-## Try a Passing Run (2 Minutes)
+## Try a passing run
 
-Start in an empty folder with **Python 3.10+**. The demo uses synthetic data and needs no robot, model runtime, or optional dependencies.
+Start in an empty folder with **Python 3.10+**. The demo uses synthetic data and needs no robot, model runtime or optional dependencies.
+
+If you need a virtual environment, create one with `python -m venv .venv`. Activate it with `. .venv/bin/activate` in a POSIX shell or `.\.venv\Scripts\Activate.ps1` in PowerShell.
 
 ```sh
 python -m pip install worldflux-cli
@@ -71,11 +73,11 @@ wflux inspect baseline.jsonl --format text --report audit.html
 wflux gate baseline.jsonl --format text
 ```
 
-Expect **PASS 12/12** on three frames with a minimum clearance of **1.88 m**. Open `audit.html` to review individual checks. The gate also evaluates four simulated changes to the recorded signals and prints `RELEASE_APPROVED`. These are engineering screens and do not establish physical safety or regulatory compliance.
+Expect **PASS 12/12** on three frames with a minimum clearance of **1.88 m**. Open `audit.html` to review individual checks. The gate also evaluates four simulated changes to the recorded signals and prints `RELEASE_APPROVED`. These are engineering screens. They cannot establish physical safety or regulatory compliance.
 
-## Find and Correct One Regression
+## Find and correct one regression
 
-Keep `baseline.jsonl` unchanged. The command below changes only `navigation.ego_speed_mps` on **line 2, tick 1** of the synthetic candidate to `1.08 m/s` during glare:
+Use only the synthetic demo in this empty folder. Keep `baseline.jsonl` unchanged. The command below changes only `navigation.ego_speed_mps` on **line 2, tick 1** of the synthetic candidate. It sets the recorded speed to 1.08 m/s during glare. Paste the entire block into PowerShell or a POSIX shell. It stops if `trial/` exists.
 
 ```sh
 python -c "
@@ -91,29 +93,48 @@ with open('trial/candidate.jsonl', 'x', newline='\n') as out:
 "
 ```
 
-**Both checks exit `2`** on this candidate:
+**Both checks should exit 2** on this candidate. Run them one at a time if your shell stops on an error.
 
 ```sh
 wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
 wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
 ```
 
-Look for `worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s`. The recordings are `COMPARABLE` with all 12 checks evaluated; only **P09** regressed.
+Look for `worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s`. The recordings are `COMPARABLE` with all 12 checks evaluated. Only **P09** regressed. Open `trial/change.html` to review the comparison.
 
-**Preserve the failed run**, then edit `trial/candidate.jsonl` tick 1 `ego_speed_mps` from `1.08` → `0.98` and re-run both commands: both now exit **`0`** (`PASS 12/12` and `CLEAN / IMPROVED`).
+**Keep the failed run.** Copy the whole folder before making any edits. This command preserves the candidate, both JSON reports and the HTML comparison. It stops if `blocked/` already exists.
 
-### Distinguish a Finding from an Execution Error
+```sh
+python -c "from shutil import copytree; copytree('trial', 'blocked')"
+```
+
+**Correct the synthetic example.** In `trial/candidate.jsonl` on line 2 (`"tick": 1`), change only `navigation.ego_speed_mps` from `1.08` to `0.98`. Keep the glare flag, reference and policy unchanged. For a real failure, retain the original evidence, investigate the controller and collect a new recording.
+
+Run the **same commands** again. They refresh the reports in `trial/` and leave `blocked/` untouched.
+
+```sh
+wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
+wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
+```
+
+Both commands should now exit **0**. Expect `PASS 12/12` and `CLEAN / IMPROVED`.
+
+### Distinguish a finding from an execution error
 
 | Result | Exit | Evidence from this invocation |
-| :--- | :--- | :--- |
-| Completed audit with failing glare check | `2` | `blocked/finding.json` contains `"failed_axioms": ["P09"]` and `"evaluated_count": 12` |
-| Completed comparison with regression | `2` | `blocked/change.json` has `verdict` equal to `REGRESSION_DETECTED` and `regressed_axioms` equal to `["P09"]` |
-| Corrected example | `0` | `trial/finding.json` reports `passed_count` of `12` and `trial/change.json` reports `CLEAN` |
-| Missing input | `2` | `wflux error: Input file not found` on stderr, no fresh report |
+| --- | --- | --- |
+| Completed audit with failing glare check | 2 | `blocked/finding.json` contains `"failed_axioms": ["P09"]` and `"evaluated_count": 12` |
+| Completed comparison with regression | 2 | `blocked/change.json` has `verdict` equal to `REGRESSION_DETECTED` and `regressed_axioms` equal to `["P09"]` |
+| Corrected example | 0 | `trial/finding.json` reports `passed_count` of 12 and `trial/change.json` reports `CLEAN` |
+| Missing input | 2 | `wflux error: Input file not found` on standard error, no fresh report |
 
-To separate execution or input errors from `exit 2` findings in CI, set `WORLDFLUX_ERROR_EXIT_CODE=4` (any integer from `1` to `125`; unset defaults to `2`). Primary report, receipt, and signature writers write to a temporary file in the destination folder and replace the target atomically. A strict comparison exits **`3`** when recordings are incompatible.
+In CI, remove `--format text` and the file output flags to read JSON directly from standard output. Require a valid report from the current process. Never interpret an old output file as evidence that a failed command completed. A strict comparison exits **3** when recordings are incompatible.
 
-### Try a Multi-Failure Case
+To separate execution or input errors from `exit 2` findings in CI, set `WORLDFLUX_ERROR_EXIT_CODE=4` (any integer from `1` to `125`; unset or invalid values default to `2`). Primary report, receipt, and signature writers write to a temporary file in the destination folder and replace the target atomically. If a target crosses filesystem boundaries (`EXDEV`), the write fails closed and keeps any existing output unchanged. Place destinations on a single volume.
+
+### Try a more complex case
+
+To see several failures and lost coverage at once, generate a second candidate. This comparison should exit **2** with `CONDITIONAL` coverage and five regressed checks. Inspect which signals are missing before drawing conclusions about a change.
 
 ```sh
 wflux sample --preset sunset-glare --out mixed.jsonl
@@ -424,7 +445,6 @@ To rotate keys, generate a new key file and sign subsequent artifacts with it. K
 Use `wflux --help` for the core command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools.
 
 **License boundary**: `worldflux-cli` (`wflux`, source at [github.com/worldflux/worldflux-cli](https://github.com/worldflux/worldflux-cli)) is distributed under **Apache-2.0**. Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use `LICENSE-SDK-EVALUATION.txt` and separate terms.
-
 
 ---
 
