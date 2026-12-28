@@ -52,6 +52,7 @@ jobs:
     needs: [changes]
     if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,6 +75,7 @@ jobs:
     name: Fast CI (Python 3.12 + Rust + xdist)
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,6 +144,7 @@ jobs:
     needs: [changes, build-rust-linux]
     if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -186,6 +189,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     container:
       image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
@@ -271,6 +275,7 @@ jobs:
             lib_path: rust/worldflux_core/target/release/worldflux_core.dll
             macosx_target: ""
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
