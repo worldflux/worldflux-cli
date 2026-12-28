@@ -550,7 +550,12 @@ def _is_finite_num(val: Any) -> bool:
     if tv is float:
         return _ISFINITE(val)
     if tv is int:
-        return True
+        if -10**308 < val < 10**308:
+            return True
+        try:
+            return _ISFINITE(float(val))
+        except OverflowError:
+            return False
     if tv is bool or not isinstance(val, (int, float)):
         return False
     try:
