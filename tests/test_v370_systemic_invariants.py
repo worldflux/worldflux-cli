@@ -225,7 +225,10 @@ def _run_kin_in_subprocess(rows: list[dict], *, disable_native: bool) -> tuple[b
         env.pop("WORLDFLUX_REQUIRE_NATIVE", None)
     else:
         env.pop("WORLDFLUX_DISABLE_NATIVE", None)
-        env["WORLDFLUX_REQUIRE_NATIVE"] = "1"
+        if os.environ.get("WORLDFLUX_REQUIRE_NATIVE") == "1":
+            env["WORLDFLUX_REQUIRE_NATIVE"] = "1"
+        else:
+            env.pop("WORLDFLUX_REQUIRE_NATIVE", None)
     code = """
 import json, sys
 from worldflux_cli import _native
@@ -263,7 +266,9 @@ def test_bang_bang_detection_native_and_fallback_parity() -> None:
     nat_py, adopt_py, kin_py = _run_kin_in_subprocess(rows, disable_native=True)
     nat_rs, adopt_rs, kin_nat = _run_kin_in_subprocess(rows, disable_native=False)
     assert nat_py is False and adopt_py is False
-    assert nat_rs is True and adopt_rs is True
+    has_native = (os.environ.get("WORLDFLUX_REQUIRE_NATIVE") == "1") or nat_rs
+    if has_native:
+        assert nat_rs is True and adopt_rs is True
 
     assert kin_py["bang_bang_detected"] is True
     assert kin_py["unit_basis"] == "NORMALIZED_OR_DELTA"
@@ -279,7 +284,9 @@ def test_bang_bang_detection_native_and_fallback_parity() -> None:
     ]
     _, m02_adopt_py, m02_py = _run_kin_in_subprocess(m02_rows, disable_native=True)
     _, m02_adopt_rs, m02_nat = _run_kin_in_subprocess(m02_rows, disable_native=False)
-    assert m02_adopt_py is False and m02_adopt_rs is True
+    assert m02_adopt_py is False
+    if has_native:
+        assert m02_adopt_rs is True
     assert m02_py["unit_basis"] == m02_nat["unit_basis"] == "UNSPECIFIED_SI_ASSUMED"
 
     # M03 regression: zero-transition (gapped frame_index) retains full schema keys AND uses native directly.
@@ -290,7 +297,8 @@ def test_bang_bang_detection_native_and_fallback_parity() -> None:
     nat_gap_py, gap_adopt_py, gap_py = _run_kin_in_subprocess(gap_rows, disable_native=True)
     nat_gap_rs, gap_adopt_rs, gap_nat = _run_kin_in_subprocess(gap_rows, disable_native=False)
     assert nat_gap_py is False and gap_adopt_py is False
-    assert nat_gap_rs is True and gap_adopt_rs is True
+    if has_native:
+        assert nat_gap_rs is True and gap_adopt_rs is True
     for k in ("median_step_l2", "sign_reversal_rate", "bang_bang_detected", "unit_basis"):
         assert k in gap_py and k in gap_nat
         assert gap_py[k] == gap_nat[k]
@@ -307,7 +315,8 @@ def test_bang_bang_detection_native_and_fallback_parity() -> None:
         b01_rows.append({"episode_index": 0, "frame_index": i, "timestamp": i / 30.0, "action": act, "observation.state": [0.0, 0.0, 0.0]})
     _, _, b01_py = _run_kin_in_subprocess(b01_rows, disable_native=True)
     _, b01_adopt_rs, b01_nat = _run_kin_in_subprocess(b01_rows, disable_native=False)
-    assert b01_adopt_rs is True
+    if has_native:
+        assert b01_adopt_rs is True
     for k in ("sign_reversal_rate", "bang_bang_detected", "unit_basis"):
         assert b01_py[k] == b01_nat[k], f"B01 parity mismatch on {k}: py={b01_py[k]} nat={b01_nat[k]}"
 
@@ -446,9 +455,10 @@ def test_onnx_budget_immutable_provenance_and_curate_findings(tmp_path: Path) ->
     bad_rows[5]["action"] = [float("nan"), 0.0]
     bad_jsonl = tmp_path / "bad_curate.jsonl"
     bad_jsonl.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n")
-    wflux_bin = str(Path(sys.executable).parent / "wflux")
+    wflux_path = Path(sys.executable).parent / "wflux"
+    wflux_cmd = [str(wflux_path)] if wflux_path.exists() else [sys.executable, "-m", "worldflux_cli.cli"]
     proc = subprocess.run(
-        [wflux_bin, "curate", str(bad_jsonl), "--format", "json"],
+        [*wflux_cmd, "curate", str(bad_jsonl), "--format", "json"],
         capture_output=True,
         text=True,
         check=False,
@@ -494,9 +504,10 @@ def test_mcp_all_10_tools_and_valid_check_input_and_perturb(tmp_path: Path) -> N
         },
         "optional": {},
     }))
-    wflux_bin = str(Path(sys.executable).parent / "wflux")
+    wflux_path = Path(sys.executable).parent / "wflux"
+    wflux_cmd = [str(wflux_path)] if wflux_path.exists() else [sys.executable, "-m", "worldflux_cli.cli"]
     ci_proc = subprocess.run(
-        [wflux_bin, "check-input", str(mcap_p), "--contract", str(contract_p), "--format", "json"],
+        [*wflux_cmd, "check-input", str(mcap_p), "--contract", str(contract_p), "--format", "json"],
         capture_output=True,
         text=True,
         check=False,
@@ -506,10 +517,10 @@ def test_mcp_all_10_tools_and_valid_check_input_and_perturb(tmp_path: Path) -> N
 
     # All 4 valid --perturb options must succeed on a sample rollout.
     sample_p = tmp_path / "sample.jsonl"
-    subprocess.run([wflux_bin, "sample", "--out", str(sample_p)], check=True, capture_output=True)
+    subprocess.run([*wflux_cmd, "sample", "--out", str(sample_p)], check=True, capture_output=True)
     for pt in ("blind-corner", "wet-floor", "sun-glare", "stale-lag"):
         p_pt = subprocess.run(
-            [wflux_bin, "inspect", str(sample_p), "--perturb", pt, "--format", "json"],
+            [*wflux_cmd, "inspect", str(sample_p), "--perturb", pt, "--format", "json"],
             capture_output=True,
             text=True,
             check=False,
@@ -574,7 +585,7 @@ def test_mcp_all_10_tools_and_valid_check_input_and_perturb(tmp_path: Path) -> N
         for idx, (tname, targs) in enumerate(chunk, start=10):
             reqs.append({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tname, "arguments": targs}})
         mcp_proc = subprocess.run(
-            [wflux_bin, "mcp"],
+            [*wflux_cmd, "mcp"],
             input="\n".join(json.dumps(r) for r in reqs) + "\n",
             capture_output=True,
             text=True,
@@ -601,7 +612,7 @@ def test_mcp_all_10_tools_and_valid_check_input_and_perturb(tmp_path: Path) -> N
     bad_lr_rows[4]["action"] = [float("nan"), 0.0]
     bad_lr_p.write_text("\n".join(json.dumps(r) for r in bad_lr_rows) + "\n")
     cli_cur = json.loads(
-        subprocess.run([wflux_bin, "curate", str(bad_lr_p), "--format", "json"], capture_output=True, text=True, check=True).stdout
+        subprocess.run([*wflux_cmd, "curate", str(bad_lr_p), "--format", "json"], capture_output=True, text=True, check=True).stdout
     )
     cmp_reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
@@ -610,7 +621,7 @@ def test_mcp_all_10_tools_and_valid_check_input_and_perturb(tmp_path: Path) -> N
         {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "worldflux_curate", "arguments": {"path": str(bad_lr_p), "full_details": True}}},
     ]
     cmp_proc = subprocess.run(
-        [wflux_bin, "mcp"],
+        [*wflux_cmd, "mcp"],
         input="\n".join(json.dumps(r) for r in cmp_reqs) + "\n",
         capture_output=True,
         text=True,

@@ -3,39 +3,88 @@ name: CI
 on:
   push:
     branches: [main]
+    tags:
+      - "v*"
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/tags/') && format('cli-ci-{0}-{1}', github.ref, github.run_id) || format('cli-ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test-and-build:
+  changes:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    timeout-minutes: 5
+    outputs:
+      native_changed: ${{ steps.filter.outputs.native_changed }}
     steps:
       - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "native_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_ref="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$base_ref" ] || ! changed=$(git diff --name-only "$base_ref" "${{ github.sha }}" 2>/dev/null) || [ -z "$changed" ]; then
+            echo "native_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$changed"
+          if grep -qE '^(rust/|scripts/build_native_wheel\.py$|pyproject\.toml$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            echo "native_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  fast-ci:
+    name: Fast CI (Python 3.12 + Rust + xdist)
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
       - name: Lint with ruff
         run: uvx 'ruff>=0.11,<1' check src tests scripts/build_native_wheel.py
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
         run: cargo test && cargo build --release
-      - name: Run pytest (native required)
+      - name: Create venv and install worldflux-cli[all] + test tools
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7'
+      - name: Run pytest (native required, parallel)
         env:
           WORLDFLUX_REQUIRE_NATIVE: "1"
-        run: uv run --python ${{ matrix.python-version }} --with-editable . --with 'pytest>=8,<10' --with 'PyYAML>=6,<7' --extra all pytest tests -q
-      - name: Run native & chaos tests (pure-Python fallback)
+        run: .venv/bin/pytest -n auto tests -q
+      - name: Run native & chaos & v370 tests (pure-Python fallback, parallel)
         env:
           WORLDFLUX_DISABLE_NATIVE: "1"
-        run: uv run --python ${{ matrix.python-version }} --with-editable . --with 'pytest>=8,<10' --with 'PyYAML>=6,<7' --extra all pytest tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py -q
+        run: .venv/bin/pytest -n auto tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
       - name: Build pure wheel and sdist (Python 3.12)
-        if: matrix.python-version == '3.12'
+        if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
         run: |
           uv build --out-dir dist
           python - <<'PY'
@@ -55,13 +104,59 @@ jobs:
           print("Pure wheel and sdist verified binary-free.")
           PY
       - name: Upload dist artifact
-        if: matrix.python-version == '3.12'
+        if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: worldflux-cli-pure-dist
           path: dist/*
+          retention-days: 7
+      - name: Upload internal Linux .so for Python matrix
+        if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-linux-so
+          path: rust/worldflux_core/target/release/libworldflux_core.so
+          retention-days: 1
+
+  python-matrix:
+    needs: [changes, fast-ci]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: internal-linux-so
+          path: rust/worldflux_core/target/release
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Create venv and install worldflux-cli[all] + test tools
+        run: |
+          uv venv --python ${{ matrix.python-version }} .venv
+          uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7'
+      - name: Run pytest (native required, parallel)
+        env:
+          WORLDFLUX_REQUIRE_NATIVE: "1"
+        run: .venv/bin/pytest -n auto tests -q
+      - name: Run native & chaos & v370 tests (pure-Python fallback, parallel)
+        env:
+          WORLDFLUX_DISABLE_NATIVE: "1"
+        run: .venv/bin/pytest -n auto tests/test_worldflux_core_native.py tests/test_zero_crash_chaos.py tests/test_v360_wheel_and_fastpath.py tests/test_v370_systemic_invariants.py -q
 
   build-native-linux-wheels:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -75,10 +170,15 @@ jobs:
       image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Rust stable toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
         run: cargo test && cargo build --release
@@ -131,8 +231,11 @@ jobs:
         with:
           name: worldflux-cli-wheel-linux-${{ matrix.arch }}
           path: dist/*.whl
+          retention-days: 7
 
   build-native-desktop-wheels:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -150,11 +253,19 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust/worldflux_core -> target"
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
         env:
@@ -168,3 +279,4 @@ jobs:
         with:
           name: worldflux-cli-wheel-${{ matrix.name }}
           path: dist/*.whl
+          retention-days: 7
