@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import ipaddress
 import math
 import re
@@ -93,6 +94,7 @@ def normalize_key(key: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", words).strip("_").lower()
 
 
+@lru_cache(maxsize=4096)
 def sensitive_category(key: str) -> str | None:
     """Return a fixed category, never the source's potentially identifying key text."""
     if key in _SAFE_FIELDS:
@@ -260,7 +262,18 @@ def _card_checksum(token: str) -> bool:
     return total % 10 == 0
 
 
+@lru_cache(maxsize=4096)
+def _scrub_text_cached(value: str) -> tuple[str, int]:
+    return _scrub_text_impl(value)
+
+
 def scrub_text(value: str) -> tuple[str, int]:
+    if len(value) <= 128:
+        return _scrub_text_cached(value)
+    return _scrub_text_impl(value)
+
+
+def _scrub_text_impl(value: str) -> tuple[str, int]:
     text, hits = _mask_mailboxes(value)
 
     def replace_valid(match: re.Match[str]) -> str:
@@ -306,20 +319,48 @@ def strip_biometrics(value: Any, found_keys: set[str]) -> tuple[Any, int]:
             found_keys.add("inline_pii_value")
         return result, count
 
-    if isinstance(value, list):
+    if type(value) is list:
+        # Fast path for pure numeric/bool/None robotics vectors (avoids millions of recursive calls).
+        all_primitive = True
+        for item in value:
+            ti = type(item)
+            if ti is not float and ti is not int and ti is not bool and item is not None:
+                all_primitive = False
+                break
+        if all_primitive:
+            return list(value), 0
         total = 0
         items = []
         for item in value:
-            cleaned, count = strip_biometrics(item, found_keys)
-            items.append(cleaned)
-            total += count
+            ti = type(item)
+            if ti is float or ti is int or ti is bool or item is None:
+                items.append(item)
+            else:
+                cleaned, count = strip_biometrics(item, found_keys)
+                items.append(cleaned)
+                total += count
         return items, total
 
-    if isinstance(value, dict):
+    if type(value) is dict:
         total = 0
         fields: dict[str, Any] = {}
         for raw_key, item in value.items():
-            key = str(raw_key)
+            key = raw_key if type(raw_key) is str else str(raw_key)
+            if key in _SAFE_FIELDS:
+                ti = type(item)
+                if ti is float or ti is int or ti is bool or item is None:
+                    fields[key] = item
+                    continue
+                if ti is list:
+                    all_prim = True
+                    for el in item:
+                        te = type(el)
+                        if te is not float and te is not int and te is not bool and el is not None:
+                            all_prim = False
+                            break
+                    if all_prim:
+                        fields[key] = list(item)
+                        continue
             category = sensitive_category(key)
             if category is None and key not in _SAFE_FIELDS and scrub_text(key)[1]:
                 # Dropping the entire entry also avoids collisions between masked keys.

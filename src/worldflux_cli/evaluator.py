@@ -542,11 +542,24 @@ def _as_dict(val: Any) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+_ISFINITE = math.isfinite
+
+
 def _is_finite_num(val: Any) -> bool:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    tv = type(val)
+    if tv is float:
+        return _ISFINITE(val)
+    if tv is int:
+        if -10**308 < val < 10**308:
+            return True
+        try:
+            return _ISFINITE(float(val))
+        except OverflowError:
+            return False
+    if tv is bool or not isinstance(val, (int, float)):
         return False
     try:
-        return math.isfinite(float(val))
+        return _ISFINITE(float(val))
     except OverflowError:
         return False
 
@@ -616,16 +629,37 @@ _NONFINITE_STR_TOKENS = frozenset(
 
 
 def _count_nonfinite_values(value: Any) -> int:
-    if isinstance(value, bool):
+    tv = type(value)
+    if tv is float:
+        return 0 if _ISFINITE(value) else 1
+    if tv is int or tv is bool or value is None:
         return 0
-    if isinstance(value, float):
-        return 0 if math.isfinite(value) else 1
-    if isinstance(value, str):
+    if tv is str:
         return 1 if value.strip().lower() in _NONFINITE_STR_TOKENS else 0
-    if isinstance(value, list):
-        return sum(_count_nonfinite_values(item) for item in value)
-    if isinstance(value, dict):
-        return sum(_count_nonfinite_values(v) for v in value.values())
+    if tv is list:
+        total = 0
+        for item in value:
+            ti = type(item)
+            if ti is float:
+                if not _ISFINITE(item):
+                    total += 1
+            elif ti is int or ti is bool or item is None:
+                continue
+            else:
+                total += _count_nonfinite_values(item)
+        return total
+    if tv is dict:
+        total = 0
+        for v in value.values():
+            tv2 = type(v)
+            if tv2 is float:
+                if not _ISFINITE(v):
+                    total += 1
+            elif tv2 is int or tv2 is bool or v is None:
+                continue
+            else:
+                total += _count_nonfinite_values(v)
+        return total
     return 0
 
 

@@ -25,18 +25,39 @@ from typing import Any
 from .mcap_parser import McapChannelTiming
 
 
+_RT_ISFINITE = math.isfinite
+
+
 def _is_finite_num(val: Any) -> bool:
-    if not isinstance(val, (int, float)) or isinstance(val, bool):
+    tv = type(val)
+    if tv is float:
+        return _RT_ISFINITE(val)
+    if tv is int:
+        return -10**308 < val < 10**308 or _try_isfinite(val)
+    if tv is bool or not isinstance(val, (int, float)):
         return False
+    return _try_isfinite(val)
+
+
+def _try_isfinite(val: Any) -> bool:
     try:
-        return math.isfinite(val)
+        return _RT_ISFINITE(val)
     except OverflowError:
         return False
 
 
 def _opt_num(*vals: Any) -> float | None:
     for v in vals:
-        if _is_finite_num(v):
+        if v is None:
+            continue
+        tv = type(v)
+        if tv is float:
+            if _RT_ISFINITE(v):
+                return v
+        elif tv is int:
+            if -10**308 < v < 10**308 or _try_isfinite(v):
+                return float(v)
+        elif _is_finite_num(v):
             return float(v)
     return None
 
@@ -1313,28 +1334,46 @@ def _extract_semantic_signals(fr: dict[str, Any]) -> dict[str, list[float]]:
     """Keep command, measured speed, signed linear velocity and joint state distinct."""
     out: dict[str, list[float]] = {}
     for key in ("action", "requested_action", "executed_action", "observation.state", "joint_positions"):
-        vector = _extract_float_vec(fr.get(key))
-        if vector is not None:
-            out[key] = vector
-    nav, ctrl = _as_dict(fr.get("navigation")), _as_dict(fr.get("control"))
+        raw_v = fr.get(key)
+        if raw_v is not None:
+            vector = _extract_float_vec(raw_v)
+            if vector is not None:
+                out[key] = vector
+    nav_raw = fr.get("navigation")
+    ctrl_raw = fr.get("control")
+    nav = nav_raw if type(nav_raw) is dict else {}
+    ctrl = ctrl_raw if type(ctrl_raw) is dict else {}
     raw_cmd = fr.get("cmd_vel")
-    scalars = {
-        "commanded_speed_mps": _opt_num(
-            fr.get("commanded_speed_mps"), nav.get("commanded_speed_mps"), ctrl.get("commanded_speed_mps")
-        ),
-        "ego_speed_mps": _opt_num(
-            fr.get("actual_speed_mps"), fr.get("ego_speed_mps"), nav.get("ego_speed_mps"),
-            ctrl.get("actual_speed_mps"), fr.get("speed_mps"),
-        ),
-        "commanded_linear_x": _opt_num(
-            fr.get("commanded_linear_x"), raw_cmd, _as_dict(_as_dict(raw_cmd).get("linear")).get("x"),
-            _as_dict(raw_cmd).get("x"),
-        ),
-        "actual_linear_x": _opt_num(fr.get("actual_linear_x")),
-    }
-    for key, value in scalars.items():
-        if value is not None:
-            out[key] = [value]
+    cmd_spd = _opt_num(
+        fr.get("commanded_speed_mps"),
+        nav.get("commanded_speed_mps") if nav else None,
+        ctrl.get("commanded_speed_mps") if ctrl else None,
+    )
+    if cmd_spd is not None:
+        out["commanded_speed_mps"] = [cmd_spd]
+    ego_spd = _opt_num(
+        fr.get("actual_speed_mps"),
+        fr.get("ego_speed_mps"),
+        nav.get("ego_speed_mps") if nav else None,
+        ctrl.get("actual_speed_mps") if ctrl else None,
+        fr.get("speed_mps"),
+    )
+    if ego_spd is not None:
+        out["ego_speed_mps"] = [ego_spd]
+    if raw_cmd is not None or "commanded_linear_x" in fr:
+        cmd_dict = raw_cmd if type(raw_cmd) is dict else {}
+        lin = cmd_dict.get("linear") if cmd_dict else None
+        cmd_lx = _opt_num(
+            fr.get("commanded_linear_x"),
+            raw_cmd,
+            lin.get("x") if type(lin) is dict else None,
+            cmd_dict.get("x") if cmd_dict else None,
+        )
+        if cmd_lx is not None:
+            out["commanded_linear_x"] = [cmd_lx]
+    act_lx = _opt_num(fr.get("actual_linear_x"))
+    if act_lx is not None:
+        out["actual_linear_x"] = [act_lx]
     return out
 
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.3.0 (2026-12-28)
+
+- **Performance optimizations (bit-for-bit SHA-256 parity preserved)**: Replaced the per-element Python `math.isfinite` generator in `onnx_inspector.py` with a C-speed `bytes.count(0x7F/0xFF)` IEEE-754 exponent fast-reject scanner (2.38× faster on `densenet-9.onnx`), added bounded `@lru_cache(4096)` on `redaction.py` (`sensitive_category`, short `scrub_text`) and short UTF-8 CDR string decoding in `mcap_parser.py`, added pure-numeric vector fast-paths in `redaction.py` / `mcap_parser.py` / `evaluator.py` (1.58×–1.69× faster on real manipulation MCAPs), and added a fast `--version` / `-V` short-circuit (1.52× faster cold start).
+- **Global zero-crash shield & 93-case chaos/fuzz suite (`tests/test_zero_crash_chaos.py`)**: `cli.py` cleanly shields `BrokenPipeError` (exit 0), `KeyboardInterrupt` (rc=130), `MemoryError`, `RecursionError`, `UnicodeError`, and unexpected exceptions with zero raw tracebacks (emitting structured JSON on stdout for unexpected crashes under `--format json`, including `RecursionError`/`UnicodeError` subclasses of `RuntimeError`/`ValueError`). Chaos suite verifies zero tracebacks AND semantic non-PASS oracles across empty, 1-byte, invalid UTF-8, random, truncated, fake-magic, deeply-nested, NaN/Inf, missing, directory, and conflicting inputs.
+- **Browser Web Audit UI resilience & non-blocking workers (`landing-page/app/audit/`)**: Added `AuditErrorBoundary` (`audit-error-boundary.tsx`), Dedicated Web Worker (`audit-parser.worker.ts`) wired across Single, Diff, and sequential Batch modes (with Transferable copy, clean `AbortError` cancel settlement, live elapsed timer, Cancel button, and automatic in-thread fallback), tightened `countNonFiniteInValue`, and synced FAQ version text.
+
 ## 3.2.0 (2026-12-28)
 
 - **MuJoCo `<default>` actuator & `childclass` inheritance (`sim-check`)**: Resolved inherited defaults across all standard MuJoCo actuator tags (`general`, `motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`, `muscle`, `adhesion`) with `general → tag → element` precedence and affine `gainprm`/`biasprm` extraction, removing `SR00 default.actuator` rejections on real `mujoco_menagerie` models (`spot`, `kinova_gen3`, `stretch_3`, etc.) while keeping missing/duplicate default classes and `<include>`/`<attach>`/`<replicate>` fail-closed.

@@ -22,7 +22,7 @@ from worldflux_cli.samples import PRESETS, build_warehouse_mcap_bytes  # noqa: E
 
 
 def test_version_bumped_to_3_1_0() -> None:
-    assert __version__ == "3.2.0"
+    assert __version__ == "3.3.0"
 
 
 def test_mod_gate_non_substantial_improvement() -> None:
