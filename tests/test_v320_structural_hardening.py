@@ -854,8 +854,8 @@ def test_round3_structural_regressions(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_version_is_3_3_0() -> None:
-    assert __version__ == "3.3.0"
+def test_version_is_3_4_0() -> None:
+    assert __version__ == "3.4.0"
 
 
 @pytest.mark.parametrize("cmd", ["audit", "diff", "batch", "check-input", "chunk-audit", "curate", "runtime-audit", "sim-check"])

@@ -334,6 +334,11 @@ def _count_hi_mask(buf: memoryview, start: int, step: int, n_bytes: int, min_pre
 
 def _count_nonfinite_weight_bytes(dtype: int, blob: bytes | memoryview) -> int:
     # A short trailing element is a storage error. Only count complete numbers.
+    from ._native import count_nonfinite_weights as _native_nf
+
+    native_hit = _native_nf(dtype, blob)
+    if native_hit is not None:
+        return native_hit
     mv = memoryview(blob)
     if dtype in (1, 14):  # float32 / complex64
         n_bytes = (len(mv) // 4) * 4

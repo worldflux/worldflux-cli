@@ -91,6 +91,8 @@ for _fname in ("empty.mcap", "onebyte.mcap", "badutf8.mcap", "rand.mcap", "trunc
     CHAOS_SPECS.append(("sanitize", _fname, []))
 for _fname in ("empty.mcap", "onebyte.mcap", "badutf8.mcap", "rand.mcap", "trunc_magic.mcap"):
     CHAOS_SPECS.append(("check-input", _fname, ["--format", "json"]))
+for _fname in ("empty.mcap", "onebyte.mcap", "badutf8.mcap", "rand.mcap", "trunc_magic.mcap", "bad_len.mcap", "fake_png.mcap"):
+    CHAOS_SPECS.append(("summary", _fname, ["--format", "json"]))
 
 
 @pytest.mark.parametrize(("cmd", "fname", "extra"), CHAOS_SPECS)
