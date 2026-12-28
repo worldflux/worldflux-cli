@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from dataclasses import dataclass, field
+from functools import lru_cache
 import bz2
 import csv
 import errno
@@ -444,6 +445,11 @@ def _cdr_align(offset: int, align: int) -> int:
     return offset if rem == 0 else offset + (align - rem)
 
 
+@lru_cache(maxsize=4096)
+def _decode_cdr_utf8_cached(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace")
+
+
 def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True, *, require_nul: bool = False) -> tuple[str, int]:
     endian = "<" if little_endian else ">"
     off = _cdr_align(off, 4)
@@ -458,7 +464,8 @@ def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True, *, require_n
         raise ValueError("CDR string missing NUL terminator")
     if raw.endswith(b"\x00"):
         raw = raw[:-1]
-    return raw.decode("utf-8", errors="replace"), off + length
+    decoded = _decode_cdr_utf8_cached(raw) if len(raw) <= 128 else raw.decode("utf-8", errors="replace")
+    return decoded, off + length
 
 
 def _cdr_read_header(buf: bytes, off: int, little_endian: bool = True, *, require_nul: bool = False) -> tuple[float, str, int]:
@@ -2609,17 +2616,41 @@ _NONFINITE_TOKEN_STRINGS = frozenset(
 )
 
 
+_ISFINITE = math.isfinite
+
+
 def _count_nonfinite_tokens(value: Any) -> int:
-    if isinstance(value, bool):
+    tv = type(value)
+    if tv is float:
+        return 0 if _ISFINITE(value) else 1
+    if tv is int or tv is bool or value is None:
         return 0
-    if isinstance(value, float):
-        return 0 if math.isfinite(value) else 1
-    if isinstance(value, str):
+    if tv is str:
         return 1 if value.strip().lower() in _NONFINITE_TOKEN_STRINGS else 0
-    if isinstance(value, list):
-        return sum(_count_nonfinite_tokens(item) for item in value)
-    if isinstance(value, dict):
-        return sum(_count_nonfinite_tokens(v) for v in value.values())
+    if tv is list:
+        total = 0
+        for item in value:
+            ti = type(item)
+            if ti is float:
+                if not _ISFINITE(item):
+                    total += 1
+            elif ti is int or ti is bool or item is None:
+                continue
+            else:
+                total += _count_nonfinite_tokens(item)
+        return total
+    if tv is dict:
+        total = 0
+        for v in value.values():
+            tv2 = type(v)
+            if tv2 is float:
+                if not _ISFINITE(v):
+                    total += 1
+            elif tv2 is int or tv2 is bool or v is None:
+                continue
+            else:
+                total += _count_nonfinite_tokens(v)
+        return total
     return 0
 
 

@@ -6616,23 +6616,82 @@ def _resolve_error_exit_code() -> int:
     return 2
 
 
+def _argv_wants_json(argv: Sequence[str] | None) -> bool:
+    tokens = list(argv) if argv is not None else sys.argv[1:]
+    for i, tok in enumerate(tokens):
+        if tok == "--format=json":
+            return True
+        if tok == "--format" and i + 1 < len(tokens) and tokens[i + 1] == "json":
+            return True
+        if tok == "--json":
+            # Only treat bare --json as stdout JSON when not followed by a filename-like arg
+            if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
+                return True
+    return False
+
+
+def _emit_shielded_error(exc: BaseException, *, argv: Sequence[str] | None, supports_force: bool) -> int:
+    is_expected = (
+        isinstance(exc, (FileNotFoundError, FileExistsError, ValueError, RuntimeError, OSError))
+        and not isinstance(exc, (RecursionError, UnicodeError))
+    )
+    msg = _format_cli_error(exc, supports_force=supports_force)
+    if isinstance(exc, MemoryError):
+        msg = "Input exceeds available memory. Retry with a smaller slice or stream chunks with `wflux batch`."
+    elif isinstance(exc, RecursionError):
+        msg = "Input nesting depth exceeded safe limits. Flatten the JSON/XML structure and retry."
+    elif isinstance(exc, UnicodeError):
+        msg = f"Input contains invalid text encoding: {exc}. Re-encode as UTF-8 or pass binary container format."
+    elif not is_expected:
+        msg = f"Unexpected internal error ({type(exc).__name__}): {exc}. Re-run with WORLDFLUX_DEBUG=1 for diagnostics."
+    rc = _resolve_error_exit_code()
+    # Keep expected validation/IO errors on stderr so stdout stays strictly reserved for command results.
+    # For unexpected crashes in --format json mode, emit structured JSON on stdout (no raw traceback).
+    if not is_expected and _argv_wants_json(argv):
+        print(json.dumps({"ok": False, "status": "ERROR", "exit_code": rc, "error": msg, "error_type": type(exc).__name__}))
+    else:
+        print(msg, file=sys.stderr)
+    return rc
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Invoke CLI with clean user-facing error handling (bypassed when WORLDFLUX_DEBUG=1)."""
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    # Ultra-fast version short-circuit (skips building the full 70+ subcommand parser tree).
+    if raw_argv in (["--version"], ["-V"]):
+        print(f"wflux {__version__}")
+        raise SystemExit(0)
     if os.environ.get("WORLDFLUX_DEBUG", "").strip() == "1":
         parser = build_parser()
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
         return int(args.func(args))
     args: argparse.Namespace | None = None
     try:
         parser = build_parser()
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
         return int(args.func(args))
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
     except KeyboardInterrupt:
         print("wflux aborted by user.", file=sys.stderr)
         return 130
-    except (FileNotFoundError, FileExistsError, ValueError, RuntimeError, OSError) as exc:
-        print(_format_cli_error(exc, supports_force=bool(args is not None and hasattr(args, "force"))), file=sys.stderr)
-        return _resolve_error_exit_code()
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) else 2
+    except Exception as exc:
+        return _emit_shielded_error(
+            exc,
+            argv=raw_argv,
+            supports_force=bool(args is not None and hasattr(args, "force")),
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

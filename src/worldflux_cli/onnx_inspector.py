@@ -312,23 +312,62 @@ def _integers(value: int | memoryview, signed: bool = True) -> Iterator[int]:
         yield _to_signed_int64(item) if signed else item
 
 
+def _count_hi_mask(buf: memoryview, start: int, step: int, n_bytes: int, min_prev: int) -> int:
+    """Exact C-speed IEEE-754 non-finite count: fast-rejects via bytes.count (0x7F/0xFF)."""
+    exps = buf[start:n_bytes:step].tobytes()
+    c7f = exps.count(0x7F)
+    cff = exps.count(0xFF)
+    if c7f == 0 and cff == 0:
+        return 0
+    bad = 0
+    prev_off = start - 1
+    for target in (0x7F, 0xFF):
+        if (target == 0x7F and c7f == 0) or (target == 0xFF and cff == 0):
+            continue
+        pos = exps.find(target, 0)
+        while pos != -1:
+            if buf[prev_off + pos * step] >= min_prev:
+                bad += 1
+            pos = exps.find(target, pos + 1)
+    return bad
+
+
 def _count_nonfinite_weight_bytes(dtype: int, blob: bytes | memoryview) -> int:
     # A short trailing element is a storage error. Only count complete numbers.
-    fmt = {1: "<f", 14: "<f", 11: "<d", 15: "<d", 10: "<e", 16: "<H"}.get(dtype)
-    if fmt:
-        size = struct.calcsize(fmt)
-        values = struct.iter_unpack(fmt, memoryview(blob)[: len(blob) // size * size])
-        if dtype == 16:
-            return sum((bits & 0x7F80) == 0x7F80 for (bits,) in values)
-        return sum(not math.isfinite(x) for (x,) in values)
+    mv = memoryview(blob)
+    if dtype in (1, 14):  # float32 / complex64
+        n_bytes = (len(mv) // 4) * 4
+        return 0 if n_bytes == 0 else _count_hi_mask(mv, 3, 4, n_bytes, 0x80)
+    if dtype in (11, 15):  # float64 / complex128
+        n_bytes = (len(mv) // 8) * 8
+        return 0 if n_bytes == 0 else _count_hi_mask(mv, 7, 8, n_bytes, 0xF0)
+    if dtype == 10:  # float16
+        n_bytes = (len(mv) // 2) * 2
+        if n_bytes == 0:
+            return 0
+        his = mv[1:n_bytes:2].tobytes()
+        bad = 0
+        for b in range(256):
+            if (b & 0x7C) == 0x7C:
+                bad += his.count(b)
+        return bad
+    if dtype == 16:  # bfloat16
+        n_bytes = (len(mv) // 2) * 2
+        return 0 if n_bytes == 0 else _count_hi_mask(mv, 1, 2, n_bytes, 0x80)
     if dtype == 17:
-        return sum((b & 0x7F) == 0x7F for b in blob)
+        raw = mv.tobytes()
+        return raw.count(0x7F) + raw.count(0xFF)
     if dtype in (18, 20):
-        return sum(b == 0x80 for b in blob)
+        return mv.tobytes().count(0x80)
     if dtype == 19:
-        return sum((b & 0x7C) == 0x7C for b in blob)
+        raw = mv.tobytes()
+        bad = 0
+        for b in range(256):
+            if (b & 0x7C) == 0x7C:
+                bad += raw.count(b)
+        return bad
     if dtype == 24:
-        return sum(b == 0xFF for b in blob)
+        return mv.tobytes().count(0xFF)
     return 0
 
 
