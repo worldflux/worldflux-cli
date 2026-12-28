@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from worldflux_cli import __version__
 from worldflux_cli.cli import _atomic_write_text, main, run_cli
 from worldflux_cli.evaluator import (
     _REPRO_SAMPLE_KEYS,
@@ -154,7 +155,7 @@ def test_package_version_matches_pyproject_toml() -> None:
         version = match.group(1)
     else:
         version = tomllib.loads(raw)["project"]["version"]
-    assert version == worldflux_cli.__version__ == "3.7.0"
+    assert version == worldflux_cli.__version__ == "3.7.1"
 
 
 def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -196,7 +197,8 @@ def test_read_bounded_input_bytes_mcp_root_and_error_hint(tmp_path: Path, monkey
     lic = (Path(__file__).resolve().parents[1] / "LICENSE").read_text(encoding="utf-8")
     assert lic.startswith("Business Source License 1.1")
     assert "Licensor: yoshihyoda (WorldFlux)" in lic
-    assert "WorldFlux CLI (worldflux-cli) v3.0.0" in lic
+    assert f"WorldFlux CLI (worldflux-cli) v{__version__}" in lic
+    assert "OSI-approved" in lic
     assert "Additional Use Grant:" in lic
     assert "Change Date: 2030-12-27" in lic
     assert "Change License: Apache-2.0" in lic

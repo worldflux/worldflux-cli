@@ -7,7 +7,7 @@ Parameters
 
 Licensor: yoshihyoda (WorldFlux)
 
-Licensed Work: WorldFlux CLI (worldflux-cli) v3.0.0
+Licensed Work: WorldFlux CLI (worldflux-cli) v3.7.1
 The Licensed Work is copyright (c) 2026 yoshihyoda.
 
 Additional Use Grant:
@@ -25,6 +25,13 @@ it in advisory-only mode, provided that:
 
 (b) you do not operate the Licensed Work as part of a service
     provided to a third party.
+
+You may additionally use the Licensed Work, without payment,
+to run CI/CD checks and merge gates on publicly accessible
+open-source repositories distributed under an OSI-approved
+open-source license, provided that you do not operate the
+Licensed Work as part of a hosted or managed service provided
+to a third party.
 
 Nothing in this Additional Use Grant limits any right otherwise
 granted under this License, including the rights to copy,
