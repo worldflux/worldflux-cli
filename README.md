@@ -1,78 +1,67 @@
-# worldflux-cli
+# worldflux-cli (`wflux`)
 
-[Docs](https://worldflux.ai/docs) · [Local Browser Inspector (/audit)](https://worldflux.ai/audit) · [Benchmarks](https://worldflux.ai/benchmark) · [Safety CI Guides](https://worldflux.ai/guides) · [GitHub Source](https://github.com/worldflux/worldflux-cli) · [GitHub Action](https://github.com/worldflux/safety-gate-action)
+[![PyPI](https://img.shields.io/pypi/v/worldflux-cli?label=PyPI)](https://pypi.org/project/worldflux-cli/)
+[![Python](https://img.shields.io/badge/python-3.10%20--%203.14-blue)](https://pypi.org/project/worldflux-cli/)
+[![Browser Inspector](https://img.shields.io/badge/zero--upload-worldflux.ai%2Faudit-0f766e)](https://worldflux.ai/audit)
+[![GitHub Action](https://img.shields.io/badge/CI-safety--gate--action%40v2-111827)](https://github.com/worldflux/safety-gate-action)
 
-Quick demo with zero global install: `uvx --from worldflux-cli wflux quickstart --demo --format text`
+**The deterministic, zero-upload merge gate for Physical AI & robotics.**  
+Audit and diff **ROS 2 (`.mcap`/`.db3`), ROS 1 (`.bag`), LeRobot (`.parquet`/`.jsonl`), MuJoCo/URDF sim configs, and `.onnx` policies** locally on CPU — with **Rust-accelerated 4-OS native wheels (`v3.7.0`)** and **0 bytes uploaded**.
 
-Compare two robot recordings, identify which engineering checks regressed, and export evidence for human review. Run locally on a CPU. Start with synthetic data without a robot or cloud account.
+[Docs](https://worldflux.ai/docs) · [Browser Inspector (`/audit`)](https://worldflux.ai/audit) · [Benchmarks](https://worldflux.ai/benchmark) · [Safety CI Guides](https://worldflux.ai/guides) · [GitHub Action](https://github.com/worldflux/safety-gate-action)
 
-Use `wflux mod-gate` to review a change against a released recording, `wflux runtime-audit` to investigate command and feedback anomalies, and `wflux diff` to identify regressions or incomparable inputs.
+---
 
-**Scope and limitations**
+## 10-Second Demo (Zero Global Install, No Robot Needed)
 
-WorldFlux provides engineering screening and evidence-generation tools. Its results do not establish physical safety, regulatory conformity, certification, or a legal determination of substantial modification.
+```sh
+uvx --from worldflux-cli wflux quickstart --demo --format text
+```
 
-`RELEASE_APPROVED` means that the configured engineering gate passed for the available evidence. It does not constitute authorization to release a machine, a safety certification, or approval by a regulator. Responsibility for release decisions remains with the authorized human reviewer.
+Or install `v3.7.0` with prebuilt Rust native wheels (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `amd64`):
 
-**Experimental features**
+```sh
+python -m pip install "worldflux-cli[all]"
+wflux diff baseline.mcap candidate.mcap --profile iso15066 --fail-on regression-or-incomparable
+```
 
-This distribution includes 93 supplementary standards-oriented commands and 98 `init-*` commands, of which three are core setup commands and 95 are additional integration templates. Supplementary checks and templates are experimental screening aids requiring independent review. Their presence does not imply validated coverage of the referenced standards.
+```text
+COMPARABILITY : COMPARABLE (12/12 checks evaluated)
+VERDICT       : REGRESSION_DETECTED (exit 2)
+  ✗ P09 glare-speed-limit  worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s
+  ✓ P01-P08, P10-P12       11/11 passed
+EVIDENCE      : change.html · change.json · worldflux.sarif (SHA-256 verified)
+```
 
-The legacy command name `nom-004-stps-2020` refers to an experimental check associated with the draft PROY-NOM-004-STPS-2020. Its name and generated labels must not be interpreted as evidence that this draft is an enacted standard or that the checks establish compliance. Verify the applicable edition and legal status independently. The official Mexican standards catalogue lists NOM-004-STPS-1999 as in force at the time of this release review.
+> **Why teams gate Physical AI in CI:** In our empirical audit of **50 public Hugging Face LeRobot datasets** (`3.11M` downloads, `3.02M` episodes, `2.81B` frames — [raw data](https://worldflux.ai/samples/lerobot_50_safety_audit.json)), **58.0%** used synthetic uniform timestamps, **12.0%** had `>= 2%` action spikes, **8.0%** had sustained joint freezes (`k >= 4`), and **6.0%** had `>= 10%` duplicate frames.
 
-**Data handling**
+---
 
-The installed CLI can perform the local sample, inspection and comparison workflow without uploading recordings. Package installation, hosted CI, external timestamp requests, agent clients and artifact publishing can involve network communication. Review your environment and sharing settings before processing private data.
-
-**Licensing and non-retroactivity**
-
-WorldFlux CLI v3.4.0 is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
-
-Non-production use is free. The Additional Use Grant permits limited internal evaluation and advisory-only CI/CD under the conditions in the license. Production gating and commercial operation of the CLI for third-party audit or hosted services require a separate commercial license unless otherwise permitted by the applicable license.
-
-The Change Date is 2030-12-27 and the Change License is Apache-2.0, subject to the earlier conversion provision in the license.
-
-Versions v2.6.0 through v2.6.3 were released under Apache-2.0. This transition does not revoke, restrict or otherwise alter rights previously granted for those versions. Copies and modifications of those earlier versions remain subject to their applicable license terms.
-
-Check `wflux --version` and the LICENSE accompanying the version you actually install. The unversioned installation command below selects the available PyPI release. To evaluate this checkout before its publication, install it from the repository root with `python -m pip install .` in a fresh environment.
-
-## Core commands
+## Core Commands
 
 | Workflow | Command | What you get |
-| --- | --- | --- |
-| Review a robot modification | `wflux mod-gate baseline.jsonl candidate.jsonl --mass-kg 85 --format json --out change.json` | A change assessment, triggered checks and a SHA-256 evidence digest. Use the actual robot mass. |
-| Check a modification receipt | `wflux verify-mod-gate change.json` | An unsigned integrity check of the exported receipt. |
-| Investigate runtime anomalies | `wflux runtime-audit candidate.jsonl` | Findings on command clamping, stale feedback and other runtime anomalies. |
-| Compare recordings in CI | `wflux diff baseline.jsonl candidate.jsonl --fail-on regression-or-incomparable` | Exit 2 for a detected regression and 3 for incomparable inputs. Check the current receipt to distinguish findings from execution errors. |
+| :--- | :--- | :--- |
+| Compare recordings in CI | `wflux diff baseline.jsonl candidate.jsonl --fail-on regression-or-incomparable` | Exit `2` for a detected regression and `3` for incomparable inputs. Check the current receipt to distinguish findings from execution errors. |
 | Inspect a recording | `wflux inspect candidate.jsonl --report audit.html` | Individual check results and an offline HTML report. |
-| Evaluate a release gate | `wflux gate candidate.jsonl` | An engineering recommendation based on the available evidence. |
-| Review a fleet | `wflux batch ./rollouts/` | Aggregated findings across recordings. |
-| Export an evidence bundle | `wflux compliance-pack ./rollouts/ --out-dir evidence` | Reports, policy settings, artifact hashes and a manifest. |
-| Prepare a customer review | `wflux client-deliverable --help` | Options for assembling a review package with supporting evidence. |
-| Set up CI and policy | `wflux init-action`, `wflux init-gitlab`, `wflux init-policy` | GitHub Actions, GitLab CI and editable policy templates. |
-| Inspect models and datasets | `wflux inspect-onnx`, `wflux curate`, `wflux chunk-audit`, `wflux sim-check` | Static model, dataset, action-chunk and simulation checks. |
+| Audit LeRobot / MCAP datasets | `wflux curate ./datasets/ --fail-on-issues` | Detects frozen joints, idle episodes, duplicate frames, and IQR jerk outliers before training. |
+| Audit VLA action chunks | `wflux chunk-audit candidate.mcap --chunk-size 16 --control-hz 30` | Flags chunk-boundary snaps, inference stalls, and stale action repeats. |
+| Investigate runtime anomalies | `wflux runtime-audit candidate.jsonl` | Findings on command clamping, stale feedback, and runtime anomalies. |
+| Evaluate a release gate | `wflux gate candidate.jsonl` | Engineering recommendation across nominal + counterfactual sweeps. |
+| Review a robot modification | `wflux mod-gate baseline.jsonl candidate.jsonl --mass-kg 85 --format json --out change.json` | Change assessment, triggered checks, and SHA-256 evidence digest. Use actual robot mass. |
+| Check a modification receipt | `wflux verify-mod-gate change.json` | Unsigned integrity check of the exported receipt. |
+| Review a fleet | `wflux batch ./rollouts/` | Aggregated findings across recordings with optional SARIF/JUnit/CSV/HTML heatmap. |
+| Inspect models & sim configs | `wflux inspect-onnx`, `wflux check-onnx-budget`, `wflux sim-check` | Static ONNX weight/NaN/latency budget checks (`--measure` for real local p50/p95) and URDF/MJCF/sim-config validation. |
+| Export an evidence bundle | `wflux compliance-pack ./rollouts/ --out-dir evidence` | Reports, policy settings, artifact hashes, and a manifest. |
 | Control data sharing | `wflux sanitize --help` | Local filtering and telemetry-only export options. |
 | Verify and sign evidence | `wflux verify`, `wflux sign`, `wflux verify-sig` | Evidence digest verification and optional signing. |
-| Try a synthetic example | `wflux quickstart --demo --dir demo --no-ci` | A local demo recording and policy without creating a CI workflow. |
+| Set up CI and policy | `wflux init-action`, `wflux init-gitlab`, `wflux init-policy` | GitHub Actions, GitLab CI, and editable policy templates. |
+| Try a synthetic example | `wflux quickstart --demo --dir demo --no-ci` | Local demo recording and policy without creating a CI workflow. |
 
-## Input limits
+---
 
-The CLI supports ten standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`, `Range`, `Accel`, `AccelStamped`), a `512 MiB` raw input pre-read guard and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames).
+## Try a Passing Run (2 Minutes)
 
-Pre-filter larger bags, `PointCloud2` or custom CDR messages with `mcap filter`. The `--ignore-non-kinematic` option skips recognized auxiliary topics (including `/tf`, `/rosout`, `/parameter_events`, and `/events/write_split`) only after chunk decompression.
-
-### Known limitations (`v3.4.0`)
-
-- **`.parquet` sanitize output not supported**: `wflux sanitize` writes sanitized `.mcap`, `.jsonl`, and `.json` files (including `--ignore-non-kinematic`). Rewriting `.parquet` outputs fails closed with exit code `2` to preserve zero mandatory runtime dependencies.
-- **Static ONNX latency when `--measure` is omitted**: `wflux check-onnx-budget` defaults to a static parameter/node heuristic (`heuristic_estimate: true`). Pass `--measure` (with optional `onnxruntime` and `numpy`) to benchmark real local p50/p95 inference latency (`heuristic_estimate: false`).
-- **Ten-schema ROS 2 CDR boundary**: Valid MCAPs containing only unsupported schemas (for example, `std_msgs/msg/String` or custom service events) pass MCAP integrity checks and fail closed with exit code `2` unless pre-filtered with `mcap filter`.
-- **Validation scope**: Current hardening is verified against public robotics datasets (including fresh multi-episode LeRobot v3.0, MJCF, ONNX Model Zoo, and `ros2/rosbag2` MCAP suites) plus adversarial controls. Customer proprietary logs and formal legal sign-off are not yet included; screening outputs do not establish physical safety or regulatory conformity.
-
-## Try a passing run
-
-Start in an empty folder with **Python 3.10+**. The demo uses synthetic data and needs no robot, model runtime or optional dependencies.
-
-If you need a virtual environment, create one with `python -m venv .venv`. Activate it with `. .venv/bin/activate` in a POSIX shell or `.\.venv\Scripts\Activate.ps1` in PowerShell.
+Start in an empty folder with **Python 3.10+**. The demo uses synthetic data and needs no robot, model runtime, or optional dependencies.
 
 ```sh
 python -m pip install worldflux-cli
@@ -82,11 +71,11 @@ wflux inspect baseline.jsonl --format text --report audit.html
 wflux gate baseline.jsonl --format text
 ```
 
-Expect **PASS 12/12** on three frames with a minimum clearance of **1.88 m**. Open `audit.html` to review individual checks. The gate also evaluates four simulated changes to the recorded signals and prints `RELEASE_APPROVED`. These are engineering screens. They cannot establish physical safety or regulatory compliance.
+Expect **PASS 12/12** on three frames with a minimum clearance of **1.88 m**. Open `audit.html` to review individual checks. The gate also evaluates four simulated changes to the recorded signals and prints `RELEASE_APPROVED`. These are engineering screens and do not establish physical safety or regulatory compliance.
 
-## Find and correct one regression
+## Find and Correct One Regression
 
-Use only the synthetic demo in this empty folder. Keep `baseline.jsonl` unchanged. The command below changes only `navigation.ego_speed_mps` on **line 2, tick 1** of the synthetic candidate. It sets the recorded speed to 1.08 m/s during glare. Paste the entire block into PowerShell or a POSIX shell. It stops if `trial/` exists.
+Keep `baseline.jsonl` unchanged. The command below changes only `navigation.ego_speed_mps` on **line 2, tick 1** of the synthetic candidate to `1.08 m/s` during glare:
 
 ```sh
 python -c "
@@ -102,74 +91,61 @@ with open('trial/candidate.jsonl', 'x', newline='\n') as out:
 "
 ```
 
-**Both checks should exit 2** on this candidate. Run them one at a time if your shell stops on an error.
+**Both checks exit `2`** on this candidate:
 
 ```sh
 wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
 wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
 ```
 
-Look for `worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s`. The recordings are `COMPARABLE` with all 12 checks evaluated. Only **P09** regressed. Open `trial/change.html` to review the comparison.
+Look for `worst tick 1: 1.08 m/s (glare=true) vs <= 1.00 m/s`. The recordings are `COMPARABLE` with all 12 checks evaluated; only **P09** regressed.
 
-**Keep the failed run.** Copy the whole folder before making any edits. This command preserves the candidate, both JSON reports and the HTML comparison. It stops if `blocked/` already exists.
+**Preserve the failed run**, then edit `trial/candidate.jsonl` tick 1 `ego_speed_mps` from `1.08` → `0.98` and re-run both commands: both now exit **`0`** (`PASS 12/12` and `CLEAN / IMPROVED`).
 
-```sh
-python -c "from shutil import copytree; copytree('trial', 'blocked')"
-```
-
-**Correct the synthetic example.** In `trial/candidate.jsonl` on line 2 (`"tick": 1`), change only `navigation.ego_speed_mps` from `1.08` to `0.98`. Keep the glare flag, reference and policy unchanged. For a real failure, retain the original evidence, investigate the controller and collect a new recording.
-
-Run the **same commands** again. They refresh the reports in `trial/` and leave `blocked/` untouched.
-
-```sh
-wflux inspect trial/candidate.jsonl --fail-on any-failure --format text --json trial/finding.json
-wflux diff baseline.jsonl trial/candidate.jsonl --fail-on regression-or-incomparable --format text --json trial/change.json --report trial/change.html
-```
-
-Both commands should now exit **0**. Expect `PASS 12/12` and `CLEAN / IMPROVED`.
-
-### Distinguish a finding from an execution error
+### Distinguish a Finding from an Execution Error
 
 | Result | Exit | Evidence from this invocation |
-| --- | --- | --- |
-| Completed audit with failing glare check | 2 | `blocked/finding.json` contains `"failed_axioms": ["P09"]` and `"evaluated_count": 12` |
-| Completed comparison with regression | 2 | `blocked/change.json` has `verdict` equal to `REGRESSION_DETECTED` and `regressed_axioms` equal to `["P09"]` |
-| Corrected example | 0 | `trial/finding.json` reports `passed_count` of 12 and `trial/change.json` reports `CLEAN` |
-| Missing input | 2 | `wflux error: Input file not found` on standard error, no fresh report |
+| :--- | :--- | :--- |
+| Completed audit with failing glare check | `2` | `blocked/finding.json` contains `"failed_axioms": ["P09"]` and `"evaluated_count": 12` |
+| Completed comparison with regression | `2` | `blocked/change.json` has `verdict` equal to `REGRESSION_DETECTED` and `regressed_axioms` equal to `["P09"]` |
+| Corrected example | `0` | `trial/finding.json` reports `passed_count` of `12` and `trial/change.json` reports `CLEAN` |
+| Missing input | `2` | `wflux error: Input file not found` on stderr, no fresh report |
 
-In CI, remove `--format text` and the file output flags to read JSON directly from standard output. Require a valid report from the current process. Never interpret an old output file as evidence that a failed command completed. A strict comparison exits **3** when recordings are incompatible.
+To separate execution or input errors from `exit 2` findings in CI, set `WORLDFLUX_ERROR_EXIT_CODE=4` (any integer from `1` to `125`; unset defaults to `2`). Primary report, receipt, and signature writers write to a temporary file in the destination folder and replace the target atomically. A strict comparison exits **`3`** when recordings are incompatible.
 
-To separate execution or input errors from `exit 2` findings in CI, set `WORLDFLUX_ERROR_EXIT_CODE=4` (any integer from `1` to `125`; unset or invalid values default to `2`). Primary report, receipt, and signature writers write to a temporary file in the destination folder and replace the target atomically. If a target crosses filesystem boundaries (`EXDEV`), the write fails closed and keeps any existing output unchanged. Place destinations on a single volume.
-
-### Try a more complex case
-
-To see several failures and lost coverage at once, generate a second candidate. This comparison should exit **2** with `CONDITIONAL` coverage and five regressed checks. Inspect which signals are missing before drawing conclusions about a change.
+### Try a Multi-Failure Case
 
 ```sh
 wflux sample --preset sunset-glare --out mixed.jsonl
 wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --format text --report mixed.html
 ```
 
-## Installation and release differences
+---
 
-This checkout targets `worldflux-cli` `3.4.0` under BUSL-1.1. Install it locally with `python -m pip install .` or `python -m pip install ".[all]"` from the repository root. Once published, install this exact release with `python -m pip install "worldflux-cli[all]==3.4.0"`.
+## Installation & Native Wheels (`v3.7.0`)
 
-The [Apache-2.0 release 2.6.3](https://pypi.org/project/worldflux-cli/2.6.3/) remains available separately. To stay on that release, use `python -m pip install "worldflux-cli[all]==2.6.3"` in a separate environment. Version 2.6.3 includes bounded reads for CLI and compliance-pack operations and dynamic version reporting in SARIF and mutation reports.
-
-Check `wflux init-action --help` for `--baseline` and `--publish-sarif` before following the workflow instructions.
-
-**If you installed the original 2.6.0 wheel**, its strict export can retain nested labels in the data and file paths in the receipt. It can also replace a previous export after reading a damaged row. Keep inputs and outputs private and use a new destination for every run. Its generated CI templates and MCAP demo also differ.
+Prebuilt Rust-accelerated native wheels (`libworldflux_core`) ship automatically on PyPI for Linux `x86_64`/`aarch64` (`manylinux_2_28`), macOS `arm64`, and Windows `amd64`, with an automatic pure-Python fallback everywhere else.
 
 | Need | Installation |
-| --- | --- |
-| Core CLI, including JSONL, CSV and static ONNX checks | No required runtime dependencies beyond Python |
-| Compressed MCAP | `python -m pip install "worldflux-cli[zstd,lz4]"` |
-| Parquet | `python -m pip install "worldflux-cli[parquet]"` |
-| All supported optional Python dependencies | `python -m pip install "worldflux-cli[all]"` |
+| :--- | :--- |
+| Core CLI (JSONL, CSV, uncompressed MCAP, DB3, static ONNX) | `python -m pip install worldflux-cli` |
+| Compressed ROS 2 MCAP (`zstd` / `lz4`) | `python -m pip install "worldflux-cli[zstd,lz4]"` |
+| LeRobot `.parquet` | `python -m pip install "worldflux-cli[parquet]"` |
+| All optional Python dependencies | `python -m pip install "worldflux-cli[all]"` |
+| Legacy Apache-2.0 release (`v2.6.3`) | `python -m pip install "worldflux-cli[all]==2.6.3"` |
 
-For this checkout, use `python -m pip install ".[all]"` from the package directory. For a one-off invocation of the published package with [uv](https://docs.astral.sh/uv/guides/tools/), run `uvx --from worldflux-cli wflux --version`. Repeat the `uvx --from worldflux-cli` prefix for each command. `uvx` does not install `wflux` on your shell's search path.
+For a one-off invocation with [uv](https://docs.astral.sh/uv/guides/tools/), run `uvx --from worldflux-cli wflux --version`.
 
-The installed file checks above run locally. Package installers, hosted CI, agent clients, code-scanning uploads and optional external timestamp requests can use the network. Check your sharing settings before working with private data.
+---
+
+## Input Limits & Known Limitations (`v3.7.0`)
+
+- **ROS 2 CDR schemas**: Supports ten standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`, `Range`, `Accel`, `AccelStamped`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips auxiliary topics (`/tf`, `/rosout`, `/parameter_events`, `/events/write_split`) after chunk decompression.
+- **`.parquet` sanitize output not supported**: `wflux sanitize` writes sanitized `.mcap`, `.jsonl`, and `.json` files. Rewriting `.parquet` outputs fails closed with exit code `2` to preserve zero mandatory runtime dependencies.
+- **Static ONNX latency when `--measure` is omitted**: `wflux check-onnx-budget` defaults to a static parameter/node heuristic (`heuristic_estimate: true`). Pass `--measure` (with optional `onnxruntime` and `numpy`) to benchmark real local p50/p95 inference latency (`heuristic_estimate: false`).
+- **Validation scope**: Hardening is verified against public robotics datasets (LeRobot v3.0, MJCF, ONNX Model Zoo, `ros2/rosbag2` MCAP suites) plus adversarial controls. Customer proprietary logs and formal legal sign-off are not included.
+
+---
 
 ## Review telemetry before sharing
 
@@ -448,3 +424,25 @@ To rotate keys, generate a new key file and sign subsequent artifacts with it. K
 Use `wflux --help` for the core command list. Browse [WorldFlux Inspect](https://worldflux.ai/audit), [CI guides](https://worldflux.ai/docs) and [data handling notes](https://worldflux.ai/security) for the web tools.
 
 **License boundary**: `worldflux-cli` (`wflux`, source at [github.com/worldflux/worldflux-cli](https://github.com/worldflux/worldflux-cli)) is distributed under **Apache-2.0**. Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use `LICENSE-SDK-EVALUATION.txt` and separate terms.
+
+
+---
+
+## Scope, Experimental Features, Data Handling & Licensing
+
+### Scope and limitations
+WorldFlux provides engineering screening and evidence-generation tools. Its results do not establish physical safety, regulatory conformity, certification, or a legal determination of substantial modification. `RELEASE_APPROVED` means that the configured engineering gate passed for the available evidence; responsibility for release decisions remains with the authorized human reviewer.
+
+### Experimental features
+This distribution includes 93 supplementary standards-oriented commands and 98 `init-*` commands (three core setup commands and 95 additional integration templates). Supplementary checks and templates are experimental screening aids requiring independent review and do not imply validated coverage of referenced standards. The legacy command name `nom-004-stps-2020` refers to an experimental check associated with draft PROY-NOM-004-STPS-2020 and must not be interpreted as an enacted standard (Mexico's official catalogue lists NOM-004-STPS-1999 as in force).
+
+### Data handling
+The installed CLI performs local inspection and comparison without uploading recordings. Package installation, hosted CI, external timestamp requests, agent clients, and artifact publishing can involve network communication. Review your environment and sharing settings before processing private data.
+
+### Licensing and non-retroactivity
+`worldflux-cli` `v3.7.0` is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
+
+- Non-production use is free. The Additional Use Grant permits limited internal evaluation and advisory-only CI/CD under the conditions in `LICENSE`.
+- Production gating and commercial operation of the CLI for third-party audit or hosted services require a separate commercial license unless otherwise permitted by the applicable license.
+- The Change Date is `2030-12-27` and the Change License is `Apache-2.0`, subject to the earlier conversion provision in `LICENSE`.
+- Versions `v2.6.0` through `v2.6.3` were released under `Apache-2.0`; this transition does not revoke or alter rights granted for those versions.

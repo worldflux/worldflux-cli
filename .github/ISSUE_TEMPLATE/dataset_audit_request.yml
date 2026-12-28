@@ -1,0 +1,31 @@
+name: Public Dataset Audit / Design Partner Request
+description: Request a free audit of a public ROS 2 / LeRobot dataset or a 24h Concierge Safety Gate PR
+title: "[audit-request]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: dataset
+    attributes:
+      label: Public dataset URL or repository
+      placeholder: "e.g. https://huggingface.co/datasets/... or https://github.com/org/repo"
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Primary recording / model format
+      options:
+        - ROS 2 (.mcap / .db3)
+        - ROS 1 (.bag)
+        - Hugging Face LeRobot (.parquet / .jsonl)
+        - ONNX policy (.onnx)
+        - MuJoCo / URDF sim config
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: What regression or data-quality failure do you want CI to catch?
+      placeholder: "e.g. silent joint freezes, action-chunk boundary spikes, clearance drops under lag..."
+    validations:
+      required: true
