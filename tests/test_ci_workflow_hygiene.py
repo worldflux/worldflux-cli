@@ -171,8 +171,8 @@ def test_warm_m2_headroom_and_truth_gate_wiring() -> None:
         s.get("run", "") for s in pypi_doc["jobs"]["fast-ci-warm"]["steps"]
     )
     assert "-n 6" not in warm_step, "fast-ci-warm should leave CPU headroom for Runner.Listener"
-    assert "landing-page/node_modules" not in warm_step, (
-        "fast-ci-warm must not clone/install unused landing-page/node_modules"
+    assert "cp -cR" in warm_step and "landing-page/node_modules" in warm_step, (
+        "fast-ci-warm must clone landing-page/node_modules via APFS cp -cR for TS parity tests"
     )
 
     web_doc = yaml.safe_load(web_path.read_text(encoding="utf-8"))
