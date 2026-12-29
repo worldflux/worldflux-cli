@@ -18,7 +18,8 @@ from worldflux_cli.cli import build_parser, run_cli
 README = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
 DEMO, OWN_FILES = README.split("## Work with your own files", 1)
 DEMO, rest = DEMO.split("## Verify a conversion", 1)
-CONVERSION, remaining = rest.split("## Read the results", 1)
+CONVERSION, history = rest.split("## Verify data lineage", 1)
+LINEAGE, remaining = history.split("## Read the results", 1)
 DEMO += remaining
 CREATE_EXAMPLE = r"""
 import json
@@ -178,3 +179,27 @@ def test_readme_conversion(tmp_path, monkeypatch):
         assert run_cli(args) == code
     assert json.loads(Path("conversion.json").read_bytes())["counts"] == {"ACTION_DRIFT": 1}
     assert Path("conversion.html").is_file()
+
+
+def test_readme_lineage(tmp_path, monkeypatch):
+    import runpy
+
+    monkeypatch.chdir(tmp_path)
+    for key in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.delenv(key, raising=False)
+    create, verify = re.findall(r"```bash\n(.*?)\n```", LINEAGE, flags=re.S)
+    setup, record = create.splitlines()
+    assert setup == "python examples/lineage_cases.py trial-lineage"
+    example = Path(__file__).resolve().parents[1] / "examples/lineage_cases.py"
+    runpy.run_path(str(example))["build"](Path("trial-lineage"))
+    exe, *args = shlex.split(record)
+    assert exe == "wflux" and args[0] == "lineage"
+    assert run_cli(args) == 0
+    candidate = json.loads(Path("candidate.json").read_bytes())
+    assert candidate["verdict"] == "RECORDED"
+    exe, *args = shlex.split(verify)
+    assert exe == "wflux" and args[0] == "lineage"
+    args[args.index("$APPROVED_LINEAGE")] = candidate["lineage_sha256"]
+    assert run_cli(args) == 0
+    assert json.loads(Path("verified.json").read_bytes())["verdict"] == "VERIFIED"
+    assert Path("history.html").is_file() and Path("verified.html").is_file()

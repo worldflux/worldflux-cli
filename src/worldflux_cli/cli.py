@@ -4595,6 +4595,57 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_lineage(args: argparse.Namespace) -> int:
+    from .lineage import guard_paths, verify_lineage
+    from .lineage_report import lineage_html, lineage_summary, lineage_text
+
+    _guard_report_destinations(args)
+    outputs = [args.json, args.report]
+    publish = not args.record and _github_output_requested(args)
+    if publish:
+        outputs.append(os.environ.get("GITHUB_OUTPUT"))
+        if args.github_summary:
+            outputs.append(os.environ.get("GITHUB_STEP_SUMMARY"))
+    result = verify_lineage(args.target, args.evidence, source=args.source, expect=args.expect, record=args.record)
+    if any(outputs):
+        guard_paths(args.target, args.evidence, args.source, outputs)
+    receipt = json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    if args.json or args.report:
+        # Prepare both before replacing either. Each replacement is atomic on its filesystem.
+        from contextlib import ExitStack
+
+        with ExitStack() as staging:
+            ready = []
+            for dest in (args.report, args.json):
+                if dest:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    directory = staging.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
+                    stage = Path(directory) / "artifact"
+                    _atomic_write_text(stage, receipt if dest == args.json else lineage_html(result), newline="\n")
+                    ready.append((stage, dest))
+            for stage, dest in ready:
+                os.replace(stage, dest)
+    headline = f"WorldFlux lineage · {result['verdict']}"
+    lines = lineage_summary(result)
+    if args.format == "json":
+        print(receipt, end="")
+    elif args.format == "summary":
+        print("\n".join([headline, *lines]))
+    else:
+        print(lineage_text(result))
+    if publish:
+        _write_github_env(
+            "## " + headline + "\n\n" + "\n".join("- " + x for x in lines),
+            {"lineage_sha256": result["lineage_sha256"] or "",
+             "passed": "true" if result["verdict"] == "VERIFIED" else "false",
+             "failure_count": str(int(result["finding"] is not None)), "verdict": result["verdict"],
+             "report_sha256": result["report_sha256"], "report_path": str(args.report or ""),
+             "json_path": str(args.json or "")},
+            write_summary=args.github_summary,
+        )
+    return result["exit_code"]
+
+
 def _cmd_verify_conversion(args: argparse.Namespace) -> int:
     from .conversion import verify_conversion
     from .conversion_report import conversion_html, conversion_summary, conversion_text

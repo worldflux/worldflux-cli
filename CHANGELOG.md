@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.11.0 (2026-12-28)
+
+- Link issued delivery and conversion receipts with `wflux lineage`. Recheck current files, optionally the original, and verify a separately approved digest.
+- Trace the first broken step in deterministic JSON and offline HTML. GitHub summaries expose only aggregate results.
+
 ## 3.10.0 (2026-12-28)
 
 - Check keyed LeRobot-style JSONL and Parquet conversions, or a pair of ROS 2 JointState topics against a numeric export. Optional PyAV checks compare decoded MP4 planes and frame timing across repacks.

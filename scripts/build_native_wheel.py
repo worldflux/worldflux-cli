@@ -363,6 +363,23 @@ print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf="
             )
             if result.returncode != rc or json.loads(result.stdout)["verdict"] != verdict:
                 raise RuntimeError(f"Conversion smoke failure for {src}: {result.stderr}")
+        chain = Path(td).resolve() / "lineage"
+        subprocess.run([str(vpy), str(examples / "lineage_cases.py"), str(chain)],
+                       check=True, cwd=td, env=env)
+        lineage = [str(wflux_bin), "lineage", str(chain / "final"), "--evidence", str(chain / "evidence"),
+                   "--source", str(chain / "original"), "--format", "json"]
+        def read_chain(*flags: str, expected: int = 0):
+            check = subprocess.run([*lineage, *flags], cwd=td, env=env, capture_output=True, text=True)
+            if check.returncode != expected:
+                raise RuntimeError(f"Lineage smoke failed: {check.stderr}")
+            return json.loads(check.stdout)
+
+        pin = read_chain("--record")["lineage_sha256"]
+        if read_chain("--expect", pin)["verdict"] != "VERIFIED":
+            raise RuntimeError("Installed wheel did not verify the lineage pin")
+        (chain / "final" / "added").write_bytes(b"x")
+        if read_chain("--expect", pin, expected=1)["verdict"] != "BROKEN":
+            raise RuntimeError("Installed wheel ignored a changed delivery")
 
 
 
