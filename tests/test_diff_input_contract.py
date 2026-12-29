@@ -83,6 +83,9 @@ def test_paired_diff_cli(tmp_path, capsys, monkeypatch, case):
         sarif = json.loads((tmp_path / "diff.sarif").read_bytes())
         (finding,) = sarif["runs"][0]["results"]
         assert finding["properties"]["ci_exit_code"] == 3
+        message = finding["message"]["text"]
+        assert check["contract_sha256"] in message and pair["code"] in message
+        assert "Baseline input: PASS" not in message
         repro = json.loads((tmp_path / "repro.json").read_bytes())
         assert not repro["candidate_samples"] and not repro["baseline_samples"]
     if case == "both":
@@ -187,6 +190,9 @@ def test_indeterminate_cannot_pass(tmp_path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["input_readiness"]["candidate"]["status"] == "INDETERMINATE"
     assert "PAIR_CLOCK_UNAVAILABLE" in json.dumps(data)
+    pair = data["input_readiness"]["candidate"]["pairs"][0]
+    assert pair["code"] == "PAIR_CLOCK_UNAVAILABLE"
+    assert pair["matched"] is None and pair["status"] == "INDETERMINATE"
 
 
 @pytest.mark.parametrize("mode", ["none", "regression", "regression-or-incomparable"])
@@ -219,15 +225,19 @@ def test_pair_integrity_and_boundaries():
     a = channel(100, 0)
     b = channel(101, 10_000_000)
     rows = {"a": [(1, a)], "b": [(2, b)]}
-    check = _pair_check(pair, rows, "publish_time")
+    unavailable = _pair_check(pair, rows, "publish_time", {2})
+    assert unavailable["code"] == "PAIR_CLOCK_UNAVAILABLE"
+    assert unavailable["matched"] is None and unavailable["status"] == "INDETERMINATE"
+    check = _pair_check(pair, rows, "publish_time", set())
     assert check["status"] == "FAIL" and check["matched"] == 100
     assert check["first_unmatched_ns"] == b.publish_time_ns[-1]
+    assert check["first_unmatched_side"] == "target"
     assert check["reference_count"] == 100 and check["target_count"] == 101
     rows["b"] = [(2, channel(100, 10_000_001))]
-    assert _pair_check(pair, rows, "publish_time")["matched"] == 0
+    assert _pair_check(pair, rows, "publish_time", set())["matched"] == 0
     rows["b"].append((3, b))
-    assert _pair_check(pair, rows, "log_time")["code"] == "PAIR_CHANNEL_NOT_UNIQUE"
-    assert _pair_check(pair, {}, "log_time")["code"] == "PAIR_CHANNEL_MISSING"
+    assert _pair_check(pair, rows, "log_time", set())["code"] == "PAIR_CHANNEL_NOT_UNIQUE"
+    assert _pair_check(pair, {}, "log_time", set())["code"] == "PAIR_CHANNEL_MISSING"
     a.log_time_ns.pop()
     assert _check_clock(a, {"clock": "publish_time"})[1][0]["code"] == "CLOCK_COVERAGE_INCOMPLETE"
     b.total_messages -= 1
@@ -282,7 +292,9 @@ def test_junit_advisory_keeps_reasons_without_blocking(tmp_path, capsys, mode):
     args = inputs(tmp_path, cand="edge_11")
     path = tmp_path / "advisory.xml"
     assert run_cli(args + ["--input-contract", str(CONTRACT), "--fail-on", mode, "--junit", str(path)]) == 0
-    suite = ET.parse(path).find(".//testsuite[@name='MCAP input contract']")
+    root = ET.parse(path).getroot()
+    assert int(root.attrib["skipped"]) == len(root.findall(".//skipped"))
+    suite = root.find(".//testsuite[@name='MCAP input contract']")
     assert suite.attrib["failures"] == "0" and suite.attrib["skipped"] == "1"
     assert "PAIR_UNMATCHED" in suite.find("testcase[@name='candidate']/skipped").text
     assert "INCOMPARABLE" in capsys.readouterr().out
@@ -299,3 +311,32 @@ def test_error_context(tmp_path, capsys, side):
         (tmp_path / (side + ".mcap")).unlink()
     assert run_cli(args + ["--input-contract", str(rules)]) == 2
     assert side in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize("kind", ["directory", "oversize"])
+def test_contract_read_bounds(tmp_path, capsys, kind):
+    from worldflux_cli.input_contract import MAX_CONTRACT_BYTES
+
+    rules = tmp_path / "bad.json"
+    if kind == "directory":
+        rules.mkdir()
+    else:
+        rules.write_bytes(b" " * (MAX_CONTRACT_BYTES + 1))
+    assert run_cli(inputs(tmp_path) + ["--input-contract", str(rules)]) == 2
+    assert "Input contract bad.json" in capsys.readouterr().err
+
+
+def test_rate_failure_preserves_matches_and_junit_totals(tmp_path, capsys):
+    args = inputs(tmp_path)
+
+    def higher_rate(d):
+        d["required"]["/scan"]["min_rate_hz"] = 21
+
+    assert run_cli(args + ["--input-contract", contract(tmp_path, higher_rate)]) == 3
+    data = json.loads(capsys.readouterr().out)["input_readiness"]["candidate"]
+    assert data["status"] == "FAIL" and "RATE_BELOW_MINIMUM" in json.dumps(data)
+    assert data["pairs"][0]["status"] == "PASS" and data["pairs"][0]["matched"] == 100
+    path = tmp_path / "legacy.xml"
+    assert run_cli(args + ["--junit", str(path)]) == 0
+    root = ET.parse(path).getroot()
+    assert int(root.attrib["skipped"]) == len(root.findall(".//skipped")) > 0

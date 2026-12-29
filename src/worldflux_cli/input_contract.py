@@ -236,7 +236,8 @@ def load_input_contract(path: Path) -> tuple[dict[str, Any], str]:
 
 
 def _pair_check(
-    pair: dict[str, Any], by_topic: dict[str, list[tuple[int, McapChannelTiming]]], clock: str
+    pair: dict[str, Any], by_topic: dict[str, list[tuple[int, McapChannelTiming]]], clock: str,
+    unavailable_clocks: set[int],
 ) -> dict[str, Any]:
     """Match monotone time streams once, in order, without dropping either boundary."""
     left, right = (by_topic.get(pair[key], ()) for key in ("reference", "target"))
@@ -246,29 +247,32 @@ def _pair_check(
     if len(left) != 1 or len(right) != 1:
         return {**result, "code": "PAIR_CHANNEL_NOT_UNIQUE"}
     a, b = left[0][1], right[0][1]
-    for ch in (a, b):
-        _, issues = _check_clock(ch, {"clock": clock})
-        if issues:
-            return {**result, "code": "PAIR_CLOCK_UNAVAILABLE"}
+    if left[0][0] in unavailable_clocks or right[0][0] in unavailable_clocks:
+        return {**result, "code": "PAIR_CLOCK_UNAVAILABLE"}
     x, y = (c.log_time_ns if clock == "log_time" else c.publish_time_ns for c in (a, b))
+
+    def unmatched(side: str, stamp: int) -> None:
+        if "first_unmatched_ns" not in result:
+            result.update(first_unmatched_ns=stamp, first_unmatched_side=side)
+
     i = j = matched = 0
     limit = pair["max_skew_ns"]
     # Matching the first feasible pair leaves the longest possible suffix.
     while i < len(x) and j < len(y):
         if x[i] + limit < y[j]:
-            result.setdefault("first_unmatched_ns", x[i])
+            unmatched("reference", x[i])
             i += 1
         elif y[j] + limit < x[i]:
-            result.setdefault("first_unmatched_ns", y[j])
+            unmatched("target", y[j])
             j += 1
         else:
             matched += 1
             i += 1
             j += 1
     if i < len(x):
-        result.setdefault("first_unmatched_ns", x[i])
+        unmatched("reference", x[i])
     if j < len(y):
-        result.setdefault("first_unmatched_ns", y[j])
+        unmatched("target", y[j])
     result.update(matched=matched, reference_count=len(x), target_count=len(y))
     if matched == len(x) == len(y):
         return {**result, "status": "PASS"}
@@ -339,8 +343,16 @@ def _evaluate_channels(
     statuses = {item["status"] for role in _ROLES for item in report[role]}
     if "pairs" in contract:
         report["schemaVersion"] = PAIRED_REPORT_SCHEMA
+        # Preserve channel identity. A rate/gap violation does not invalidate the timestamps.
+        unavailable_clocks = {
+            ch["channel_id"] for item in report["required"] for ch in item["channels"]
+            if any(issue["code"] in {
+                "CLOCK_NOT_INCREASING", "CLOCK_COVERAGE_INCOMPLETE",
+                "PUBLISH_CLOCK_UNVERIFIED", "TOO_FEW_CLOCK_SAMPLES",
+            } for issue in ch["issues"])
+        }
         report["pairs"] = [
-            _pair_check(pair, by_topic, contract["required"][pair["reference"]]["clock"])
+            _pair_check(pair, by_topic, contract["required"][pair["reference"]]["clock"], unavailable_clocks)
             for pair in contract["pairs"]
         ]
         statuses.update(pair["status"] for pair in report["pairs"])

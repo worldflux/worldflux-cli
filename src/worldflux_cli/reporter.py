@@ -402,13 +402,13 @@ def recording_check_lines(report: dict[str, Any], *, failures_only: bool = False
             detail += (f" ({pair['matched']} matched within {pair['max_skew_ns']} ns, "
                        f"{pair['reference_count']} reference, {pair['target_count']} target)")
         if "first_unmatched_ns" in pair:
-            detail += f", first unmatched at {pair['first_unmatched_ns']} ns"
+            detail += f", first unmatched ({pair['first_unmatched_side']}) at {pair['first_unmatched_ns']} ns"
         lines.append(f"pair {pair['reference']} and {pair['target']}: {detail}")
     return lines
 
 
 def input_readiness_lines(
-    readiness: dict[str, Any] | None, *, failure_side: str | None = None
+    readiness: dict[str, Any] | None, *, failure_side: str | None = None, failures_only: bool = False
 ) -> list[str]:
     """Describe both inputs, or only one failed side for a JUnit testcase."""
     if not readiness:
@@ -416,8 +416,10 @@ def input_readiness_lines(
     lines = [f"Input contract: {readiness['schemaVersion']} ({readiness['contract_sha256']})"]
     for side in ((failure_side,) if failure_side else ("baseline", "candidate")):
         report = readiness[side]
+        if failures_only and report["status"] == "PASS":
+            continue
         lines.append(f"{side.capitalize()} input: {report['status']}")
-        lines.extend(recording_check_lines(report, failures_only=failure_side is not None))
+        lines.extend(recording_check_lines(report, failures_only=failures_only or failure_side is not None))
     for obs in readiness.get("observations", []):
         if failure_side and obs["side"] != failure_side:
             continue
@@ -436,7 +438,7 @@ def render_diff_sarif_report(diff: ReportDiff, *, fail_on: str = "regression") -
         missing = "; ".join(comp.missing_or_mismatched) if (comp is not None and comp.missing_or_mismatched) else "see reasons"
         detail = f"{missing}" + (f" [{reasons}]" if reasons else "")
         if diff.input_readiness:
-            detail += " | " + " | ".join(input_readiness_lines(diff.input_readiness))
+            detail += " | " + " | ".join(input_readiness_lines(diff.input_readiness, failures_only=True))
         ci_policy_gating = fail_on == "regression-or-incomparable"
         return {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -968,6 +970,7 @@ def render_junit_xml(
                 ))
         total_tests += 2
         total_failures += failed
+    root.set("skipped", str(len(root.findall("testsuite/testcase/skipped"))))
     root.set("tests", str(total_tests))
     root.set("failures", str(total_failures))
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"

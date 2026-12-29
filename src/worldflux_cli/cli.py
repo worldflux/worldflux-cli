@@ -666,14 +666,14 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     perturb_raw: list[str] = list(getattr(args, "perturb", None) or [])
     base_meta_path = getattr(args, "baseline_meta", None)
     cand_meta_path = getattr(args, "candidate_meta", None)
-    contract_path = args.input_contract
+    contract_path = getattr(args, "input_contract", None)
     if contract_path is not None:
         from .input_contract import INPUT_ERRORS, load_input_contract, read_checked_mcap
 
         try:
             contract, digest = load_input_contract(contract_path)
         except INPUT_ERRORS as exc:
-            raise ValueError(f"Input contract {contract_path.name}: {exc}") from exc
+            raise ValueError(f"Input contract {contract_path.name or contract_path}: {exc}") from exc
     fail_on = args.fail_on or ("regression-or-incomparable" if contract_path is not None else "none")
 
     def evaluate(side: str, path: Path, meta: Path | None):
@@ -683,7 +683,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             try:
                 raw, check = read_checked_mcap(path, contract, contract_path)
             except INPUT_ERRORS as exc:
-                raise ValueError(f"{side} MCAP {path.name}: {exc}") from exc
+                raise ValueError(f"{side} MCAP {path.name or path}: {exc}") from exc
         elif perturb_raw:
             if not path.exists():
                 raise FileNotFoundError(f"{side.capitalize()} file not found: {path}")
