@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .mcap_parser import McapChannelTiming, inspect_mcap_channels
+from .mcap_parser import McapChannelTiming, inspect_mcap_channels, read_bounded_input_bytes
 
 CONTRACT_SCHEMA = "wf-mcap-input-contract-v1"
 PAIRED_SCHEMA = "wf-mcap-input-contract-v2"
 REPORT_SCHEMA = "wf-mcap-input-readiness-v1"
+PAIRED_REPORT_SCHEMA = "wf-mcap-input-readiness-v2"
+INPUT_ERRORS = (OSError, ValueError, ArithmeticError, RecursionError)
 MAX_CONTRACT_BYTES = 256 * 1024
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 _ROLES = ("required", "optional")
@@ -84,6 +86,7 @@ def _parse_contract(raw: bytes) -> dict[str, Any]:
         pairs = document["pairs"]
         if not isinstance(pairs, list) or not 1 <= len(pairs) <= 16:
             raise ValueError("Expected 1 to 16 explicit time pairs.")
+        seen: set[frozenset[str]] = set()
         for pair in pairs:
             if not isinstance(pair, dict) or set(pair) != {"reference", "target", "max_skew_ns"}:
                 raise ValueError("Time pairs require reference, target and max_skew_ns.")
@@ -91,6 +94,10 @@ def _parse_contract(raw: bytes) -> dict[str, Any]:
             required = document["required"]
             if not all(_valid_text(t) and t in required for t in (a, b)) or a == b:
                 raise ValueError("Time pairs require two distinct required topics.")
+            key = frozenset((a, b))
+            if key in seen:
+                raise ValueError("Duplicate time pair (including reversed topics).")
+            seen.add(key)
             if required[a]["clock"] != required[b]["clock"]:
                 raise ValueError("Time pairs require the same clock.")
             if type(pair["max_skew_ns"]) is not int or not 0 <= pair["max_skew_ns"] < 2**64:
@@ -129,7 +136,8 @@ def _check_clock(
         "max_gap_ms": None,
         "nonincreasing_intervals": None,
     }
-    if not stamps or len(stamps) < channel.total_messages:
+    if (not stamps or len(stamps) != channel.total_messages
+            or (published and len(channel.log_time_ns) != len(stamps))):
         return clock, [_issue("CLOCK_COVERAGE_INCOMPLETE", status="INDETERMINATE")]
     if published:
         matches = sum(a == b for a, b in zip(stamps, channel.log_time_ns, strict=True))
@@ -217,12 +225,8 @@ def _empty_result(input_name: str, contract_name: str) -> dict[str, Any]:
 
 def _read_bounded(path: Path, limit: int) -> bytes:
     if not path.is_file():
-        raise ValueError("Expected a regular local file.")
-    with path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError(f"Input exceeds {limit} bytes.")
-    return raw
+        raise ValueError(f"Expected a regular local file: {path.name}")
+    return read_bounded_input_bytes(path, max_bytes=limit)
 
 
 def load_input_contract(path: Path) -> tuple[dict[str, Any], str]:
@@ -237,6 +241,8 @@ def _pair_check(
     """Match monotone time streams once, in order, without dropping either boundary."""
     left, right = (by_topic.get(pair[key], ()) for key in ("reference", "target"))
     result = {**pair, "clock": clock, "status": "INDETERMINATE", "matched": None}
+    if not left or not right:
+        return {**result, "code": "PAIR_CHANNEL_MISSING"}
     if len(left) != 1 or len(right) != 1:
         return {**result, "code": "PAIR_CHANNEL_NOT_UNIQUE"}
     a, b = left[0][1], right[0][1]
@@ -280,13 +286,15 @@ def check_mcap_input(input_path: Path, contract_path: Path) -> dict[str, Any]:
     report = _empty_result(input_path.name, contract_path.name)
     try:
         contract, _ = load_input_contract(contract_path)
-    except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
+        if "pairs" in contract:
+            report.update(schemaVersion=PAIRED_REPORT_SCHEMA, pairs=[])
+    except INPUT_ERRORS as exc:
         report["errors"] = [{"code": "CONTRACT_UNREADABLE", "detail": str(exc)}]
         return report
 
     try:
         return read_checked_mcap(input_path, contract, contract_path)[1]
-    except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
+    except INPUT_ERRORS as exc:
         report["errors"] = [{"code": "MCAP_UNREADABLE", "detail": str(exc)}]
         return report
 
@@ -330,7 +338,7 @@ def _evaluate_channels(
     ]
     statuses = {item["status"] for role in _ROLES for item in report[role]}
     if "pairs" in contract:
-        report["schemaVersion"] = "wf-mcap-input-readiness-v2"
+        report["schemaVersion"] = PAIRED_REPORT_SCHEMA
         report["pairs"] = [
             _pair_check(pair, by_topic, contract["required"][pair["reference"]]["clock"])
             for pair in contract["pairs"]

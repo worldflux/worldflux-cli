@@ -378,31 +378,49 @@ def _ratio_label(value: float | None) -> str:
     return "unavailable" if value is None else f"{value:.2f}x"
 
 
-def input_readiness_lines(readiness: dict[str, Any] | None) -> list[str]:
-    """Describe both inputs separately. Findings are not pairwise attribution."""
-    if not readiness:
-        return []
-    lines = [f"Input contract: {readiness['schemaVersion']} ({readiness['contract_sha256']})"]
-    for side in ("baseline", "candidate"):
-        report = readiness[side]
-        lines.append(f"{side.capitalize()} input: {report['status']}")
-        for item in report["required"] + report["optional"]:
+def recording_check_lines(report: dict[str, Any], *, failures_only: bool = False) -> list[str]:
+    """Format one recording without inferring attribution from display text."""
+    lines = [f"{error['code']} {error['detail']}" for error in report["errors"]]
+    for role in ("required", "optional"):
+        for item in report[role]:
+            if failures_only and item["status"] in ("PASS", "ABSENT_OPTIONAL"):
+                continue
+            lines.append(f"{role} {item['topic']}  {item['status']}")
             for issue in item["issues"]:
-                lines.append(f"{side} {item['topic']}: {issue['code']}")
+                lines.append(f"{item['topic']}: {issue['code']}")
             for channel in item["channels"]:
                 if channel["issues"]:
                     codes = ", ".join(issue["code"] for issue in channel["issues"])
                     gap = channel["clock"].get("largest_gap_ns")
                     detail = f" between {gap[0]} and {gap[1]} ns" if gap else ""
-                    lines.append(f"{side} {item['topic']} channel {channel['channel_id']}: {codes}{detail}")
-        for pair in report.get("pairs", []):
-            detail = pair.get("code", pair["status"])
-            if pair["matched"] is not None:
-                detail += f" ({pair['matched']} pairs within {pair['max_skew_ns']} ns)"
-            if "first_unmatched_ns" in pair:
-                detail += f", first unmatched at {pair['first_unmatched_ns']} ns"
-            lines.append(f"{side} {pair['reference']} / {pair['target']}: {detail}")
+                    lines.append(f"{item['topic']} channel {channel['channel_id']}: {codes}{detail}")
+    for pair in report.get("pairs", []):
+        if failures_only and pair["status"] == "PASS":
+            continue
+        detail = pair.get("code", pair["status"])
+        if pair["matched"] is not None:
+            detail += (f" ({pair['matched']} matched within {pair['max_skew_ns']} ns, "
+                       f"{pair['reference_count']} reference, {pair['target_count']} target)")
+        if "first_unmatched_ns" in pair:
+            detail += f", first unmatched at {pair['first_unmatched_ns']} ns"
+        lines.append(f"pair {pair['reference']} and {pair['target']}: {detail}")
+    return lines
+
+
+def input_readiness_lines(
+    readiness: dict[str, Any] | None, *, failure_side: str | None = None
+) -> list[str]:
+    """Describe both inputs, or only one failed side for a JUnit testcase."""
+    if not readiness:
+        return []
+    lines = [f"Input contract: {readiness['schemaVersion']} ({readiness['contract_sha256']})"]
+    for side in ((failure_side,) if failure_side else ("baseline", "candidate")):
+        report = readiness[side]
+        lines.append(f"{side.capitalize()} input: {report['status']}")
+        lines.extend(recording_check_lines(report, failures_only=failure_side is not None))
     for obs in readiness.get("observations", []):
+        if failure_side and obs["side"] != failure_side:
+            continue
         when = obs["worst_timestamp_s"]
         stamp = f" at {when}s" if when is not None else ""
         lines.append(f"Observation only ({obs['side']}): {obs['code']} {obs['metric']}{stamp}")
@@ -872,7 +890,8 @@ def _strip_invalid_xml_chars(val: object) -> str:
 
 
 def render_junit_xml(
-    reports: Sequence[AuditReport], *, input_readiness: dict[str, Any] | None = None
+    reports: Sequence[AuditReport], *, input_readiness: dict[str, Any] | None = None,
+    enforce_input: bool = True,
 ) -> str:
     """Emit standard JUnit XML across one or more AuditReports for GitLab / Jenkins / GitHub CI."""
     root = ET.Element("testsuites", name="WorldFlux P01-P12 Safety Gates")
@@ -932,16 +951,20 @@ def render_junit_xml(
             warnings_txt = integrity_summary(rep) or "fail-closed"
             fail.text = f"{warnings_txt} | File: {safe_name} | Receipt SHA-256: {rep.report_sha256}"
     if input_readiness:
-        failed = sum(input_readiness[side]["status"] != "PASS" for side in ("baseline", "candidate"))
+        issues = sum(input_readiness[side]["status"] != "PASS" for side in ("baseline", "candidate"))
+        failed = issues if enforce_input else 0
         suite = ET.SubElement(root, "testsuite", name="MCAP input contract", tests="2",
-                              failures=str(failed), errors="0")
+                              failures=str(failed), skipped=str(issues - failed), errors="0")
         for side in ("baseline", "candidate"):
             case = ET.SubElement(suite, "testcase", classname="worldflux.input", name=side)
             status = input_readiness[side]["status"]
             if status != "PASS":
-                failure = ET.SubElement(case, "failure", type="InputReadiness", message=status)
-                failure.text = _strip_invalid_xml_chars("\n".join(
-                    line for line in input_readiness_lines(input_readiness) if line.startswith(side + " ")
+                if enforce_input:
+                    finding = ET.SubElement(case, "failure", type="InputReadiness", message=status)
+                else:
+                    finding = ET.SubElement(case, "skipped", message=f"Advisory input: {status}")
+                finding.text = _strip_invalid_xml_chars("\n".join(
+                    input_readiness_lines(input_readiness, failure_side=side)
                 ))
         total_tests += 2
         total_failures += failed

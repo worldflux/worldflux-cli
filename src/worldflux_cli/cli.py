@@ -67,6 +67,7 @@ from .reporter import (
     render_batch_html_report,
     render_batch_terminal_report,
     input_readiness_lines,
+    recording_check_lines,
     render_diff_html_report,
     render_diff_sarif_report,
     render_diff_terminal_report,
@@ -666,26 +667,30 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     base_meta_path = getattr(args, "baseline_meta", None)
     cand_meta_path = getattr(args, "candidate_meta", None)
     contract_path = args.input_contract
-    readiness: dict[str, Any] | None = None
     if contract_path is not None:
-        from .input_contract import load_input_contract, read_checked_mcap
+        from .input_contract import INPUT_ERRORS, load_input_contract, read_checked_mcap
 
-        contract, digest = load_input_contract(contract_path)
-        readiness = {"contract_sha256": digest, "schemaVersion": contract["schemaVersion"]}
-    if args.fail_on is None:
-        args.fail_on = "regression-or-incomparable" if readiness is not None else "none"
+        try:
+            contract, digest = load_input_contract(contract_path)
+        except INPUT_ERRORS as exc:
+            raise ValueError(f"Input contract {contract_path.name}: {exc}") from exc
+    fail_on = args.fail_on or ("regression-or-incomparable" if contract_path is not None else "none")
 
     def evaluate(side: str, path: Path, meta: Path | None):
-        if readiness is not None:
+        check = None
+        if contract_path is not None:
             # Check and evaluate one bounded byte snapshot, even with perturbations.
-            raw, readiness[side] = read_checked_mcap(path, contract, contract_path)
+            try:
+                raw, check = read_checked_mcap(path, contract, contract_path)
+            except INPUT_ERRORS as exc:
+                raise ValueError(f"{side} MCAP {path.name}: {exc}") from exc
         elif perturb_raw:
             if not path.exists():
                 raise FileNotFoundError(f"{side.capitalize()} file not found: {path}")
             raw = read_bounded_input_bytes(path)
         else:
             return audit_file(path, policy=policy, allow_non_kinematic_topics=ignore_non_kinematic,
-                              meta_path=meta)
+                              meta_path=meta), None
         if perturb_raw:
             report = audit_with_counterfactuals(
                 path.name, raw, perturb_raw, policy=policy,
@@ -694,24 +699,31 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         else:
             report = audit_bytes(path.name, raw, policy=policy,
                                  allow_non_kinematic_topics=ignore_non_kinematic)
-        return apply_sidecar_metadata(report, load_sidecar_metadata(path, explicit_meta_path=meta))
+        return apply_sidecar_metadata(report, load_sidecar_metadata(path, explicit_meta_path=meta)), check
 
-    baseline_rep = evaluate("baseline", args.baseline, base_meta_path)
-    candidate_rep = evaluate("candidate", args.candidate, cand_meta_path)
+    baseline_rep, base_check = evaluate("baseline", args.baseline, base_meta_path)
+    candidate_rep, cand_check = evaluate("candidate", args.candidate, cand_meta_path)
     diff = diff_reports(
         baseline_rep,
         candidate_rep,
         assume_comparable=bool(getattr(args, "assume_comparable", False)),
-        input_readiness=readiness,
+        input_readiness={
+            "contract_sha256": digest, "schemaVersion": contract["schemaVersion"],
+            "baseline": base_check, "candidate": cand_check,
+        } if contract_path is not None else None,
     )
+    readiness = diff.input_readiness
     payload = diff.to_dict()
 
     if getattr(args, "sarif", None) is not None:
-        _atomic_write_text(args.sarif, json.dumps(render_diff_sarif_report(diff, fail_on=args.fail_on), indent=2) + "\n")
+        _atomic_write_text(args.sarif, json.dumps(render_diff_sarif_report(diff, fail_on=fail_on), indent=2) + "\n")
         payload["sarif_path"] = str(args.sarif)
 
     if getattr(args, "junit", None) is not None:
-        _atomic_write_text(args.junit, render_junit_xml([baseline_rep, candidate_rep], input_readiness=diff.input_readiness))
+        _atomic_write_text(args.junit, render_junit_xml(
+            [baseline_rep, candidate_rep], input_readiness=diff.input_readiness,
+            enforce_input=fail_on == "regression-or-incomparable",
+        ))
         payload["junit_path"] = str(args.junit)
 
     if getattr(args, "export_fixes", None) is not None:
@@ -795,12 +807,12 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             write_summary=bool(args.github_summary),
         )
 
-    if args.fail_on == "regression-or-incomparable":
+    if fail_on == "regression-or-incomparable":
         if diff.verdict in ("INCOMPARABLE", "PARTIAL_CLEAN_INCOMPLETE_COVERAGE"):
             return 3
         if diff.regression_detected:
             return 2
-    elif args.fail_on == "regression" and diff.regression_detected:
+    elif fail_on == "regression" and diff.regression_detected:
         return 2
     return 0
 
@@ -4591,17 +4603,8 @@ def _cmd_check_input(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(f"MCAP input readiness · {report['input_name']} [{report['status']}]")
-        for error in report["errors"]:
-            print(f"  {error['code']}  {error['detail']}")
-        for role in ("required", "optional"):
-            for item in report[role]:
-                print(f"  {role} {item['topic']}  {item['status']}")
-                for channel in item["channels"]:
-                    reasons = ", ".join(issue["code"] for issue in channel["issues"])
-                    if reasons:
-                        print(f"    channel {channel['channel_id']}: {reasons}")
-        for pair in report.get("pairs", []):
-            print(f"  pair {pair['reference']} / {pair['target']}: {pair['status']} {pair.get('code', '')}")
+        for line in recording_check_lines(report):
+            print(f"  {line}")
         print(f"  Undeclared channels: {len(report['undeclared'])}")
     return report["exit_code"]
 

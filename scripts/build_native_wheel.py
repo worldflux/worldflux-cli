@@ -15,6 +15,7 @@ import csv
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -313,6 +314,25 @@ print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf="
 """
         subprocess.run([str(vpy), "-c", check_code], check=True, cwd=cwd, env=env)
         subprocess.run([str(wflux_bin), "--version"], check=True, cwd=cwd, env=env)
+        # Exercise the installed artifact, not the source checkout or an existing CLI.
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        recordings = Path(td) / "recordings"
+        subprocess.run(
+            [str(vpy), str(examples / "input_contract_cases.py"), str(recordings)],
+            check=True, cwd=td, env=env,
+        )
+        for name, expected, verdict in (
+            ("base", 0, "CLEAN"), ("regression", 2, "REGRESSION_DETECTED"), ("both", 3, "INCOMPARABLE"),
+        ):
+            result = subprocess.run(
+                [str(wflux_bin), "diff", str(recordings / "base.mcap"),
+                 str(recordings / f"{name}.mcap"), "--input-contract",
+                 str(examples / "paired-input-contract.json"), "--format", "json"],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            if result.returncode != expected or json.loads(result.stdout)["verdict"] != verdict:
+                raise RuntimeError(f"MCAP contract smoke failure for {name}: {result.stderr}")
+
 
 
 def main() -> int:
