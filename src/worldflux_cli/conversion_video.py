@@ -119,7 +119,11 @@ def decode_clip(raw: bytes, budget: VideoBudget) -> list[Picture]:
                 pts = Fraction(frame.pts) * frame.time_base * 1_000_000_000
                 if result and pts <= result[-1].pts_ns:
                     raise ValueError("Non-increasing video PTS.")
-                aspect = stream.sample_aspect_ratio or getattr(frame, "sample_aspect_ratio", None)
+                aspect = (
+                    stream.sample_aspect_ratio
+                    or getattr(frame, "sample_aspect_ratio", None)
+                    or getattr(decoder, "sample_aspect_ratio", None)
+                )
                 result.append(Picture(pts, _active_digest(frame, aspect, budget)))
     except av.FFmpegError as exc:
         raise ValueError("Video not decodable.") from exc

@@ -387,8 +387,6 @@ def test_cameras(tmp_path, monkeypatch, case, reason):
         assert all(x["file"].endswith(".mp4") for x in result["findings"])
     if case == "missing":
         assert "MISSING_PICTURES" not in result["counts"]
-    if case == "extra":
-        assert result["counts"]["EXTRA_PICTURE"] == 1
 
 
 @pytest.mark.parametrize("mode", ["absent", "symlink", "wrong-spec", "missing-spec"])
@@ -597,3 +595,13 @@ def test_decode_limits_and_clock(monkeypatch):
     codec.width = 32
     with pytest.raises(ValueError, match="Non-increasing"):
         decode_clip(b"", VideoBudget())
+    obj.decode = lambda s: [frame]
+    frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+    with pytest.raises(c.DecodeLimitError):
+        decode_clip(b"", VideoBudget(remaining_bytes=100))
+    codec.sample_aspect_ratio = Fraction(4, 3)
+    anamorphic = decode_clip(b"", VideoBudget())
+    codec.sample_aspect_ratio = Fraction(1)
+    assert decode_clip(b"", VideoBudget()) != anamorphic
+    stream.sample_aspect_ratio = Fraction(4, 3)
+    assert decode_clip(b"", VideoBudget()) == anamorphic

@@ -44,7 +44,7 @@ dependencies = []
 dev = ["pytest>=8,<10", "PyYAML>=6,<7"]
 
 [project.optional-dependencies]
-video = ["av>=14"]
+video = ["av>=14,<20"]
 zstd = ["zstandard>=0.22; python_version < '3.14'"]
 lz4 = ["lz4>=4.0"]
 parquet = ["pyarrow>=14.0"]
