@@ -367,6 +367,8 @@ def test_links_and_mutation(lot, tmp_path, monkeypatch):
         link.symlink_to(lot, target_is_directory=True)
     try:
         assert invoke(link, "--record") == 2
+        assert invoke(link, "--record", "--json", tmp_path / "new.json") == 2
+        assert not (tmp_path / "new.json").exists()
         assert invoke(lot, "--record", "--report", link) == 2
         assert invoke(lot, "--record", "--json", link / "new") == 2
     finally:
@@ -676,3 +678,48 @@ def test_non_mapping_and_nontext_version(lot):
     assert check(lot)["finding"]["code"] == "INVALID_RECEIPT"
     path.write_bytes(b'["bad"]')
     assert check(lot)["finding"]["code"] == "INVALID_RECEIPT"
+
+
+@pytest.mark.parametrize("failure", ["none", "publish", "rollback", "unlink"])
+def test_portable_reports(lot, tmp_path, monkeypatch, failure):
+    from worldflux_cli.lineage_report import write_reports
+    from worldflux_cli.cli import _atomic_write_text
+
+    result = check(lot)
+    html = tmp_path / "existing.html"
+    output = tmp_path / "receipt.json"
+    if failure != "unlink":
+        html.write_bytes(b"prior")
+    original = os.replace
+    unlink = Path.unlink
+
+    def no_link(*args):
+        raise OSError("filesystem has no hard links")
+
+    def replace(src, dst):
+        if failure != "none" and dst == output:
+            raise OSError("primary error")
+        if failure == "rollback" and Path(src).name == "previous":
+            raise OSError("secondary error")
+        return original(src, dst)
+
+    def locked(path, *args, **kwargs):
+        if path == html:
+            raise OSError("cannot remove")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "replace", replace)
+    if failure == "unlink":
+        monkeypatch.setattr(Path, "unlink", locked)
+    args = html, output, result, json.dumps(result), _atomic_write_text
+    if failure == "none":
+        write_reports(*args)
+        assert json.loads(output.read_bytes()) == result
+        assert result["report_sha256"] in html.read_text(encoding="utf8")
+    else:
+        with pytest.raises(OSError, match="primary error"):
+            write_reports(*args)
+        assert not output.exists()
+        if failure == "publish":
+            assert html.read_bytes() == b"prior"
