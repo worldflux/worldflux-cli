@@ -44,7 +44,36 @@ def delivery_summary(r: dict[str, Any]) -> list[str]:
     return _metrics(r) + [_ACTIONS[r["verdict"]], r["scope"]]
 
 
+def _measurement(v: dict[str, Any]) -> str:
+    """Summarize an observed violation. The evaluator decides before rounding."""
+    code = v["code"]
+    if "reference" in v:
+        link = f"{v['reference']} ↔ {v['target']}"
+        if v.get("matched") is None:
+            return f"{link} · timing unavailable"
+        return (
+            f"{link} · {v['matched']} matched within {v['max_skew_ns']} ns "
+            f"({v['reference_count']} reference, {v['target_count']} target). "
+            f"First unmatched {v['first_unmatched_side']} at {v['first_unmatched_ns']} ns"
+        )
+    topic = v["topic"]
+    clock, rule = v.get("clock", {}), v.get("criteria", {})
+    if code == "GAP_ABOVE_MAXIMUM":
+        start, stop = clock["largest_gap_ns"]
+        return (
+            f"{topic} · {clock['max_gap_ms']} ms gap (limit {rule['max_gap_ms']} ms). "
+            f"Inspect {clock['basis']} from {start} to {stop} ns"
+        )
+    if code == "RATE_BELOW_MINIMUM":
+        return f"{topic} · {clock['mean_rate_hz']} Hz (minimum {rule['min_rate_hz']} Hz)"
+    if code == "TOO_FEW_MESSAGES":
+        return f"{topic} · {v['messages']} messages (minimum {rule['min_messages']})"
+    return f"{topic} · {code.replace('_', ' ').lower()}"
+
+
 def _details(issue: dict[str, Any]) -> str:
+    if "violations" in issue:
+        return " | ".join(_measurement(v) for v in issue["violations"])
     return " · ".join(
         f"{key}={json.dumps(value, ensure_ascii=False, sort_keys=True)}"
         for key, value in issue.items()
@@ -87,7 +116,18 @@ def delivery_html(r: dict[str, Any]) -> str:
     criteria = " · ".join(f"{k.replace('_', ' ')} {v}" for k, v in r["criteria"].items())
     rows = ""
     for item in r["findings"][:100]:
-        rows += row(item["severity"], item.get("file", "Lot"), item["code"], _details(item))
+        if "violations" in item:
+            for violation in item["violations"]:
+                rows += row(
+                    item["severity"], item["file"], violation["code"], _measurement(violation)
+                )
+            hidden = item["violation_count"] - len(item["violations"])
+            if hidden:
+                rows += row(
+                    item["severity"], item["file"], "More checks", f"{hidden} additional violations"
+                )
+        else:
+            rows += row(item["severity"], item.get("file", "Lot"), item["code"], _details(item))
     problems = report_table("Inspection findings", ("Decision", "File", "Reason", "Evidence"), rows)
     if len(r["findings"]) > 100:
         problems += "<p>First 100 findings shown. See the JSON receipt for the complete list.</p>"
@@ -132,6 +172,7 @@ h1{{color:{color};font-size:2.4rem;margin:8px 0}}
 h2,caption{{font-size:1.25rem;margin-top:1.5em;text-align:left}}
 small,dt{{letter-spacing:.06em;font-weight:600}}
 ul{{padding-left:22px}}li{{margin:.35em 0}}td,th{{padding:10px;text-align:left;vertical-align:top;border-bottom:1px solid #bfcac8}}
+th:first-child{{width:13%}}th:nth-child(2){{width:18%}}th:nth-child(3){{width:23%}}
 table{{table-layout:fixed;border-collapse:collapse;width:100%;background:white}}th{{background:#183f45;color:white}}
 td:last-child{{font:13px/1.65 monospace;overflow-wrap:anywhere}} details{{margin:24px 0}}summary{{cursor:pointer;font-weight:600}}dd{{margin:0 0 1em;font:14px/1.5 monospace;overflow-wrap:anywhere}}
 </style></head><body><main>

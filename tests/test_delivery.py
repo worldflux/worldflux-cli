@@ -106,6 +106,11 @@ def test_delivery_mcap_cases(tmp_path, case):
         {k: v for k, v in data.items() if k != "report_sha256"}
     )
     assert data["requirements_sha256"] == hashlib.sha256(lot.req.read_bytes()).hexdigest()
+    if case == "blackout":
+        html = lot.html.read_text(encoding="utf-8")
+        assert "/scan · 1050.0 ms gap (limit 60 ms)" in html
+        assert "11955000000 to 13005000000 ns" in html
+        assert "80 messages (minimum 90)" in html and "80 matched within" in html
     if case == "entire_period":
         assert data["findings"][0]["violations"][0]["matched"] == 99
 
@@ -482,7 +487,7 @@ def test_no_parquet_dependency(tmp_path, monkeypatch):
     assert (issue["code"], issue["reason"]) == ("CHECK_UNAVAILABLE", "UNSUPPORTED_CODEC")
 
 
-def test_delivery_guard_hardlink_and_oserror(tmp_path, monkeypatch):
+def test_delivery_guard_hardlink_and_oserror(tmp_path, monkeypatch, capsys):
     lot = Lot(tmp_path)
     alias = tmp_path / "alias.json"
     os.link(lot.req, alias)
@@ -493,6 +498,8 @@ def test_delivery_guard_hardlink_and_oserror(tmp_path, monkeypatch):
     def unavailable(self, path):
         raise OSError("metadata race")
 
+    assert "different files" in capsys.readouterr().err
     monkeypatch.setattr(Path, "samefile", unavailable)
     assert lot.run("--json", alias) == 2
+    assert "metadata race" in capsys.readouterr().err
     assert lot.req.read_bytes() == before and not lot.html.exists()

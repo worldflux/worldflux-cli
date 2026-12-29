@@ -356,6 +356,7 @@ def _recording(raw: bytes, contract: Record) -> Record:
                         "channel": ch["channel_id"],
                         "code": issue["code"],
                         "messages": ch["message_count"],
+                        "criteria": item["criteria"],
                         "clock": ch["clock"],
                     }
                 )
