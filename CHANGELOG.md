@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.9.0 (2026-12-28)
+
+- Create a portable file manifest with `wflux delivery-manifest`. Inspect a delivered MCAP or numeric trajectory lot against separate buyer requirements with `wflux accept`.
+- Distinguish rejection, incomplete checks and human review. Export an offline HTML decision and deterministic JSON evidence, including optional changes from the previous submission.
+
 ## 3.8.0 (2026-12-28)
 
 - `wflux diff --input-contract` checks both MCAP recordings with the same contract. The default with this option blocks regressions (exit 2) and incomparable inputs (exit 3). Jobs without the option retain their previous behavior.

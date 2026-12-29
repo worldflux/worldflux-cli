@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "wf-delivery-requirements-v1",
+  "delivery_id": "arm-017",
+  "kind": "trajectory",
+  "min_frames": 40,
+  "min_episodes": 1,
+  "action_dim": 1,
+  "state_dim": 1
+}

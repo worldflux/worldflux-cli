@@ -1853,6 +1853,23 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_ra.add_argument("--fail-on-issues", action="store_true", help="Exit 1 if any RT01-RT05 ERROR finding is detected")
     p_ra.set_defaults(func=cli_mod._cmd_runtime_audit)
 
+    manifest = sub.add_parser("delivery-manifest", help="Inventory a local delivery before transfer")
+    manifest.add_argument("input", type=Path, help="Staged delivery directory")
+    manifest.add_argument("--delivery-id", required=True, help="Opaque lot ID agreed with the receiver")
+    manifest.add_argument("--out", required=True, type=Path, help="Manifest JSON outside the delivery")
+    manifest.set_defaults(func=cli_mod._cmd_delivery)
+
+    accept = sub.add_parser("accept", help="Inspect a delivered dataset against buyer requirements")
+    accept.add_argument("input", type=Path, help="Staged delivery directory")
+    accept.add_argument("--manifest", required=True, type=Path, help="Supplier inventory JSON")
+    accept.add_argument("--requirements", required=True, type=Path, help="Buyer's reviewed requirements JSON")
+    accept.add_argument("--previous", type=Path, help="Earlier receipt for the same delivery and requirements")
+    accept.add_argument("--report", type=Path, help="Write offline HTML outside the delivery")
+    accept.add_argument("--json", type=Path, help="Write a machine-readable acceptance receipt")
+    accept.add_argument("--format", choices=("text","json","summary"), default="text")
+    accept.add_argument("--github-summary", action="store_true", help="Write aggregate-only CI summary")
+    accept.set_defaults(func=cli_mod._cmd_delivery)
+
     p_input = sub.add_parser("check-input", help="Check a local MCAP against an explicit topic and timing contract")
     p_input.add_argument("input", type=Path, help="Local MCAP recording")
     p_input.add_argument("--contract", type=Path, required=True, help="Topic and timing contract JSON")

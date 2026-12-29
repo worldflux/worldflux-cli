@@ -5,10 +5,10 @@
 [![Browser Inspector](https://img.shields.io/badge/inspector-worldflux.ai%2Faudit-0f766e)](https://worldflux.ai/audit)
 [![GitHub Action](https://img.shields.io/badge/CI-safety--gate--action%40v2-111827)](https://github.com/worldflux/safety-gate-action)
 
-**Offline, zero-upload Python CLI with optional Rust native acceleration (`v3.8.0`).**
+**Offline, zero-upload Python CLI with optional Rust native acceleration (`v3.9.0`).**
 Diff **recorded robot trajectories** (ROS 2 `.mcap`/`.db3`, ROS 1 `.bag`, LeRobot `.parquet`/`.jsonl`) for regressions, and separately inspect `.onnx` weights and validate simulation configurations locally on CPU.
 
-> **License at a glance:** `v3.8.0` is **BUSL-1.1** — free for non-production use, qualifying internal advisory CI, and **public OSI-licensed open-source repository CI gating** (see [Licensing](#licensing-and-non-retroactivity)). Legacy `v2.6.3` remains **Apache-2.0**.
+> **License at a glance:** `v3.9.0` is **BUSL-1.1** — free for non-production use, qualifying internal advisory CI, and **public OSI-licensed open-source repository CI gating** (see [Licensing](#licensing-and-non-retroactivity)). Legacy `v2.6.3` remains **Apache-2.0**.
 
 [Docs](https://worldflux.ai/docs) · [Browser Inspector (`/audit`, up to 128 MiB)](https://worldflux.ai/audit) · [Benchmarks](https://worldflux.ai/benchmark) · [Safety CI Guides](https://worldflux.ai/guides) · [GitHub Action](https://github.com/worldflux/safety-gate-action)
 
@@ -17,7 +17,7 @@ Diff **recorded robot trajectories** (ROS 2 `.mcap`/`.db3`, ROS 1 `.bag`, LeRobo
 ## One-Command Demo (No Robot, No Cloud Account)
 
 ```bash
-uvx --from worldflux-cli==3.8.0 wflux quickstart --demo --format text --no-ci
+uvx --from worldflux-cli==3.9.0 wflux quickstart --demo --format text --no-ci
 ```
 
 ### Real `wflux diff` Output (Exit `2` on Regression)
@@ -159,23 +159,23 @@ wflux diff baseline.jsonl mixed.jsonl --fail-on regression-or-incomparable --for
 
 ---
 
-## Installation & Native Wheels (`v3.8.0`)
+## Installation & Native Wheels (`v3.9.0`)
 
 Prebuilt optional Rust native wheels (`libworldflux_core`) cover **four native targets across three operating systems**: Linux (`x86_64`, `aarch64` `manylinux_2_28`), macOS (`arm64`), and Windows (`amd64`), with an automatic pure-Python fallback everywhere else. Offline installation requires staged dependencies (`wheelhouse`).
 
 | Need | Installation |
 | :--- | :--- |
-| Core CLI (JSONL, CSV, uncompressed MCAP, DB3, static ONNX) | `python -m pip install "worldflux-cli==3.8.0"` |
-| Compressed ROS 2 MCAP (`zstd` / `lz4`) | `python -m pip install "worldflux-cli[zstd,lz4]==3.8.0"` |
-| LeRobot `.parquet` | `python -m pip install "worldflux-cli[parquet]==3.8.0"` |
-| All optional Python dependencies | `python -m pip install "worldflux-cli[all]==3.8.0"` |
+| Core CLI (JSONL, CSV, uncompressed MCAP, DB3, static ONNX) | `python -m pip install "worldflux-cli==3.9.0"` |
+| Compressed ROS 2 MCAP (`zstd` / `lz4`) | `python -m pip install "worldflux-cli[zstd,lz4]==3.9.0"` |
+| LeRobot `.parquet` | `python -m pip install "worldflux-cli[parquet]==3.9.0"` |
+| All optional Python dependencies | `python -m pip install "worldflux-cli[all]==3.9.0"` |
 | Legacy Apache-2.0 release (`v2.6.3`) | `python -m pip install "worldflux-cli[all]==2.6.3"` |
 
-For a one-off invocation with [uv](https://docs.astral.sh/uv/guides/tools/), run `uvx --from worldflux-cli==3.8.0 wflux --version`.
+For a one-off invocation with [uv](https://docs.astral.sh/uv/guides/tools/), run `uvx --from worldflux-cli==3.9.0 wflux --version`.
 
 ---
 
-## Input Limits & Known Limitations (`v3.8.0`)
+## Input Limits & Known Limitations (`v3.9.0`)
 
 - **ROS 2 CDR schemas**: Supports ten standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`, `Range`, `Accel`, `AccelStamped`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips auxiliary topics (`/tf`, `/rosout`, `/parameter_events`, `/events/write_split`) after chunk decompression.
 - **Browser inspector limits**: Supported recordings up to `128 MiB` per file in [worldflux.ai/audit](https://worldflux.ai/audit).
@@ -234,8 +234,8 @@ Review the YAML and change the paths to your **repository-relative** filenames. 
 * The generated comparison uses `iso15066` and `regression-or-incomparable` by default. Passing `--fail-on none` makes findings advisory. Input and tool errors still matter. This workflow compares recordings. Use `gate` to enforce absolute limits too.
 * The default token has `contents: read`. The job writes a summary and runner-local files under `worldflux-out/`. Publishing SARIF requires explicit `--publish-sarif`, which grants `security-events: write` and adds an upload step for same-repository pull requests. Review logs, summaries and reports for sensitive filenames and labels.
 * The templates pin the directly referenced [checkout](https://raw.githubusercontent.com/actions/checkout/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml), [Python setup](https://raw.githubusercontent.com/actions/setup-python/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0/action.yml), [comparison action](https://raw.githubusercontent.com/worldflux/safety-gate-action/5701c4a643c3e666e64521eb83d9224ca05ffa4d/action.yml) and optional [SARIF uploader](https://raw.githubusercontent.com/github/codeql-action/536ab0cf61cdc964bbc218ac93b5274e7c297b2c/upload-sarif/action.yml) by revision. The comparison uses a pip constraint for the CLI. Its composite action still calls `actions/setup-python@v5` internally and can fetch optional codecs. Review transitive dependencies under your [CI security policy](https://docs.github.com/en/actions/reference/security/secure-use).
-* Both workflows install the **published** package version. Pin `worldflux-cli==3.8.0` for the current BUSL-1.1 release (or `worldflux-cli==2.6.3` in a separate environment if you specifically require the legacy Apache-2.0 release).
-* **Air-gapped / self-hosted runners**: Stage wheels on an internet-connected host with `python -m pip download -d ./wheelhouse "worldflux-cli[all]==3.8.0"`, transfer `./wheelhouse` to the runner, then pass `wheelhouse-dir: ./wheelhouse` and `offline: 'true'` to `worldflux/safety-gate-action`. When `wflux` and any needed codecs are pre-installed on the runner, pass `offline: 'true'` with no `wheelhouse-dir`. Missing wheels or pre-installed packages fail closed with exit code `2`.
+* Both workflows install the **published** package version. Pin `worldflux-cli==3.9.0` for the current BUSL-1.1 release (or `worldflux-cli==2.6.3` in a separate environment if you specifically require the legacy Apache-2.0 release).
+* **Air-gapped / self-hosted runners**: Stage wheels on an internet-connected host with `python -m pip download -d ./wheelhouse "worldflux-cli[all]==3.9.0"`, transfer `./wheelhouse` to the runner, then pass `wheelhouse-dir: ./wheelhouse` and `offline: 'true'` to `worldflux/safety-gate-action`. When `wflux` and any needed codecs are pre-installed on the runner, pass `offline: 'true'` with no `wheelhouse-dir`. Missing wheels or pre-installed packages fail closed with exit code `2`.
 
 ## Check the recording format
 
@@ -284,6 +284,37 @@ The JSON field `input_readiness` contains the SHA-256 of the contract bytes and 
 The existing v1 contract checks each channel independently. The optional [v2 example](examples/paired-input-contract.json) adds `pairs`, one to sixteen rules linking distinct required topics on the same clock. Each topic must identify exactly one channel. Every timestamp on **both** sides must have an ordered, one-to-one match within the inclusive `max_skew_ns` bound. Missing edges count. These rules are for explicitly paired streams. They do not establish a shared sensor clock or event identity. Do not use the synthetic example's 10 ms threshold for unrelated sensors or unequal-rate streams. The CLI accepts v2 for both `check-input` and `diff`.
 
 For GitHub Actions, set `mode: diff` and pass `input-contract` from the trusted baseline checkout. Keep JSON receipts on the runner unless topics, filenames and times are approved for sharing.
+
+## Inspect a dataset delivery
+
+A supplier can inventory a lot before transfer. The receiver runs the checks from an independently reviewed requirements file. Keep both documents, previous receipts and output files outside the staged directory. Use an opaque delivery ID and a read-only, quiescent copy of the data.
+
+Try this from the source package directory with new, empty output locations. The demo uses synthetic ROS 2 messages.
+
+```bash
+python examples/input_contract_cases.py recordings
+mkdir lot
+cp recordings/base.mcap lot/run.mcap
+wflux delivery-manifest lot --delivery-id arm-017 --out manifest.json
+wflux accept lot --manifest manifest.json --requirements examples/delivery-mcap.json --json receipt.json --report acceptance.html
+```
+
+The first receipt should say `ACCEPT`. Replace **only the demo file** with `recordings/blackout.mcap` to exercise a digest mismatch. Generate a new supplier manifest for that revision, then rerun with `--previous receipt.json` and different output paths. The timing checks should now reject the new recording even though the transfer matches. A redelivery compares added, removed and changed files. It cannot turn a failed check into a pass.
+
+| Result | Exit | Receiver action |
+|---|---:|---|
+| ACCEPT | 0 | Automatic requirements passed. Confirm scope, rights and task success separately. |
+| REJECT | 1 | Correct inventory, corrupted content or failed requirements and redeliver. |
+| INCOMPLETE | 3 | Obtain the missing decoder, clock evidence or an inspectable partition. |
+| REVIEW | 4 | Inspect the flagged episodes before using the lot. |
+| Execution error | 2 by default | Correct invalid documents, unsafe paths or I/O errors. No valid new receipt. |
+
+Precedence after a completed inspection is REJECT, INCOMPLETE, REVIEW, ACCEPT. The JSON retains other findings. Check the process exit and current-run receipt together. `WORLDFLUX_ERROR_EXIT_CODE` may override the execution error code.
+
+- [MCAP requirements](examples/delivery-mcap.json) count distinct, verified recordings. Each file must end in `.mcap` and meet the embedded v1 or v2 input contract. The demo's 10 ms bound applies only to its synthetic streams. A passing recording can still contain a behavioral regression. Run `diff` separately to check behavior.
+- [Trajectory requirements](examples/delivery-trajectory.json) check LeRobot-style numeric `.jsonl` or `.parquet` shards. Install the parquet extra if needed. Rows require integer `episode_index` and `frame_index`, strictly increasing numeric `timestamp` in seconds per episode, and finite `action` and `observation.state` vectors of the specified lengths. Frames start at zero in each episode. The receiver checks all shards together in episode/frame order. Existing curation heuristics prompt manual review. Files under `meta/` and `videos/` are checked for inventory integrity only. Use `curate` for layout and media diagnostics.
+- Use relative POSIX paths, no links, portable names and one file per path. Limits include 2,048 files, 4,096 total entries, 8 GiB per lot, 256 MiB per file, 250,000 trajectory frames and 4 MiB per JSONL line. Split larger lots before generating manifests. A truncated scan cannot produce acceptance.
+- The local HTML and JSON may expose relative filenames, topic names and times. Use `--format summary` for aggregate CI output. The receipt stores the CLI version and SHA-256 of the exact manifest and requirements bytes. Its own digest covers sorted, compact ASCII JSON excluding `report_sha256`. Use the same CLI version, delivery ID and unchanged requirements for comparisons. Digests do not authenticate the supplier. Obtain the expected manifest through a trusted channel and keep the buyer rules outside supplier control.
 
 ## Read the results
 
@@ -493,7 +524,7 @@ This distribution includes 93 supplementary standards-oriented commands and 98 `
 The installed CLI performs local inspection and comparison without uploading recordings. Package installation, hosted CI, external timestamp requests, agent clients, and artifact publishing can involve network communication. Review your environment and sharing settings before processing private data.
 
 ### Licensing and non-retroactivity
-`worldflux-cli` `v3.8.0` is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`). Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use separate evaluation terms (`LICENSE-SDK-EVALUATION.txt`).
+`worldflux-cli` `v3.9.0` is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`). Separate internal packages in the private repository (`worldflux-sdk` and DataFactory tooling) use separate evaluation terms (`LICENSE-SDK-EVALUATION.txt`).
 
 - **Free use**: Non-production use, qualifying internal evaluation / advisory-only CI/CD, and **CI/CD checks and merge gates on publicly accessible open-source repositories distributed under an OSI-approved license** (excluding hosted/managed third-party services).
 - **Commercial license required**: Private-repository production CI/CD merge gating and commercial third-party/hosted audit services require a separate commercial license.

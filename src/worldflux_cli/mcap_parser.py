@@ -363,6 +363,10 @@ def _is_prohibited_key(key: str) -> bool:
     return sensitive_category(key) is not None
 
 
+class DecodeLimitError(ValueError):
+    """Decoder budget exhausted before an integrity decision could be made."""
+
+
 class UnsupportedCompressionError(ValueError):
     """Raised when an MCAP chunk uses an unsupported or missing compression codec."""
 
@@ -1477,19 +1481,19 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
     limit = min(MAX_CHUNK_BYTES, max(0, max_bytes))
     if not comp or comp == "none":
         if len(chunk_bytes) > limit:
-            raise ValueError(f"Uncompressed MCAP chunk exceeds {limit} bytes quota.")
+            raise DecodeLimitError(f"Uncompressed MCAP chunk exceeds {limit} bytes quota.")
         return chunk_bytes
 
     if comp == "zlib":
         dec = zlib.decompressobj()
         inflated = dec.decompress(chunk_bytes, limit + 1)
         if len(inflated) > limit:
-            raise ValueError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
+            raise DecodeLimitError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
         if not dec.eof:
             raise ValueError("MCAP zlib chunk stream did not reach EOF inside quota.")
         tail = dec.flush(limit + 1 - len(inflated))
         if len(inflated) + len(tail) > limit:
-            raise ValueError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
+            raise DecodeLimitError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
         if dec.unused_data:
             raise ValueError("MCAP zlib chunk contains trailing unconsumed bytes.")
         return inflated + tail
@@ -1529,7 +1533,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                                 out = dobj.decompress(step)
                             total_out += len(out)
                             if total_out > limit:
-                                raise ValueError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
+                                raise DecodeLimitError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
                             if out:
                                 decompressed_parts.append(out)
                         if hasattr(dobj, "eof") and not dobj.eof:
@@ -1569,7 +1573,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                             break
                         total_stream += len(blk)
                         if total_stream > limit:
-                            raise ValueError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
+                            raise DecodeLimitError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
                         stream_out.append(blk)
             except zstandard.ZstdError as exc:
                 raise ValueError(f"MCAP zstd chunk decompression failed: {exc}") from exc
@@ -1607,7 +1611,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                 raise ValueError(f"MCAP lz4 chunk decompression failed: {exc}") from exc
             total_out += len(decompressed)
             if total_out > limit:
-                raise ValueError("MCAP lz4 chunk exceeds maximum uncompressed size quota.")
+                raise DecodeLimitError("MCAP lz4 chunk exceeds maximum uncompressed size quota.")
             if decompressed:
                 out_parts.append(decompressed)
             offset += bytes_read
@@ -2878,7 +2882,7 @@ def _walk_mcap_records(
                 raise ValueError("Truncated MCAP Chunk records buffer.")
             rem_budget = MAX_TOTAL_UNCOMPRESSED_BYTES - state["total_inflated"]
             if uncompressed_size > MAX_CHUNK_BYTES or uncompressed_size > rem_budget:
-                raise ValueError(
+                raise DecodeLimitError(
                     "MCAP chunk header uncompressed_size exceeds 64 MiB/chunk or 256 MiB total quota. "
                     "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux; "
                     "`--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression."
@@ -2891,7 +2895,7 @@ def _walk_mcap_records(
                 raise ValueError(f"MCAP chunk CRC32 verification failed at byte {record_at}.")
             state["total_inflated"] += len(inflated)
             if state["total_inflated"] > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                raise ValueError(
+                raise DecodeLimitError(
                     "MCAP total uncompressed volume exceeds 256 MiB safety limit. "
                     "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux; "
                     "`--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression."
@@ -3251,9 +3255,18 @@ def _parse_parquet_bytes(raw_bytes: bytes, warnings: list[str]) -> list[dict[str
     pf = pq.ParquetFile(io.BytesIO(raw_bytes))
     meta = getattr(pf, "metadata", None)
     if meta is not None:
-        total_rg_bytes = sum(max(0, int(meta.row_group(i).total_byte_size)) for i in range(meta.num_row_groups))
-        if total_rg_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-            raise ValueError("Parquet total uncompressed row-group volume exceeds 256 MiB safety limit.")
+        if type(meta.num_row_groups) is not int or meta.num_row_groups < 0:
+            raise ValueError("Invalid Parquet row-group count.")
+        total_rg_bytes = 0
+        for i in range(meta.num_row_groups):
+            size = meta.row_group(i).total_byte_size
+            if type(size) is not int or size < 0:
+                raise ValueError("Invalid Parquet row-group byte count.")
+            total_rg_bytes += size
+            if total_rg_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise DecodeLimitError(
+                    f"Parquet row-group volume exceeds {MAX_TOTAL_UNCOMPRESSED_BYTES:,} bytes."
+                )
     available = set(pf.schema_arrow.names)
     if not available.intersection(TELEMETRY_VECTORS):
         raise ValueError("Parquet file does not contain recognizable LeRobot telemetry columns (action, observation.state).")
@@ -3294,10 +3307,10 @@ def _parse_parquet_bytes(raw_bytes: bytes, warnings: list[str]) -> list[dict[str
     ]
     rows: list[dict[str, Any]] = []
     running_arrow_bytes = 0
-    for batch in pf.iter_batches(columns=wanted, batch_size=4096):
+    for batch in pf.iter_batches(columns=wanted, batch_size=512):
         running_arrow_bytes += sum(int(getattr(batch.column(name), "nbytes", 0)) for name in wanted)
         if running_arrow_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
-            raise ValueError("Parquet decoded volume exceeds 256 MiB safety limit.")
+            raise DecodeLimitError(f"Parquet decoded volume exceeds {MAX_TOTAL_UNCOMPRESSED_BYTES:,} bytes.")
         cols = {name: batch.column(name).to_pylist() for name in wanted}
         for idx in range(batch.num_rows):
             if len(rows) >= MAX_PARQUET_ROWS:

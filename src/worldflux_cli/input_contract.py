@@ -42,6 +42,11 @@ def _valid_text(value: Any) -> bool:
 
 def _parse_contract(raw: bytes) -> dict[str, Any]:
     document = json.loads(raw.decode("utf-8"), parse_float=Decimal, object_pairs_hook=_records)
+    return validate_input_contract(document)
+
+
+def validate_input_contract(document: Any) -> dict[str, Any]:
+    """Validate decoded channel rules, preserving exact JSON decimals."""
     paired = isinstance(document, dict) and document.get("schemaVersion") == PAIRED_SCHEMA
     keys = {"schemaVersion", *_ROLES}
     if paired:
@@ -283,6 +288,11 @@ def read_checked_mcap(path: Path, contract: dict[str, Any], contract_path: Path)
     raw = _read_bounded(path, MAX_INPUT_BYTES)
     report = _empty_result(path.name, contract_path.name)
     return raw, _evaluate_channels(inspect_mcap_channels(raw), contract, report)
+
+
+def check_mcap_bytes(raw: bytes, contract: dict[str, Any]) -> dict[str, Any]:
+    """Apply validated rules to the same immutable bytes used for delivery identity."""
+    return _evaluate_channels(inspect_mcap_channels(raw), contract, _empty_result("", ""))
 
 
 def check_mcap_input(input_path: Path, contract_path: Path) -> dict[str, Any]:

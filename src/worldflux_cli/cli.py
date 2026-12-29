@@ -583,7 +583,7 @@ def _guard_report_destinations(args: argparse.Namespace) -> None:
     if not outputs:
         return
     source_args = ("input", "baseline", "candidate", "policy", "policy_base", "policy_cand",
-                   "baseline_meta", "candidate_meta", "input_contract")
+                   "baseline_meta", "candidate_meta", "input_contract", "manifest", "requirements", "previous")
     inputs = [value for name in source_args if isinstance(value := getattr(args, name, None), Path)]
     if not getattr(args, "policy", None) and not getattr(args, "profile", None):
         local_policy = Path.cwd() / "worldflux.toml"
@@ -4592,6 +4592,63 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
     if args.fail_on_issues and not res["passed"]:
         return 1
     return 0
+
+
+def _cmd_delivery(args: argparse.Namespace) -> int:
+    from .delivery import MAX_DOCUMENT, inspect_delivery, make_manifest
+    from .delivery_report import delivery_html, delivery_summary, delivery_text
+
+    root = args.input
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("Expected a local delivery directory.")
+    _guard_report_destinations(args)
+    for key in ("manifest", "requirements", "previous", "out", "json", "report"):
+        path = getattr(args, key, None)
+        if path is not None and (
+            path.is_symlink() or path.resolve().is_relative_to(root.resolve())
+            or path.parent.resolve().is_relative_to(root.resolve())
+        ):
+            raise ValueError(f"Keep {key} outside the delivery directory, without file symlinks.")
+
+    def serialize(document: dict[str, Any]) -> str:
+        text = json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        if len(text.encode("utf-8")) > MAX_DOCUMENT:
+            raise ValueError("Delivery document exceeds the byte limit. Split the lot.")
+        return text
+
+    if getattr(args, "delivery_id", None) is not None:
+        doc = make_manifest(root, args.delivery_id)
+        _atomic_write_text(args.out, serialize(doc), newline="\n")
+        print(f"Manifest written: {len(doc['files'])} files.")
+        return 0
+
+    result = inspect_delivery(root, args.manifest, args.requirements, args.previous)
+    receipt = serialize(result)
+    if args.report:
+        _atomic_write_text(args.report, delivery_html(result), newline="\n")
+    if args.json:
+        _atomic_write_text(args.json, receipt, newline="\n")
+    headline = f"WorldFlux delivery · {result['verdict']}"
+    if args.format == "json":
+        print(receipt, end="")
+    elif args.format == "summary":
+        print("\n".join([headline, *delivery_summary(result)]))
+    else:
+        print(delivery_text(result))
+    if _github_output_requested(args):
+        _write_github_env(
+            "## " + headline + "\n\n" + "\n".join("- " + line for line in delivery_summary(result)),
+            {
+                "verdict": result["verdict"],
+                "passed": "true" if result["verdict"] == "ACCEPT" else "false",
+                "failure_count": str(len(result["findings"])),
+                "report_sha256": result["report_sha256"],
+                "json_path": str(args.json or ""),
+                "report_path": str(args.report or ""),
+            },
+            write_summary=args.github_summary,
+        )
+    return result["exit_code"]
 
 
 def _cmd_check_input(args: argparse.Namespace) -> int:

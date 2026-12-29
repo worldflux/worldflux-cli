@@ -332,6 +332,23 @@ print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf="
             )
             if result.returncode != expected or json.loads(result.stdout)["verdict"] != verdict:
                 raise RuntimeError(f"MCAP contract smoke failure for {name}: {result.stderr}")
+        lot = Path(td) / "delivery"
+        lot.mkdir()
+        manifest = Path(td) / "inventory.json"
+        for case, expected, verdict in (("base", 0, "ACCEPT"), ("blackout", 1, "REJECT")):
+            shutil.copyfile(recordings / f"{case}.mcap", lot / "run.mcap")
+            subprocess.run(
+                [str(wflux_bin), "delivery-manifest", str(lot), "--out", str(manifest),
+                 "--delivery-id", "arm-017"], cwd=td, env=env, check=True,
+            )
+            check = subprocess.run(
+                [str(wflux_bin), "accept", str(lot), "--manifest", str(manifest),
+                 "--requirements", str(examples / "delivery-mcap.json"), "--format", "json"],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            if check.returncode != expected or json.loads(check.stdout)["verdict"] != verdict:
+                raise RuntimeError(f"Delivery smoke failure for {case}: {check.stderr}")
+
 
 
 
