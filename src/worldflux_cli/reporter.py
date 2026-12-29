@@ -378,6 +378,37 @@ def _ratio_label(value: float | None) -> str:
     return "unavailable" if value is None else f"{value:.2f}x"
 
 
+def input_readiness_lines(readiness: dict[str, Any] | None) -> list[str]:
+    """Describe both inputs separately. Findings are not pairwise attribution."""
+    if not readiness:
+        return []
+    lines = [f"Input contract: {readiness['schemaVersion']} ({readiness['contract_sha256']})"]
+    for side in ("baseline", "candidate"):
+        report = readiness[side]
+        lines.append(f"{side.capitalize()} input: {report['status']}")
+        for item in report["required"] + report["optional"]:
+            for issue in item["issues"]:
+                lines.append(f"{side} {item['topic']}: {issue['code']}")
+            for channel in item["channels"]:
+                if channel["issues"]:
+                    codes = ", ".join(issue["code"] for issue in channel["issues"])
+                    gap = channel["clock"].get("largest_gap_ns")
+                    detail = f" between {gap[0]} and {gap[1]} ns" if gap else ""
+                    lines.append(f"{side} {item['topic']} channel {channel['channel_id']}: {codes}{detail}")
+        for pair in report.get("pairs", []):
+            detail = pair.get("code", pair["status"])
+            if pair["matched"] is not None:
+                detail += f" ({pair['matched']} pairs within {pair['max_skew_ns']} ns)"
+            if "first_unmatched_ns" in pair:
+                detail += f", first unmatched at {pair['first_unmatched_ns']} ns"
+            lines.append(f"{side} {pair['reference']} / {pair['target']}: {detail}")
+    for obs in readiness.get("observations", []):
+        when = obs["worst_timestamp_s"]
+        stamp = f" at {when}s" if when is not None else ""
+        lines.append(f"Observation only ({obs['side']}): {obs['code']} {obs['metric']}{stamp}")
+    return lines
+
+
 def render_diff_sarif_report(diff: ReportDiff, *, fail_on: str = "regression") -> dict[str, Any]:
     """Emit SARIF 2.1.0 for a ReportDiff without leaking regression findings on INCOMPARABLE pairs."""
     verdict = getattr(diff, "verdict", "REGRESSION_DETECTED" if diff.regression_detected else "CLEAN")
@@ -386,6 +417,8 @@ def render_diff_sarif_report(diff: ReportDiff, *, fail_on: str = "regression") -
         reasons = "; ".join(comp.reasons) if (comp is not None and comp.reasons) else "incompatible log pair"
         missing = "; ".join(comp.missing_or_mismatched) if (comp is not None and comp.missing_or_mismatched) else "see reasons"
         detail = f"{missing}" + (f" [{reasons}]" if reasons else "")
+        if diff.input_readiness:
+            detail += " | " + " | ".join(input_readiness_lines(diff.input_readiness))
         ci_policy_gating = fail_on == "regression-or-incomparable"
         return {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -478,6 +511,7 @@ def render_diff_terminal_report(diff: ReportDiff) -> str:
             lines.append(
                 f"Scoped Comparison: overlap {comp.compared_window_sec}s | outside overlap {excl}. Scores use full recordings."
             )
+    lines.extend(input_readiness_lines(diff.input_readiness))
     if verdict == "INCOMPARABLE":
         return "\n".join(lines)
     loc = getattr(diff, "localization", None)
@@ -518,6 +552,9 @@ def render_diff_html_report(diff: ReportDiff) -> str:
     comp = getattr(diff, "comparability", None)
     loc = getattr(diff, "localization", None)
     callout_parts: list[str] = []
+    if diff.input_readiness:
+        items = "".join(f"<li>{html.escape(line)}</li>" for line in input_readiness_lines(diff.input_readiness))
+        callout_parts.append(f'<div class="chart-box"><strong>Recording readiness</strong><ul>{items}</ul></div>')
     if comp is not None:
         comp_reasons = ", ".join(comp.reasons) if comp.reasons else "Topics, sample rate, duration, and initial state aligned."
         missing = getattr(comp, "missing_or_mismatched", []) or []
@@ -834,7 +871,9 @@ def _strip_invalid_xml_chars(val: object) -> str:
     return _XML_INVALID_CHARS_RE.sub("", str(val))
 
 
-def render_junit_xml(reports: Sequence[AuditReport]) -> str:
+def render_junit_xml(
+    reports: Sequence[AuditReport], *, input_readiness: dict[str, Any] | None = None
+) -> str:
     """Emit standard JUnit XML across one or more AuditReports for GitLab / Jenkins / GitHub CI."""
     root = ET.Element("testsuites", name="WorldFlux P01-P12 Safety Gates")
     total_tests = 0
@@ -892,6 +931,20 @@ def render_junit_xml(reports: Sequence[AuditReport]) -> str:
             )
             warnings_txt = integrity_summary(rep) or "fail-closed"
             fail.text = f"{warnings_txt} | File: {safe_name} | Receipt SHA-256: {rep.report_sha256}"
+    if input_readiness:
+        failed = sum(input_readiness[side]["status"] != "PASS" for side in ("baseline", "candidate"))
+        suite = ET.SubElement(root, "testsuite", name="MCAP input contract", tests="2",
+                              failures=str(failed), errors="0")
+        for side in ("baseline", "candidate"):
+            case = ET.SubElement(suite, "testcase", classname="worldflux.input", name=side)
+            status = input_readiness[side]["status"]
+            if status != "PASS":
+                failure = ET.SubElement(case, "failure", type="InputReadiness", message=status)
+                failure.text = _strip_invalid_xml_chars("\n".join(
+                    line for line in input_readiness_lines(input_readiness) if line.startswith(side + " ")
+                ))
+        total_tests += 2
+        total_failures += failed
     root.set("tests", str(total_tests))
     root.set("failures", str(total_failures))
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"

@@ -66,6 +66,7 @@ from .reporter import (
     render_batch_csv,
     render_batch_html_report,
     render_batch_terminal_report,
+    input_readiness_lines,
     render_diff_html_report,
     render_diff_sarif_report,
     render_diff_terminal_report,
@@ -581,7 +582,7 @@ def _guard_report_destinations(args: argparse.Namespace) -> None:
     if not outputs:
         return
     source_args = ("input", "baseline", "candidate", "policy", "policy_base", "policy_cand",
-                   "baseline_meta", "candidate_meta")
+                   "baseline_meta", "candidate_meta", "input_contract")
     inputs = [value for name in source_args if isinstance(value := getattr(args, name, None), Path)]
     if not getattr(args, "policy", None) and not getattr(args, "profile", None):
         local_policy = Path.cwd() / "worldflux.toml"
@@ -664,50 +665,44 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     perturb_raw: list[str] = list(getattr(args, "perturb", None) or [])
     base_meta_path = getattr(args, "baseline_meta", None)
     cand_meta_path = getattr(args, "candidate_meta", None)
-    if perturb_raw:
-        base_path: Path = args.baseline
-        cand_path: Path = args.candidate
-        if not base_path.exists():
-            raise FileNotFoundError(f"Baseline file not found: {base_path}")
-        if not cand_path.exists():
-            raise FileNotFoundError(f"Candidate file not found: {cand_path}")
-        baseline_rep = apply_sidecar_metadata(
-            audit_with_counterfactuals(
-                base_path.name,
-                read_bounded_input_bytes(base_path),
-                perturb_raw,
-                policy=policy,
+    contract_path = args.input_contract
+    readiness: dict[str, Any] | None = None
+    if contract_path is not None:
+        from .input_contract import load_input_contract, read_checked_mcap
+
+        contract, digest = load_input_contract(contract_path)
+        readiness = {"contract_sha256": digest, "schemaVersion": contract["schemaVersion"]}
+    if args.fail_on is None:
+        args.fail_on = "regression-or-incomparable" if readiness is not None else "none"
+
+    def evaluate(side: str, path: Path, meta: Path | None):
+        if readiness is not None:
+            # Check and evaluate one bounded byte snapshot, even with perturbations.
+            raw, readiness[side] = read_checked_mcap(path, contract, contract_path)
+        elif perturb_raw:
+            if not path.exists():
+                raise FileNotFoundError(f"{side.capitalize()} file not found: {path}")
+            raw = read_bounded_input_bytes(path)
+        else:
+            return audit_file(path, policy=policy, allow_non_kinematic_topics=ignore_non_kinematic,
+                              meta_path=meta)
+        if perturb_raw:
+            report = audit_with_counterfactuals(
+                path.name, raw, perturb_raw, policy=policy,
                 allow_non_kinematic_topics=ignore_non_kinematic,
-            ).perturbed,
-            load_sidecar_metadata(base_path, explicit_meta_path=base_meta_path),
-        )
-        candidate_rep = apply_sidecar_metadata(
-            audit_with_counterfactuals(
-                cand_path.name,
-                read_bounded_input_bytes(cand_path),
-                perturb_raw,
-                policy=policy,
-                allow_non_kinematic_topics=ignore_non_kinematic,
-            ).perturbed,
-            load_sidecar_metadata(cand_path, explicit_meta_path=cand_meta_path),
-        )
-    else:
-        baseline_rep = audit_file(
-            args.baseline,
-            policy=policy,
-            allow_non_kinematic_topics=ignore_non_kinematic,
-            meta_path=base_meta_path,
-        )
-        candidate_rep = audit_file(
-            args.candidate,
-            policy=policy,
-            allow_non_kinematic_topics=ignore_non_kinematic,
-            meta_path=cand_meta_path,
-        )
+            ).perturbed
+        else:
+            report = audit_bytes(path.name, raw, policy=policy,
+                                 allow_non_kinematic_topics=ignore_non_kinematic)
+        return apply_sidecar_metadata(report, load_sidecar_metadata(path, explicit_meta_path=meta))
+
+    baseline_rep = evaluate("baseline", args.baseline, base_meta_path)
+    candidate_rep = evaluate("candidate", args.candidate, cand_meta_path)
     diff = diff_reports(
         baseline_rep,
         candidate_rep,
         assume_comparable=bool(getattr(args, "assume_comparable", False)),
+        input_readiness=readiness,
     )
     payload = diff.to_dict()
 
@@ -716,7 +711,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         payload["sarif_path"] = str(args.sarif)
 
     if getattr(args, "junit", None) is not None:
-        _atomic_write_text(args.junit, render_junit_xml([baseline_rep, candidate_rep]))
+        _atomic_write_text(args.junit, render_junit_xml([baseline_rep, candidate_rep], input_readiness=diff.input_readiness))
         payload["junit_path"] = str(args.junit)
 
     if getattr(args, "export_fixes", None) is not None:
@@ -769,6 +764,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             summary_lines.append(
                 f"- Fixed: `{', '.join(diff.fixed_axioms) or 'none'}` | Regressed: `{', '.join(diff.regressed_axioms) or 'none'}`"
             )
+        summary_lines.extend(f"- `{_md_inline(line)}`" for line in input_readiness_lines(diff.input_readiness))
         summary_lines.extend(diff.comparability.remediation)
         if diff.comparability is not None and diff.comparability.missing_or_mismatched:
             summary_lines.append(f"- Missing/Mismatched: `{'; '.join(diff.comparability.missing_or_mismatched)}`")
@@ -782,6 +778,11 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                 "verdict": diff.verdict,
                 "ci_status": "REGRESSION_DETECTED" if diff.regression_detected else ci_status,
                 "comparability_status": comp_status,
+                **({
+                    "baseline_input_status": readiness["baseline"]["status"],
+                    "candidate_input_status": readiness["candidate"]["status"],
+                    "input_contract_sha256": readiness["contract_sha256"],
+                } if readiness is not None else {}),
                 "regression_detected": "true" if diff.regression_detected else "false",
                 "failure_count": str(max(1, candidate_rep.failure_count) if diff.regression_detected else candidate_rep.failure_count),
                 "report_sha256": candidate_rep.report_sha256,
@@ -4599,6 +4600,8 @@ def _cmd_check_input(args: argparse.Namespace) -> int:
                     reasons = ", ".join(issue["code"] for issue in channel["issues"])
                     if reasons:
                         print(f"    channel {channel['channel_id']}: {reasons}")
+        for pair in report.get("pairs", []):
+            print(f"  pair {pair['reference']} / {pair['target']}: {pair['status']} {pair.get('code', '')}")
         print(f"  Undeclared channels: {len(report['undeclared'])}")
     return report["exit_code"]
 

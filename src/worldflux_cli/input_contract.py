@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ from typing import Any
 from .mcap_parser import McapChannelTiming, inspect_mcap_channels
 
 CONTRACT_SCHEMA = "wf-mcap-input-contract-v1"
+PAIRED_SCHEMA = "wf-mcap-input-contract-v2"
 REPORT_SCHEMA = "wf-mcap-input-readiness-v1"
 MAX_CONTRACT_BYTES = 256 * 1024
 MAX_INPUT_BYTES = 256 * 1024 * 1024
@@ -36,12 +38,16 @@ def _valid_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
-def _parse_contract(raw: bytes) -> dict[str, dict[str, Any]]:
+def _parse_contract(raw: bytes) -> dict[str, Any]:
     document = json.loads(raw.decode("utf-8"), parse_float=Decimal, object_pairs_hook=_records)
-    if not isinstance(document, dict) or set(document) != {"schemaVersion", *_ROLES}:
-        raise ValueError("Contract requires schemaVersion and required/optional topic objects.")
-    if document["schemaVersion"] != CONTRACT_SCHEMA:
-        raise ValueError(f"Expected contract schemaVersion {CONTRACT_SCHEMA}.")
+    paired = isinstance(document, dict) and document.get("schemaVersion") == PAIRED_SCHEMA
+    keys = {"schemaVersion", *_ROLES}
+    if paired:
+        keys.add("pairs")
+    if not isinstance(document, dict) or set(document) != keys:
+        raise ValueError("Contract requires schemaVersion, required/optional topics and pairs for v2.")
+    if not paired and document["schemaVersion"] != CONTRACT_SCHEMA:
+        raise ValueError(f"Expected contract schemaVersion {CONTRACT_SCHEMA} or {PAIRED_SCHEMA}.")
     if any(not isinstance(document[role], dict) for role in _ROLES) or not document["required"]:
         raise ValueError(
             "Contract requires at least one required topic and an optional topic object."
@@ -74,7 +80,22 @@ def _parse_contract(raw: bytes) -> dict[str, dict[str, Any]]:
                 if len(value.as_tuple().digits) > 30 or not -30 <= value.adjusted() <= 20:
                     raise ValueError(f"{key} for {topic!r} exceeds the supported decimal range.")
                 spec[key] = value
-    return {role: document[role] for role in _ROLES}
+    if paired:
+        pairs = document["pairs"]
+        if not isinstance(pairs, list) or not 1 <= len(pairs) <= 16:
+            raise ValueError("Expected 1 to 16 explicit time pairs.")
+        for pair in pairs:
+            if not isinstance(pair, dict) or set(pair) != {"reference", "target", "max_skew_ns"}:
+                raise ValueError("Time pairs require reference, target and max_skew_ns.")
+            a, b = pair["reference"], pair["target"]
+            required = document["required"]
+            if not all(_valid_text(t) and t in required for t in (a, b)) or a == b:
+                raise ValueError("Time pairs require two distinct required topics.")
+            if required[a]["clock"] != required[b]["clock"]:
+                raise ValueError("Time pairs require the same clock.")
+            if type(pair["max_skew_ns"]) is not int or not 0 <= pair["max_skew_ns"] < 2**64:
+                raise ValueError("max_skew_ns must be a nonnegative integer in uint64 range.")
+    return document
 
 
 def _same_schema(actual: str, expected: str, encoding: str) -> bool:
@@ -122,12 +143,14 @@ def _check_clock(
         return clock, issues
 
     largest_gap = 0
+    gap_index = 0
     nonincreasing = 0
     previous = stamps[0]
     for index in range(1, len(stamps)):
         stamp = stamps[index]
         delta = stamp - previous
-        largest_gap = max(largest_gap, delta)
+        if delta > largest_gap:
+            largest_gap, gap_index = delta, index
         nonincreasing += delta <= 0
         previous = stamp
     clock["nonincreasing_intervals"] = nonincreasing
@@ -145,6 +168,7 @@ def _check_clock(
     if "max_gap_ms" in spec:
         numerator, denominator = spec["max_gap_ms"].as_integer_ratio()
         if largest_gap * denominator > numerator * 1_000_000:
+            clock["largest_gap_ns"] = [stamps[gap_index - 1], stamps[gap_index]]
             issues.append(_issue("GAP_ABOVE_MAXIMUM"))
     return clock, issues
 
@@ -201,21 +225,75 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     return raw
 
 
+def load_input_contract(path: Path) -> tuple[dict[str, Any], str]:
+    """Read the exact same rules once for both recordings."""
+    raw = _read_bounded(path, MAX_CONTRACT_BYTES)
+    return _parse_contract(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _pair_check(
+    pair: dict[str, Any], by_topic: dict[str, list[tuple[int, McapChannelTiming]]], clock: str
+) -> dict[str, Any]:
+    """Match monotone time streams once, in order, without dropping either boundary."""
+    left, right = (by_topic.get(pair[key], ()) for key in ("reference", "target"))
+    result = {**pair, "clock": clock, "status": "INDETERMINATE", "matched": None}
+    if len(left) != 1 or len(right) != 1:
+        return {**result, "code": "PAIR_CHANNEL_NOT_UNIQUE"}
+    a, b = left[0][1], right[0][1]
+    for ch in (a, b):
+        _, issues = _check_clock(ch, {"clock": clock})
+        if issues:
+            return {**result, "code": "PAIR_CLOCK_UNAVAILABLE"}
+    x, y = (c.log_time_ns if clock == "log_time" else c.publish_time_ns for c in (a, b))
+    i = j = matched = 0
+    limit = pair["max_skew_ns"]
+    # Matching the first feasible pair leaves the longest possible suffix.
+    while i < len(x) and j < len(y):
+        if x[i] + limit < y[j]:
+            result.setdefault("first_unmatched_ns", x[i])
+            i += 1
+        elif y[j] + limit < x[i]:
+            result.setdefault("first_unmatched_ns", y[j])
+            j += 1
+        else:
+            matched += 1
+            i += 1
+            j += 1
+    if i < len(x):
+        result.setdefault("first_unmatched_ns", x[i])
+    if j < len(y):
+        result.setdefault("first_unmatched_ns", y[j])
+    result.update(matched=matched, reference_count=len(x), target_count=len(y))
+    if matched == len(x) == len(y):
+        return {**result, "status": "PASS"}
+    return {**result, "status": "FAIL", "code": "PAIR_UNMATCHED"}
+
+
+def read_checked_mcap(path: Path, contract: dict[str, Any], contract_path: Path) -> tuple[bytes, dict[str, Any]]:
+    raw = _read_bounded(path, MAX_INPUT_BYTES)
+    report = _empty_result(path.name, contract_path.name)
+    return raw, _evaluate_channels(inspect_mcap_channels(raw), contract, report)
+
+
 def check_mcap_input(input_path: Path, contract_path: Path) -> dict[str, Any]:
     """Check a local MCAP against an explicit topic and recording contract."""
     report = _empty_result(input_path.name, contract_path.name)
     try:
-        contract = _parse_contract(_read_bounded(contract_path, MAX_CONTRACT_BYTES))
+        contract, _ = load_input_contract(contract_path)
     except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
         report["errors"] = [{"code": "CONTRACT_UNREADABLE", "detail": str(exc)}]
         return report
 
     try:
-        channels = inspect_mcap_channels(_read_bounded(input_path, MAX_INPUT_BYTES))
+        return read_checked_mcap(input_path, contract, contract_path)[1]
     except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
         report["errors"] = [{"code": "MCAP_UNREADABLE", "detail": str(exc)}]
         return report
 
+
+def _evaluate_channels(
+    channels: dict[int, McapChannelTiming], contract: dict[str, Any], report: dict[str, Any]
+) -> dict[str, Any]:
     by_topic: dict[str, list[tuple[int, McapChannelTiming]]] = defaultdict(list)
     for channel_id, timing in sorted(channels.items()):
         by_topic[timing.topic].append((channel_id, timing))
@@ -251,6 +329,13 @@ def check_mcap_input(input_path: Path, contract_path: Path) -> dict[str, Any]:
         if timing.topic not in declared
     ]
     statuses = {item["status"] for role in _ROLES for item in report[role]}
+    if "pairs" in contract:
+        report["schemaVersion"] = "wf-mcap-input-readiness-v2"
+        report["pairs"] = [
+            _pair_check(pair, by_topic, contract["required"][pair["reference"]]["clock"])
+            for pair in contract["pairs"]
+        ]
+        statuses.update(pair["status"] for pair in report["pairs"])
     status = next((value for value in ("FAIL", "INDETERMINATE") if value in statuses), "PASS")
     report.update({"status": status, "exit_code": _EXIT_CODES[status]})
     return report

@@ -472,6 +472,7 @@ class ReportDiff:
     verdict: str = "CLEAN"  # "INCOMPARABLE" | "REGRESSION_DETECTED" | "CLEAN"
     comparability: ComparabilityResult | None = None
     localization: RegressionLocalization | None = None
+    input_readiness: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize compact comparison evidence without row data or identity values."""
@@ -492,6 +493,7 @@ class ReportDiff:
             }
 
         return {
+            **({"input_readiness": self.input_readiness} if self.input_readiness else {}),
             "baseline": summary(self.baseline), "candidate": summary(self.candidate),
             "fixed_axioms": self.fixed_axioms if comparable else [],
             "regressed_axioms": self.regressed_axioms if comparable else [],
@@ -2956,9 +2958,30 @@ def diff_reports(
     candidate: AuditReport,
     *,
     assume_comparable: bool = False,
+    input_readiness: dict[str, Any] | None = None,
 ) -> ReportDiff:
     """Attribute changes only after the recordings pass comparability checks."""
     comparability = assess_comparability(baseline, candidate, assume_comparable=assume_comparable)
+    if input_readiness is not None:
+        blockers = [
+            f"{side}_input_{input_readiness[side]['status'].lower()}"
+            for side in ("baseline", "candidate") if input_readiness[side]["status"] != "PASS"
+        ]
+        if blockers:
+            comparability = replace(
+                comparability, status="INCOMPARABLE", ci_status="INCONCLUSIVE",
+                reasons=blockers + comparability.reasons, blockers=blockers + comparability.blockers,
+                missing_or_mismatched=blockers + comparability.missing_or_mismatched,
+                remediation=["Review input contract violations before comparing behavior.",
+                             *comparability.remediation],
+            )
+            # A single-recording finding remains useful even if attribution is impossible.
+            input_readiness = {**input_readiness, "observations": [
+                {"side": side, "code": ax.code, "metric": ax.metric,
+                 "worst_tick": ax.worst_tick, "worst_timestamp_s": ax.worst_timestamp_s}
+                for side, report in (("baseline", baseline), ("candidate", candidate))
+                for ax in report.axioms if ax.status == "FAIL"
+            ]}
     common = comparability.common_gates if comparability.status != "INCOMPARABLE" else []
     changes = _raw_gate_transitions(baseline, candidate) if common else _RawTransitions([], [], [], [])
     regressed = changes.regressed_axioms
@@ -3016,6 +3039,7 @@ def diff_reports(
         verdict=verdict,
         comparability=comparability,
         localization=localization,
+        input_readiness=input_readiness,
     )
 
 

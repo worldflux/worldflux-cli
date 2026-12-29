@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "wf-mcap-input-contract-v2",
+  "required": {
+    "/cmd_vel": {
+      "schema": "geometry_msgs/msg/Twist",
+      "encoding": "cdr",
+      "clock": "log_time",
+      "min_messages": 90,
+      "min_rate_hz": 19,
+      "max_gap_ms": 60
+    },
+    "/scan": {
+      "schema": "sensor_msgs/msg/LaserScan",
+      "encoding": "cdr",
+      "clock": "log_time",
+      "min_messages": 90,
+      "min_rate_hz": 19,
+      "max_gap_ms": 60
+    }
+  },
+  "optional": {},
+  "pairs": [
+    {
+      "reference": "/cmd_vel",
+      "target": "/scan",
+      "max_skew_ns": 10000000
+    }
+  ]
+}

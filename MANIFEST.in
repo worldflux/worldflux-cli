@@ -5,6 +5,8 @@ include examples/curation.md
 include examples/encoded-mail-holdout.json
 include examples/encoded-mail-regressions.json
 include examples/input-contract-vectors.json
+include examples/input_contract_cases.py
+include examples/paired-input-contract.json
 include examples/mcap-interop.md
 include examples/mcap_interop.mjs
 include examples/mcap_interop.py

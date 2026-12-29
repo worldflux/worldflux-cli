@@ -83,6 +83,10 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_diff = sub.add_parser("diff", help="Compare Baseline vs Candidate rollouts/MCAPs to catch PR safety regressions")
     p_diff.add_argument("baseline", type=Path, help="Baseline rollout (.mcap/.jsonl/.json)")
     p_diff.add_argument("candidate", type=Path, help="Candidate PR rollout (.mcap/.jsonl/.json)")
+    p_diff.add_argument(
+        "--input-contract", type=Path, default=None,
+        help="Check both MCAPs against the same local contract before accepting a diff (strict by default)",
+    )
     p_diff.add_argument("--perturb", action="append", default=None, help=f"Comma-separated counterfactual hazard(s): {', '.join(cli_mod.PERTURBATIONS)}")
     p_diff.add_argument("--profile", choices=tuple(cli_mod.POLICY_PROFILES.keys()), default=None)
     p_diff.add_argument("--policy", type=Path, default=None, help="Optional custom policy .toml file")
@@ -101,8 +105,8 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_diff.add_argument(
         "--fail-on",
         choices=("none", "regression", "regression-or-incomparable"),
-        default="none",
-        help="Exit 2 on regression, or 3 on INCOMPARABLE with regression-or-incomparable (default: none)",
+        default=None,
+        help="Exit 2 on regression, or 3 on INCOMPARABLE with regression-or-incomparable (default with --input-contract, otherwise none)",
     )
     p_diff.add_argument(
         "--baseline-meta",

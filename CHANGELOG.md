@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.8.0 (2026-12-28)
+
+- `wflux diff --input-contract` checks both MCAP recordings with the same contract. The default with this option blocks regressions (exit 2) and incomparable inputs (exit 3). Jobs without the option retain their previous behavior.
+- An optional v2 contract requires complete ordered timing matches for explicitly paired streams. The v1 contract still evaluates channels independently.
+- Diff receipts distinguish single-recording findings from confirmed regressions and include the contract digest and each input's status. Includes a generator for 13 synthetic ROS 2 recordings.
+
 ## 3.4.0 (2026-12-28)
 
 - **Seek-first `wflux summary` command (`cli.py` + optional Rust `worldflux_core` ABI v2)**: Zero-decompression MCAP v0 Footer/Summary/Header inspector that reads only the Summary section (or streams record headers seeking past opaque Chunk/Attachment payloads) without loading multi-GB recordings into RAM. Strictly validates magic, Header, Footer, summary bounds, and record lengths; keeps Statistics and ChunkIndex chunk counts independent; reports unknown `message_count` as `null` (`message_count_source: "unavailable"`, `completeness: "partial"`) instead of `0`; preserves timestamp `0` (`start_time_ns: 0`); and separates `statistics_channel_count` from listed `channel_count`.
