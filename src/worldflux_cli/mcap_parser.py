@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import struct
 import tempfile
-from typing import Any
+from typing import Any, Callable
 import zlib
 
 from . import _native
@@ -2736,6 +2736,9 @@ def _walk_mcap_chunk_native_fast(
     return True
 
 
+MessageVisitor = Callable[[int, str, str, str, int, bytes], None]
+
+
 def _walk_mcap_records(
     buf: memoryview,
     integrity: McapIntegrity,
@@ -2752,6 +2755,7 @@ def _walk_mcap_records(
     runtime_raw_frames: list[dict[str, Any]] | None = None,
     mcap_channels: dict[int, McapChannelTiming] | None = None,
     timing_only: bool = False,
+    visitor: MessageVisitor | None = None,
     _skip_integrity_finish: bool = False,
     _base_offset: int = 0,
 ) -> None:
@@ -2807,6 +2811,9 @@ def _walk_mcap_records(
             msg_bytes = bytes(payload[22:])
             topic, schema_id, msg_encoding = channels[channel_id]
             schema_name, _schema_enc = schemas.get(schema_id, ("", ""))
+            if visitor is not None:
+                visitor(channel_id, topic, schema_name, msg_encoding, log_time_ns, msg_bytes)
+                continue
             norm_schema_mcap = schema_name.strip().lower()
             is_json_std_string_mcap = (
                 (msg_encoding == "json" or msg_encoding.endswith("+json"))
@@ -2902,7 +2909,7 @@ def _walk_mcap_records(
                 )
             integrity.begin_chunk(inflated)
             used_native_chunk = False
-            if not timing_only:
+            if not timing_only and visitor is None:
                 used_native_chunk = _walk_mcap_chunk_native_fast(
                     inflated,
                     integrity,
@@ -2933,9 +2940,21 @@ def _walk_mcap_records(
                     runtime_raw_frames=runtime_raw_frames,
                     mcap_channels=mcap_channels,
                     timing_only=timing_only,
+                    visitor=visitor,
                 )
     if not depth and not _skip_integrity_finish:
         integrity.finish()
+
+
+def visit_mcap_messages(raw: bytes, visitor: MessageVisitor) -> dict[int, tuple[str, int, str]]:
+    """Walk unmerged messages, including chunks, with container integrity checks."""
+    integrity = McapIntegrity(raw)
+    channels: dict[int, tuple[str, int, str]] = {}
+    _walk_mcap_records(
+        integrity.raw[8:-8], integrity, {}, channels, [], set(),
+        {"undecoded": 0, "total_inflated": 0}, visitor=visitor,
+    )
+    return channels
 
 
 def inspect_mcap_channels(raw_bytes: bytes) -> dict[int, McapChannelTiming]:

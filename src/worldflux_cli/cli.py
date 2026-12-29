@@ -583,7 +583,8 @@ def _guard_report_destinations(args: argparse.Namespace) -> None:
     if not outputs:
         return
     source_args = ("input", "baseline", "candidate", "policy", "policy_base", "policy_cand",
-                   "baseline_meta", "candidate_meta", "input_contract", "manifest", "requirements", "previous")
+                   "baseline_meta", "candidate_meta", "input_contract", "manifest", "requirements", "previous",
+                   "source", "target", "contract", "acceptance")
     inputs = [value for name in source_args if isinstance(value := getattr(args, name, None), Path)]
     if not getattr(args, "policy", None) and not getattr(args, "profile", None):
         local_policy = Path.cwd() / "worldflux.toml"
@@ -4592,6 +4593,47 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
     if args.fail_on_issues and not res["passed"]:
         return 1
     return 0
+
+
+def _cmd_verify_conversion(args: argparse.Namespace) -> int:
+    from .conversion import verify_conversion
+    from .conversion_report import conversion_html, conversion_summary, conversion_text
+    from .delivery import MAX_DOCUMENT
+
+    _guard_report_destinations(args)
+    source, target = args.source.resolve(), args.target.resolve()
+    for path in (args.contract, args.acceptance, args.json, args.report):
+        if path is not None and (
+            path.is_symlink() or any(path.resolve().is_relative_to(root) or
+                                     path.parent.resolve().is_relative_to(root)
+                                     for root in (source, target))
+        ):
+            raise ValueError("Keep contract, acceptance and reports outside both inputs without file symlinks.")
+    result = verify_conversion(args.source, args.target, args.contract, args.acceptance)
+    receipt = json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    if len(receipt.encode("utf-8")) > MAX_DOCUMENT:
+        raise ValueError("Conversion receipt exceeds document byte limit.")
+    if args.report:
+        _atomic_write_text(args.report, conversion_html(result), newline="\n")
+    if args.json:
+        _atomic_write_text(args.json, receipt, newline="\n")
+    headline = f"WorldFlux conversion · {result['verdict']}"
+    if args.format == "json":
+        print(receipt, end="")
+    elif args.format == "summary":
+        print("\n".join([headline,*conversion_summary(result)]))
+    else:
+        print(conversion_text(result))
+    if _github_output_requested(args):
+        _write_github_env(
+            "## " + headline + "\n\n" + "\n".join("- " + x for x in conversion_summary(result)),
+            {"passed": "true" if result["verdict"] == "MATCH" else "false",
+             "failure_count": str(result["finding_count"]), "verdict": result["verdict"],
+             "report_sha256": result["report_sha256"], "report_path": str(args.report or ""),
+             "json_path": str(args.json or "")},
+            write_summary=args.github_summary,
+        )
+    return result["exit_code"]
 
 
 def _cmd_delivery(args: argparse.Namespace) -> int:

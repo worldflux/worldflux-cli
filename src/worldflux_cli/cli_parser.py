@@ -1853,6 +1853,17 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_ra.add_argument("--fail-on-issues", action="store_true", help="Exit 1 if any RT01-RT05 ERROR finding is detected")
     p_ra.set_defaults(func=cli_mod._cmd_runtime_audit)
 
+    conversion = sub.add_parser("verify-conversion", help="Verify identity-preserving trajectory conversions")
+    conversion.add_argument("source", type=Path, help="Original numeric file/directory or mapped JointState MCAP")
+    conversion.add_argument("target", type=Path, help="Converted JSONL/Parquet file or directory")
+    conversion.add_argument("--contract", required=True, type=Path, help="Reviewed wf-conversion-v1 JSON")
+    conversion.add_argument("--acceptance", type=Path, help="Optional target ACCEPT receipt for this delivery")
+    conversion.add_argument("--report", type=Path, help="Write an offline HTML report")
+    conversion.add_argument("--json", type=Path, help="Write deterministic JSON evidence")
+    conversion.add_argument("--format", choices=("text", "json", "summary"), default="text")
+    conversion.add_argument("--github-summary", action="store_true", help="Append aggregate-only CI results")
+    conversion.set_defaults(func=cli_mod._cmd_verify_conversion)
+
     manifest = sub.add_parser("delivery-manifest", help="Inventory a local delivery before transfer")
     manifest.add_argument("input", type=Path, help="Staged delivery directory")
     manifest.add_argument("--delivery-id", required=True, help="Opaque lot ID agreed with the receiver")

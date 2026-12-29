@@ -17,6 +17,9 @@ from worldflux_cli.cli import build_parser, run_cli
 
 README = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
 DEMO, OWN_FILES = README.split("## Work with your own files", 1)
+DEMO, rest = DEMO.split("## Verify a conversion", 1)
+CONVERSION, remaining = rest.split("## Read the results", 1)
+DEMO += remaining
 CREATE_EXAMPLE = r"""
 import json
 from pathlib import Path
@@ -157,3 +160,21 @@ def test_bring_your_own_input_examples_use_supported_arguments():
         assert callable(parser.parse_args(args).func)
         commands.add(args[0])
     assert {"inspect-onnx", "curate", "runtime-audit", "chunk-audit", "sim-check"} <= commands
+
+def test_readme_conversion(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.delenv(key, raising=False)
+    commands, = re.findall(r"```bash\n(.*?)\n```", CONVERSION, flags=re.S)
+    rules, = re.findall(r"```json\n(.*?)\n```", CONVERSION, flags=re.S)
+    setup, *checks = commands.splitlines()
+    assert setup == "python examples/conversion_cases.py trial-conversion"
+    generator = Path(__file__).resolve().parents[1] / "examples/conversion_cases.py"
+    subprocess.run([sys.executable, "-I", str(generator), "trial-conversion"], check=True)
+    assert json.loads(rules) == json.loads(Path("trial-conversion/rules.json").read_bytes())
+    for command, code in zip(checks, [0, 0, 1], strict=True):
+        exe, *args = shlex.split(command)
+        assert exe == "wflux" and args[0] == "verify-conversion"
+        assert run_cli(args) == code
+    assert json.loads(Path("conversion.json").read_bytes())["counts"] == {"ACTION_DRIFT": 1}
+    assert Path("conversion.html").is_file()

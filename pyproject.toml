@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "worldflux-cli"
-version = "3.9.0"
+version = "3.10.0"
 description = "Inspect ROS and LeRobot recordings locally, compare runs in CI and check ONNX policy files with wflux."
 readme = "README.md"
 license = "BUSL-1.1"
@@ -44,6 +44,7 @@ dependencies = []
 dev = ["pytest>=8,<10", "PyYAML>=6,<7"]
 
 [project.optional-dependencies]
+video = ["av>=14"]
 zstd = ["zstandard>=0.22; python_version < '3.14'"]
 lz4 = ["lz4>=4.0"]
 parquet = ["pyarrow>=14.0"]

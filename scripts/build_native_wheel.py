@@ -348,6 +348,22 @@ print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf="
             )
             if check.returncode != expected or json.loads(check.stdout)["verdict"] != verdict:
                 raise RuntimeError(f"Delivery smoke failure for {case}: {check.stderr}")
+        controls = Path(td).resolve() / "conversion"
+        subprocess.run(
+            [str(vpy), str(examples / "conversion_cases.py"), str(controls)], check=True, cwd=td, env=env,
+        )
+        for src, dst, contract, rc, verdict in (
+            ("robot.mcap", "robot.jsonl", "ros.json", 0, "MATCH"),
+            ("source", "shifted.jsonl", "rules.json", 1, "MISMATCH"),
+        ):
+            result = subprocess.run(
+                [str(wflux_bin), "verify-conversion", str(controls / src), str(controls / dst),
+                 "--contract", str(controls / contract), "--format", "json"],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            if result.returncode != rc or json.loads(result.stdout)["verdict"] != verdict:
+                raise RuntimeError(f"Conversion smoke failure for {src}: {result.stderr}")
+
 
 
 

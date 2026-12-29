@@ -6,6 +6,7 @@ include examples/encoded-mail-holdout.json
 include examples/encoded-mail-regressions.json
 include examples/input-contract-vectors.json
 include examples/input_contract_cases.py
+include examples/conversion_cases.py
 include examples/paired-input-contract.json
 include examples/delivery-mcap.json
 include examples/delivery-trajectory.json

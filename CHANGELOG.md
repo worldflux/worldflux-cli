@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.10.0 (2026-12-28)
+
+- Check keyed LeRobot-style JSONL and Parquet conversions, or a pair of ROS 2 JointState topics against a numeric export. Optional PyAV checks compare decoded MP4 planes and frame timing across repacks.
+- Link inspection to a target delivery receipt. Publish bounded evidence in HTML, JSON and CI summaries.
+
 ## 3.9.0 (2026-12-28)
 
 - Create a portable file manifest with `wflux delivery-manifest`. Inspect a delivered MCAP or numeric trajectory lot against separate buyer requirements with `wflux accept`.

@@ -199,7 +199,7 @@ def _finite(n: Any) -> bool:
     return type(n) in (int, float) and abs(n) < MAX_MAGNITUDE and math.isfinite(n)
 
 
-def _rows(raw: bytes, path: str, remaining: int):
+def _rows(raw: bytes, path: str, remaining: int, *, exact: bool = False):
     if path.endswith(".parquet"):
         from .mcap_parser import MAX_PARQUET_ROWS, _parse_parquet_bytes, parquet_total_rows
 
@@ -234,7 +234,7 @@ def _rows(raw: bytes, path: str, remaining: int):
             if remaining <= 0:
                 raise DecodeLimitError("Trajectory row budget exhausted.")
             remaining -= 1
-            yield json.loads(line.decode(), object_pairs_hook=_records)
+            yield json.loads(line.decode(), object_pairs_hook=_records, parse_float=Decimal if exact else float)
 
 
 def _trajectory(raw: bytes, path: str, rules: Record, frames: list[Record]) -> Record:
