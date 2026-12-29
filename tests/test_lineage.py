@@ -633,3 +633,46 @@ def test_sub_ns_value(lot):
     doc["scope"]["time_atol_ns"] = 1
     doc["summary"]["max_abs_error"]["time_ns"] = "0.5"
     assert lin._conversion(doc)[2]["limits"]["time_atol_ns"] == 1
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_second_replace_failure(lot, tmp_path, monkeypatch, exists):
+    html, receipt = tmp_path / "previous.html", tmp_path / "locked.json"
+    if exists:
+        html.write_bytes(b"previous")
+    receipt.write_bytes(b"locked")
+    original = os.replace
+
+    def replace(src, dest):
+        if Path(dest) == receipt:
+            raise PermissionError("locked destination")
+        return original(src, dest)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert invoke(lot, "--record", "--report", html, "--json", receipt) == 2
+    assert html.exists() == exists
+    if exists:
+        assert html.read_bytes() == b"previous"
+    assert receipt.read_bytes() == b"locked"
+
+
+def test_unsafe_output_before_read(lot, tmp_path, monkeypatch):
+    output = tmp_path / "alias"
+    source = tmp_path / "some-file"
+    source.write_bytes(b"original")
+    os.link(source, output)
+
+    def unexpected(*args):
+        pytest.fail("unsafe output was not rejected before reading")
+
+    monkeypatch.setattr(lin, "_bundle", unexpected)
+    assert invoke(lot, "--record", "--json", output) == 2
+    assert output.read_bytes() == b"original"
+
+
+def test_non_mapping_and_nontext_version(lot):
+    path = lot / "evidence/001-accept.json"
+    change(path, {"tool_version": False})
+    assert check(lot)["finding"]["code"] == "INVALID_RECEIPT"
+    path.write_bytes(b'["bad"]')
+    assert check(lot)["finding"]["code"] == "INVALID_RECEIPT"

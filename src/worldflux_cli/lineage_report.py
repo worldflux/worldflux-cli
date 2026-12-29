@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from html import escape
+import os
+from pathlib import Path
+import tempfile
 
 from .standalone import REPORT_META
 
@@ -104,3 +108,34 @@ dt{{font-weight:bold}}dd{{font:14px/1.6 monospace;margin:3px 0 10px}}
 @media(min-width:760px){{dl{{display:grid;grid-template-columns:190px minmax(0,1fr);gap:5px}}}}
 </style></head><body><main><header>WORLDFLUX / LINEAGE · {escape(r["tool_version"])}
 <h1>{verdict}</h1><b>{lot}</b>{status}{proofs}</header>{nodes}</main></body></html>"""
+
+
+def write_reports(report, output, result, receipt, write):
+    """Stage both outputs, publishing JSON last. Roll back an HTML replacement on error."""
+    with ExitStack() as staging:
+        ready = []
+        for dest in (report, output):
+            if dest is None:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            directory = staging.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
+            stage = Path(directory) / "artifact"
+            write(stage, receipt if dest == output else lineage_html(result), newline="\n")
+            ready.append((stage, dest))
+
+        first, dest = ready[0]
+        backup = None
+        if len(ready) == 2 and dest.exists():
+            # A private hard link keeps the old bytes without buffering an unbounded file.
+            backup = first.with_name("previous")
+            os.link(dest, backup)
+        os.replace(first, dest)
+        if len(ready) == 2:
+            try:
+                os.replace(*ready[1])
+            except OSError:
+                if backup is None:
+                    dest.unlink()
+                else:
+                    os.replace(backup, dest)
+                raise

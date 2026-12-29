@@ -303,22 +303,21 @@ def _link(events: list[Record], index: int, role: str, doc: Record):
 def guard_paths(target: Path, evidence: Path, source: Path | None, outputs=()):
     """Evidence is a separate, immutable directory, never an output destination."""
     paths = [target, evidence] + ([source] if source else [])
-    if not outputs:
-        if not _directory(evidence):
-            raise ValueError("Expected an evidence directory.")
-        for endpoint in (target, source):
-            if endpoint is not None and not _directory(endpoint) and not endpoint.is_file():
-                raise ValueError("Expected a regular file or a directory.")
+    if not _directory(evidence, "lineage evidence"):
+        raise ValueError("Expected an evidence directory.")
+    _directory(target, "lineage target")
+    if source:
+        _directory(source, "lineage source")
     for out in outputs:
         if out:
             path = Path(out)
             # lstat also catches dangling junctions where exists() can be false.
-            if os.path.lexists(path) and _directory(path):
+            if os.path.lexists(path) and _directory(path, "lineage output"):
                 raise ValueError("Unsafe lineage output.")
             parent = path.parent
             while not os.path.lexists(parent) and parent != parent.parent:
                 parent = parent.parent
-            if not _directory(parent):
+            if not _directory(parent, "lineage output parent"):
                 raise ValueError("Unsafe lineage output parent.")
             paths.append(path)
     resolved = []
@@ -341,10 +340,11 @@ def verify_lineage(
     source: Path | None = None,
     expect: str | None = None,
     record: bool = False,
+    outputs=(),
 ) -> Record:
     if record == (expect is not None) or (expect is not None and not _sha(expect)):
         raise ValueError("Choose --record or --expect with a trusted lowercase SHA-256.")
-    guard_paths(target, evidence, source)
+    guard_paths(target, evidence, source, outputs)
     events: list[Record] = []
     observed = {}
     anchor = None

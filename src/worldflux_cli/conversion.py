@@ -317,7 +317,7 @@ def _joints(raw: bytes, spec: Record, dataset: Dataset, filename: str, ev: Evide
         )
 
 
-def _input_stat(path: Path):
+def _input_stat(path: Path, context: str = "conversion input"):
     full = path.absolute()
     try:
         for parent in (*reversed(full.parents), full):
@@ -326,24 +326,27 @@ def _input_stat(path: Path):
                 stat.S_ISLNK(st.st_mode)
                 or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             ):
-                raise ValueError("Linked conversion input.")
+                raise ValueError(f"Linked {context}.")
     except OSError as exc:
-        raise ValueError("Cannot inspect conversion input.") from exc
+        raise ValueError(f"Cannot inspect {context}.") from exc
     return st
 
 
-def _directory(path: Path) -> bool:
-    st = _input_stat(path)
+def _directory(path: Path, context: str = "conversion input") -> bool:
+    return _is_directory(_input_stat(path, context))
+
+
+def _is_directory(st) -> bool:
     if stat.S_ISDIR(st.st_mode):
         return True
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise ValueError("Expected a regular unlinked input file.")
+        raise ValueError("Expected a regular unlinked file.")
     return False
 
 
 def _files(path: Path):
     before = _input_stat(path)
-    if _directory(path):
+    if _is_directory(before):
         yield from _snapshot(path, _inventory(path))
     else:
         _name(path.name)

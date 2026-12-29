@@ -4596,8 +4596,8 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_lineage(args: argparse.Namespace) -> int:
-    from .lineage import guard_paths, verify_lineage
-    from .lineage_report import lineage_html, lineage_summary, lineage_text
+    from .lineage import verify_lineage
+    from .lineage_report import lineage_summary, lineage_text
 
     _guard_report_destinations(args)
     outputs = [args.json, args.report]
@@ -4606,25 +4606,13 @@ def _cmd_lineage(args: argparse.Namespace) -> int:
         outputs.append(os.environ.get("GITHUB_OUTPUT"))
         if args.github_summary:
             outputs.append(os.environ.get("GITHUB_STEP_SUMMARY"))
-    result = verify_lineage(args.target, args.evidence, source=args.source, expect=args.expect, record=args.record)
-    if any(outputs):
-        guard_paths(args.target, args.evidence, args.source, outputs)
+    result = verify_lineage(args.target, args.evidence, source=args.source, expect=args.expect,
+                            record=args.record, outputs=outputs)
     receipt = json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n"
     if args.json or args.report:
-        # Prepare both before replacing either. Each replacement is atomic on its filesystem.
-        from contextlib import ExitStack
+        from .lineage_report import write_reports
 
-        with ExitStack() as staging:
-            ready = []
-            for dest in (args.report, args.json):
-                if dest:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    directory = staging.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
-                    stage = Path(directory) / "artifact"
-                    _atomic_write_text(stage, receipt if dest == args.json else lineage_html(result), newline="\n")
-                    ready.append((stage, dest))
-            for stage, dest in ready:
-                os.replace(stage, dest)
+        write_reports(args.report, args.json, result, receipt, _atomic_write_text)
     headline = f"WorldFlux lineage · {result['verdict']}"
     lines = lineage_summary(result)
     if args.format == "json":
