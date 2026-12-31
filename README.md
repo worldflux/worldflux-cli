@@ -3,12 +3,12 @@
 [![PyPI](https://img.shields.io/pypi/v/worldflux-cli?label=PyPI)](https://pypi.org/project/worldflux-cli/)
 [![Python](https://img.shields.io/badge/python-3.10%20--%203.14-blue)](https://pypi.org/project/worldflux-cli/)
 [![Browser Inspector](https://img.shields.io/badge/inspector-worldflux.ai%2Faudit-0f766e)](https://worldflux.ai/audit)
-[![GitHub Action](https://img.shields.io/badge/CI-safety--gate--action%40v2-111827)](https://github.com/worldflux/safety-gate-action)
+[![GitHub Action](https://img.shields.io/badge/CI-safety--gate--action%40v2.4.0-111827)](https://github.com/worldflux/safety-gate-action)
 
 **Offline, zero-upload Python CLI with optional Rust native acceleration (`v3.11.0`).**
 Diff **recorded robot trajectories** (ROS 2 `.mcap`/`.db3`, ROS 1 `.bag`, LeRobot `.parquet`/`.jsonl`) for regressions, and separately inspect `.onnx` weights and validate simulation configurations locally on CPU.
 
-> **License at a glance:** `v3.11.0` is **BUSL-1.1** — free for non-production use, qualifying internal advisory CI, and **public OSI-licensed open-source repository CI gating** (see [Licensing](#licensing-and-non-retroactivity)). Legacy `v2.6.3` remains **Apache-2.0**.
+> **License at a glance:** `v3.11.0` is **BUSL-1.1**, free for non-production use, qualifying internal advisory CI, and **public OSI-licensed open-source repository CI gating** (see [Licensing](#licensing-and-non-retroactivity)). Legacy `v2.6.3` remains **Apache-2.0**.
 
 [Docs](https://worldflux.ai/docs) · [Browser Inspector (`/audit`, up to 128 MiB)](https://worldflux.ai/audit) · [Benchmarks](https://worldflux.ai/benchmark) · [Safety CI Guides](https://worldflux.ai/guides) · [GitHub Action](https://github.com/worldflux/safety-gate-action)
 
@@ -177,7 +177,7 @@ For a one-off invocation with [uv](https://docs.astral.sh/uv/guides/tools/), run
 
 ## Input Limits & Known Limitations (`v3.11.0`)
 
-- **ROS 2 CDR schemas**: Supports ten standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `Imu`, `Range`, `Accel`, `AccelStamped`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips auxiliary topics (`/tf`, `/rosout`, `/parameter_events`, `/events/write_split`) after chunk decompression.
+- **ROS 2 CDR schemas**: Supports 12 standard ROS 2 CDR schemas (`Bool`, `Twist`, `TwistStamped`, `Odometry`, `LaserScan`, `JointState`, `DynamicJointState`, `JointTrajectory`, `Imu`, `Range`, `Accel`, `AccelStamped`), a `512 MiB` raw input pre-read guard, and `256 MiB` uncompressed MCAP per file (`64 MiB` per chunk, `250,000` frames). Pre-filter larger bags, `PointCloud2`, or custom CDR messages with `mcap filter`; `--ignore-non-kinematic` skips auxiliary topics (`/tf`, `/rosout`, `/parameter_events`, `/events/write_split`) after chunk decompression.
 - **Browser inspector limits**: Supported recordings up to `128 MiB` per file in [worldflux.ai/audit](https://worldflux.ai/audit).
 - **`.parquet` sanitize output not supported**: `wflux sanitize` writes sanitized `.mcap`, `.jsonl`, and `.json` files. Rewriting `.parquet` outputs fails closed with exit code `2` to preserve zero mandatory runtime dependencies.
 - **Static ONNX latency when `--measure` is omitted**: `wflux check-onnx-budget` defaults to a static parameter/node heuristic (`heuristic_estimate: true`). Pass `--measure` (with optional `onnxruntime` and `numpy`) to benchmark real local p50/p95 inference latency (`heuristic_estimate: false`).
@@ -566,6 +566,7 @@ These optional experiments use synthetic controls. Their counts describe the inc
 * For **simulation settings**, run `python examples/verify_sim_contract.py` against a two-axis 50 Hz target. Of 194 synthetic cases, 34 should pass and 160 should fail or reject unsupported syntax. Initial checks missed an unnamed URDF joint and an inverted inherited MJCF range. Both are regression cases. With PyYAML installed, add `--reference` for independent parsing.
 * For **runtime alignment**, install `pandas==3.1.2` and run `python examples/verify_alignment.py` for six nearest-join examples, 3,000 seeded small cases checked against exhaustive ordered matching and a 100,000-row duplicate-clock case. Its memory measurement excludes file decoding.
 * The optional **website checks** such as the browser comparison and `examples/verify_questionnaire.py` require the website source in a full project checkout. The standalone Python package omits that source.
+* Contributors can enable local documentation-truth hooks with `git config core.hooksPath .githooks` (runs `scripts/verify_doc_truth.py`, stdlib only). For rare documented line-level exceptions, add a reason-required comment such as `<!-- doc-truth-ignore[rule]: <reason> -->` (or `#` / `//`; reason >= 8 chars; rules: `all`, `version`, `license`, `cdr`, `limits`, `exit`, `python`, `overclaim`, `command`).
 
 ### Reproduce the filtering comparison
 

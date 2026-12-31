@@ -104,6 +104,8 @@ jobs:
             echo "rust + python deps + ruff all passed in parallel."
           fi
           exit "$rc"
+      - name: Verify documentation truth against live CLI code
+        run: .venv/bin/python -E -s -B scripts/verify_doc_truth.py
       - name: Run pytest (native required, parallel)
         env:
           WORLDFLUX_REQUIRE_NATIVE: "1"
@@ -168,6 +170,8 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }} .venv
           uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7'
+      - name: Verify documentation truth against live CLI code
+        run: .venv/bin/python -E -s -B scripts/verify_doc_truth.py
       - name: Run pytest (native required, parallel)
         env:
           WORLDFLUX_REQUIRE_NATIVE: "1"

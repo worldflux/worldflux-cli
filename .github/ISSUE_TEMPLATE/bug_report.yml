@@ -7,7 +7,7 @@ body:
     id: version
     attributes:
       label: wflux version & OS
-      placeholder: "e.g. wflux 3.7.0, Ubuntu 24.04 / macOS arm64, Python 3.12"
+      placeholder: "e.g. wflux 3.11.0, Ubuntu 24.04 / macOS arm64, Python 3.12"
     validations:
       required: true
   - type: textarea

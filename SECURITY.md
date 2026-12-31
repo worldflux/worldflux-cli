@@ -5,7 +5,7 @@
 `worldflux-cli` (`wflux`) runs locally on recorded robot logs (`.mcap`, `.db3`, `.bag`, LeRobot `.parquet`/`.jsonl`) and static `.onnx` files with zero required third-party dependencies and zero outbound network calls by default (`0 bytes uploaded`).
 
 Optional outbound network behavior is strictly opt-in:
-- `wflux sign --tsa-url <https://...>`: posts only a 32-byte SHA-256 digest to the configured RFC 3161 TSA (plaintext `http://` and redirects blocked by default).
+- `wflux sign <input> --key-file <key> --tsa-url <https://...>`: posts only a 32-byte SHA-256 digest to the configured RFC 3161 TSA (plaintext `http://` and redirects blocked by default).
 
 ## Reporting a Vulnerability
 

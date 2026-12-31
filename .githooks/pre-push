@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+PARENT="$(dirname "$ROOT")"
+COMMON_GIT_DIR="$(git rev-parse --git-common-dir)"
+case "$COMMON_GIT_DIR" in
+  /*) ;;
+  *) COMMON_GIT_DIR="$(cd "$ROOT/$COMMON_GIT_DIR" && pwd -P)" ;;
+esac
+MAIN_PARENT="$(dirname "$(dirname "$COMMON_GIT_DIR")")"
+if [ ! -d "$PARENT/worldflux-data" ] && [ -d "$MAIN_PARENT/worldflux-data" ]; then
+  PARENT="$MAIN_PARENT"
+fi
+cd "$ROOT"
+
+PY_CMD=()
+for cand in python3 python "$ROOT/.venv/bin/python" "$ROOT/.venv/Scripts/python.exe"; do
+  if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+    if "$cand" -c 'import sys' >/dev/null 2>&1; then
+      PY_CMD=("$cand")
+      break
+    fi
+  fi
+done
+if [ "${#PY_CMD[@]}" -eq 0 ] && command -v py >/dev/null 2>&1; then
+  if py -3 -c 'import sys' >/dev/null 2>&1; then
+    PY_CMD=(py -3)
+  fi
+fi
+if [ "${#PY_CMD[@]}" -eq 0 ]; then
+  echo "pre-push: no working Python interpreter found (checked python3, python, .venv, py -3)" >&2
+  exit 1
+fi
+
+WORKTREE=0
+if [ "${1:-}" = "--worktree" ]; then
+  WORKTREE=1
+fi
+
+run_checks_for_root() {
+  local target_root="$1"
+  local mode="${2:-commit}"
+  local is_hist_tag="${3:-0}"
+  local sib_branch="${4:-}"
+  local harness="$target_root/scripts/verify_doc_truth.py"
+  if [ ! -f "$harness" ]; then
+    harness="$ROOT/scripts/verify_doc_truth.py"
+  fi
+  local branch_args=()
+  if [ -n "$sib_branch" ] && [ "$sib_branch" != "HEAD" ]; then
+    branch_args=(--sibling-branch "$sib_branch")
+  fi
+  if [ "$mode" = "worktree" ]; then
+    "${PY_CMD[@]}" -E -s -B "$harness" --root "$target_root" --check-siblings --siblings-parent "$PARENT" ${branch_args[@]+"${branch_args[@]}"}
+  elif [ "$is_hist_tag" -eq 1 ]; then
+    "${PY_CMD[@]}" -E -s -B "$harness" --root "$target_root"
+  else
+    "${PY_CMD[@]}" -E -s -B "$harness" --root "$target_root" --check-siblings --siblings-from-head --siblings-parent "$PARENT" ${branch_args[@]+"${branch_args[@]}"}
+  fi
+}
+
+CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+if [ "$WORKTREE" -eq 1 ]; then
+  run_checks_for_root "$ROOT" "worktree" 0 "$CUR_BRANCH"
+  exit 0
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+MAIN_SHA="$(git rev-parse --verify --quiet refs/heads/main || git rev-parse --verify --quiet refs/heads/master || true)"
+HEAD_SHA="$(git rev-parse --verify --quiet HEAD || true)"
+SAW_STDIN_REFS=0
+SHAS=()
+HIST_FLAGS=()
+BRANCHES=()
+
+if [ ! -t 0 ]; then
+  while read -r local_ref local_sha _remote_ref _remote_sha || [ -n "${local_sha:-}" ]; do
+    [ -z "${local_sha:-}" ] && continue
+    SAW_STDIN_REFS=1
+    if [ "$local_sha" = "$ZERO_SHA" ]; then
+      continue
+    fi
+    commit_sha="$(git rev-parse "${local_sha}^{commit}")"
+    is_hist=0
+    push_branch=""
+    case "${local_ref:-}" in
+      refs/heads/*)
+        push_branch="${local_ref#refs/heads/}"
+        ;;
+      refs/tags/*)
+        if [ -n "$MAIN_SHA" ] && [ "$commit_sha" != "$MAIN_SHA" ] && git merge-base --is-ancestor "$commit_sha" "$MAIN_SHA" 2>/dev/null; then
+          is_hist=1
+        elif [ -n "$HEAD_SHA" ] && [ "$commit_sha" = "$HEAD_SHA" ] && [ -n "$CUR_BRANCH" ] && [ "$CUR_BRANCH" != "HEAD" ]; then
+          push_branch="$CUR_BRANCH"
+        else
+          tag_branches="$(git for-each-ref --points-at "$commit_sha" --format='%(refname:short)' refs/heads/ 2>/dev/null || true)"
+          if [ -n "$tag_branches" ]; then
+            while IFS= read -r cand_br; do
+              [ -z "$cand_br" ] && continue
+              if [ -z "$push_branch" ] || [ "$push_branch" = "main" ] || [ "$push_branch" = "master" ]; then
+                push_branch="$cand_br"
+              fi
+              if [ "$cand_br" != "main" ] && [ "$cand_br" != "master" ]; then
+                break
+              fi
+            done <<EOF_TAG_BR
+$tag_branches
+EOF_TAG_BR
+          fi
+        fi
+        ;;
+    esac
+    found_idx=-1
+    idx=0
+    for existing in ${SHAS[@]+"${SHAS[@]}"}; do
+      if [ "$existing" = "$commit_sha" ]; then
+        found_idx="$idx"
+        break
+      fi
+      idx=$((idx + 1))
+    done
+    if [ "$found_idx" -ge 0 ]; then
+      if [ "$is_hist" -eq 0 ]; then
+        HIST_FLAGS[$found_idx]=0
+      fi
+      if [ -n "$push_branch" ] && [ -z "${BRANCHES[$found_idx]}" ]; then
+        BRANCHES[$found_idx]="$push_branch"
+      fi
+    else
+      SHAS+=("$commit_sha")
+      HIST_FLAGS+=("$is_hist")
+      BRANCHES+=("$push_branch")
+    fi
+  done
+fi
+
+if [ "$SAW_STDIN_REFS" -eq 1 ] && [ "${#SHAS[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "$SAW_STDIN_REFS" -eq 0 ]; then
+  if [ ! -t 0 ]; then
+    exit 0
+  fi
+  SHAS+=("$(git rev-parse HEAD)")
+  HIST_FLAGS+=(0)
+  BRANCHES+=("$CUR_BRANCH")
+fi
+
+TMP_BASE="$(mktemp -d)"
+trap 'rm -rf "$TMP_BASE"' EXIT
+
+idx=0
+for sha in "${SHAS[@]}"; do
+  is_hist="${HIST_FLAGS[$idx]}"
+  push_branch="${BRANCHES[$idx]}"
+  idx=$((idx + 1))
+  if [ -z "$(git rev-list -n 1 "$sha" -- scripts/verify_doc_truth.py 2>/dev/null || true)" ]; then
+    echo "pre-push: commit $sha predates documentation-truth harness; skipping." >&2
+    continue
+  fi
+  push_dir="$TMP_BASE/$sha"
+  mkdir -p "$push_dir"
+  git archive "$sha" | {
+    tar_rc=0
+    tar -x -C "$push_dir" || tar_rc=$?
+    cat >/dev/null || true
+    exit "$tar_rc"
+  }
+  if [ ! -f "$push_dir/scripts/verify_doc_truth.py" ]; then
+    echo "pre-push: documentation-truth harness (scripts/verify_doc_truth.py) was deleted in commit $sha" >&2
+    exit 1
+  fi
+  run_checks_for_root "$push_dir" "commit" "$is_hist" "$push_branch"
+done
