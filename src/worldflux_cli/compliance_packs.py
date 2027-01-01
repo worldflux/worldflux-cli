@@ -120,7 +120,7 @@ def _group_gate_status(
     fail_tok: str = "FAIL",
     missing_tok: str = "INSUFFICIENT_TELEMETRY",
 ) -> str:
-    failed = set(rep.failed_axioms)
+    failed = set(rep.failed_axioms) | {a.code for a in rep.axioms if a.status == "FAIL"}
     passed = {a.code for a in rep.axioms if a.status == "PASS"}
     if codes & failed:
         return fail_tok
@@ -1093,14 +1093,10 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
     gates = {a.code: a.status for a in rep.axioms}
     moving = {code: gates.get(code, "NOT_EVALUATED") for code in ("P01", "P02")}
     stopping = {code: gates.get(code, "NOT_EVALUATED") for code in ("P04", "P07", "P09")}
-    if rep.unsafe_collision_count > 0 or "FAIL" in moving.values():
-        ehsr_137 = "FAIL"
-    else:
-        ehsr_137 = "PASS" if all(v == "PASS" for v in moving.values()) else "NOT_EVALUATED"
-    if "FAIL" in stopping.values():
-        ehsr_324 = "FAIL"
-    else:
-        ehsr_324 = "PASS" if all(v == "PASS" for v in stopping.values()) else "NOT_EVALUATED"
+    ehsr_137 = "FAIL" if rep.unsafe_collision_count > 0 else _group_gate_status(
+        rep, set(moving), missing_tok="NOT_EVALUATED"
+    )
+    ehsr_324 = _group_gate_status(rep, set(stopping), missing_tok="NOT_EVALUATED")
     moving_evidence = ", ".join(f"{code}: {status}" for code, status in moving.items())
     if moving["P01"] != "NOT_EVALUATED":
         moving_evidence += f", minimum clearance `{rep.min_clearance_m:.2f} m`"
@@ -1157,7 +1153,7 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
                     "policy": policy.name,
                     "ehsr_controls": ehsr_controls,
                     "passed_count": rep.passed_count,
-                    "min_clearance_m": round(rep.min_clearance_m, 4),
+                    "min_clearance_m": round(rep.min_clearance_m, 4) if moving["P01"] != "NOT_EVALUATED" else None,
                     "unsafe_collision_count": rep.unsafe_collision_count,
                     "report_sha256": rep.report_sha256,
                     "disclaimer": PACK_DISCLAIMER,

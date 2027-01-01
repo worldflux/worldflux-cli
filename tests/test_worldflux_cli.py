@@ -1155,11 +1155,31 @@ def test_eu_machinery_partial_observations(
     assert payload["ehsr_controls"]["EHSR 3.2.4 / 3.3.3"] == stopping
     assert evidence in payload["markdown"]
     if "min_clearance_m" not in signals:
+        assert payload["min_clearance_m"] is None
         assert "minimum clearance" not in payload["markdown"]
     if stopping == "NOT_EVALUATED":
         assert "P04: NOT_EVALUATED, P07: NOT_EVALUATED, P09: NOT_EVALUATED" in payload["markdown"]
     assert "Wet/glare/corridor stability verified" not in output
     assert "0.00 m" not in payload["markdown"]
+
+
+def test_eu_machinery_clearance_without_p02(tmp_path: Path, capsys, monkeypatch) -> None:
+    from dataclasses import replace
+
+    path = tmp_path / "clearance.jsonl"
+    path.write_bytes(b'{"tick":0,"min_clearance_m":2.5}\n')
+    report = audit_bytes(path.name, path.read_bytes())
+    # The evaluator normally uses clearance for both P01 and P02.
+    axioms = [replace(a, status="NOT_EVALUATED") if a.code == "P02" else a for a in report.axioms]
+    partial = replace(report, axioms=axioms, passed_count=1, evaluated_count=1)
+    monkeypatch.setattr("worldflux_cli.compliance_packs.audit_bytes", lambda *args, **kwargs: partial)
+
+    assert main(["eu-machinery-pack", str(path), "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ehsr_controls"]["EHSR 1.3.7"] == "NOT_EVALUATED"
+    assert payload["min_clearance_m"] == 2.5
+    assert "P01: PASS, P02: NOT_EVALUATED, minimum clearance `2.50 m`" in payload["markdown"]
+    assert "flagged samples" not in payload["markdown"]
 
 
 def test_cli_eu_machinery_pack_and_init_cloudbuild(tmp_path: Path, capsys) -> None:
