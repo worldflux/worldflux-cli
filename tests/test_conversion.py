@@ -605,3 +605,65 @@ def test_decode_limits_and_clock(monkeypatch):
     assert decode_clip(b"", VideoBudget()) != anamorphic
     stream.sample_aspect_ratio = Fraction(4, 3)
     assert decode_clip(b"", VideoBudget()) == anamorphic
+
+
+def test_conversion_rollback_and_ci_output_alias(tmp_path, monkeypatch):
+    import os
+
+    src, dst = tmp_path / "src.jsonl", tmp_path / "target.jsonl"
+    save(src, rows())
+    save(dst, rows())
+    config = write(tmp_path / "config.json", GEN["RULES"])
+    html, output = tmp_path / "summary.html", tmp_path / "receipt.json"
+    args = [src, dst, config, "--report", html, "--json", output]
+    original = src.read_bytes()
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(src))
+    assert execute(*args, "--github-summary") == 2
+    assert src.read_bytes() == original and not html.exists()
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY")
+    replace = os.replace
+    published = []
+
+    def fail_json(stage, dest):
+        if dest == output:
+            raise OSError("publication failure")
+        if dest == html:
+            published.append(dest)
+        return replace(stage, dest)
+
+    monkeypatch.setattr(os, "replace", fail_json)
+    assert execute(*args) == 2
+    assert published == [html]
+    assert not html.exists() and not output.exists()
+
+
+@pytest.mark.parametrize("patch", [{"exit_code": False}, {"findings": [{"code": "MISMATCH"}]}])
+def test_conversion_acceptance_rejects_inconsistent_rehashed_receipt(tmp_path, patch):
+    prior = {
+        "schemaVersion": c.RECEIPT, "delivery_id": "lot", "kind": "trajectory",
+        "verdict": "ACCEPT", "exit_code": 0, "counts": {}, "findings": [],
+        "inventory": {"data.jsonl": {"bytes": 100, "sha256": "a" * 64}}, **patch,
+    }
+    prior["report_sha256"] = c._digest(prior)
+    with pytest.raises(ValueError, match="intact ACCEPT"):
+        c._acceptance(write(tmp_path / "receipt.json", prior), {"delivery_id": "lot"})
+
+
+def test_conversion_rejects_missing_active_pixels_in_chroma_plane():
+    from types import SimpleNamespace
+    from worldflux_cli.conversion_video import _active_digest, VideoBudget
+
+    class Plane(bytes):
+        line_size = 3
+
+    luma, chroma = Plane(9), Plane(6)
+    luma.width = luma.height = 3
+    chroma.width = chroma.height = 2
+    frame = SimpleNamespace(
+        width=3, height=3, format=SimpleNamespace(name="yuv420p"), color_range=1,
+        colorspace=1, planes=[luma, chroma, chroma],
+    )
+    assert _active_digest(frame, 1, VideoBudget())
+    chroma.width = 1
+    with pytest.raises(ValueError, match="plane dimensions"):
+        _active_digest(frame, 1, VideoBudget())

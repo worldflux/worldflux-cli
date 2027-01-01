@@ -38,6 +38,11 @@ def ordered_pairs(
     the original pair immediately before it would increase cardinality.
     Two binary searches therefore suffice per pair, even at high sample rates.
     """
+    if type(tolerance) is not int or tolerance < 0:
+        raise ValueError("Alignment tolerance must be a nonnegative integer.")
+    for samples in (whole, subsystem):
+        if any(type(clock) is not int or type(row) is not int for clock, row in samples):
+            raise ValueError("Alignment clocks and row indices must be integers.")
     left, right = sorted(whole), sorted(subsystem)
     i = j = 0
     earliest: list[tuple[int, int]] = []

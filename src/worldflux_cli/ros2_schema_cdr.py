@@ -156,6 +156,14 @@ def _resolve_msg_type(raw_type: str, current_pkg: str) -> str:
     return t
 
 
+def _parse_bound(digits: str) -> int:
+    """Use the existing negative-bound rejection for oversized decimal literals."""
+    significant = digits.lstrip("0") or "0"
+    if not significant.isascii() or len(significant) > len(str(max(MAX_SEQ_LEN, MAX_STR_LEN))):
+        return -1
+    return int(significant)
+
+
 def _parse_msg_section(lines: list[str], current_pkg: str) -> tuple[FieldSpec, ...] | None:
     fields: list[FieldSpec] = []
     seen_names: set[str] = set()
@@ -189,8 +197,10 @@ def _parse_msg_section(lines: list[str], current_pkg: str) -> tuple[FieldSpec, .
             type_tok = m_arr.group(1)
             is_bounded = bool(m_arr.group(2))
             num_txt = m_arr.group(3)
+            if is_bounded and not num_txt:
+                return None
             if num_txt:
-                num = int(num_txt)
+                num = _parse_bound(num_txt)
                 if num < 0 or num > MAX_SEQ_LEN:
                     return None
                 if is_bounded:
@@ -203,7 +213,7 @@ def _parse_msg_section(lines: list[str], current_pkg: str) -> tuple[FieldSpec, .
         if type_tok == "string" or m_bstr:
             str_max: int | None = None
             if m_bstr:
-                str_max = int(m_bstr.group(1))
+                str_max = _parse_bound(m_bstr.group(1))
                 if str_max < 0 or str_max > MAX_STR_LEN:
                     return None
             fields.append(
@@ -367,7 +377,7 @@ def _resolve_idl_type(
     m_seq = _IDL_SEQ_RE.match(t)
     if m_seq:
         elem = m_seq.group(1).strip()
-        bound = int(m_seq.group(2)) if m_seq.group(2) else None
+        bound = _parse_bound(m_seq.group(2)) if m_seq.group(2) else None
         if bound is not None and (bound < 0 or bound > MAX_SEQ_LEN):
             return None
         resolved = _resolve_idl_type(elem, modules, typedefs, types)
@@ -379,7 +389,7 @@ def _resolve_idl_type(
         return elem_t, True, None, bound, is_str, str_max
     m_str = _IDL_STR_RE.match(t)
     if m_str:
-        smax = int(m_str.group(1)) if m_str.group(1) else None
+        smax = _parse_bound(m_str.group(1)) if m_str.group(1) else None
         if smax is not None and (smax < 0 or smax > MAX_STR_LEN):
             return None
         return "string", False, None, None, True, smax
@@ -413,6 +423,7 @@ def parse_ros2idl_schema(schema_name: str, schema_bytes: bytes) -> ParsedSchema 
 
     types: dict[str, tuple[FieldSpec, ...]] = {}
     typedefs: dict[str, FieldSpec] = {}
+    typedef_names: set[str] = set()
     modules: list[str] = []
     # Track brace scopes: ("module", name) or ("struct", name, fields_list)
     scopes: list[tuple[str, Any]] = []
@@ -447,7 +458,7 @@ def parse_ros2idl_schema(schema_name: str, schema_bytes: bytes) -> ParsedSchema 
             else:
                 st_name, st_fields = data
                 full = "/".join(modules + [st_name]) if modules else st_name
-                if full in typedefs or full.lower() in {k.lower() for k in typedefs}:
+                if full.lower() in typedef_names:
                     return None
                 if not _register_type_aliases(types, full, tuple(st_fields)):
                     return None
@@ -471,7 +482,7 @@ def parse_ros2idl_schema(schema_name: str, schema_bytes: bytes) -> ParsedSchema 
                 alias_name = n_expr
                 if m_fa:
                     alias_name = m_fa.group(1)
-                    fixed = int(m_fa.group(2))
+                    fixed = _parse_bound(m_fa.group(2))
                     if fixed <= 0 or fixed > MAX_SEQ_LEN:
                         return None
                 res_t = _resolve_idl_type(t_expr, modules, typedefs, types)
@@ -491,13 +502,13 @@ def parse_ros2idl_schema(schema_name: str, schema_bytes: bytes) -> ParsedSchema 
                     str_max_len=td_str_max,
                 )
                 if (
-                    full_alias in typedefs
-                    or full_alias.lower() in {k.lower() for k in typedefs}
+                    full_alias.lower() in typedef_names
                     or full_alias in types
                     or full_alias.lower() in types
                 ):
                     return None
                 typedefs[full_alias] = td_spec
+                typedef_names.add(full_alias.lower())
                 continue
             if scopes and scopes[-1][0] == "struct":
                 split = _split_top_level_idl_type_and_name(stmt)
@@ -510,7 +521,7 @@ def parse_ros2idl_schema(schema_name: str, schema_bytes: bytes) -> ParsedSchema 
                 is_array = False
                 if m_fa:
                     fname = m_fa.group(1)
-                    fixed_len = int(m_fa.group(2))
+                    fixed_len = _parse_bound(m_fa.group(2))
                     is_array = True
                     if fixed_len <= 0 or fixed_len > MAX_SEQ_LEN:
                         return None

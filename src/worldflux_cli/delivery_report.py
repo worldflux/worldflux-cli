@@ -16,11 +16,24 @@ _ACTIONS = {
 }
 
 
+def _inspection_scope(r: dict[str, Any]) -> list[str]:
+    lines = [f"{r['passed_files']} of {r['telemetry_files']} eligible files passed individual checks"]
+    inventory_only_count = sum(
+        check["status"] == "INVENTORY_ONLY" for check in r.get("file_checks", {}).values()
+    )
+    if inventory_only_count:
+        lines.append(
+            f"Not content-inspected (INVENTORY_ONLY): {inventory_only_count} files "
+            "(bytes hashed only; content not verified)"
+        )
+    return lines
+
+
 def _metrics(r: dict[str, Any]) -> list[str]:
     """Aggregate only. No filenames, supplier labels or untrusted free text in CI."""
     lines = [
         f"{r['received_files']} files received / {r['expected_files']} expected · {r['received_bytes']:,} bytes",
-        f"{r['passed_files']} of {r['telemetry_files']} eligible files passed individual checks",
+        *_inspection_scope(r),
         "Findings: "
         + ", ".join(f"{k} {r['counts'].get(k, 0)}" for k in ("REJECT", "INCOMPLETE", "REVIEW")),
     ]
@@ -161,6 +174,13 @@ def delivery_html(r: dict[str, Any]) -> str:
         for key in ("manifest", "requirements", "report")
     )
     metrics = "".join(f"<li>{escape(line)}</li>" for line in _metrics(r))
+    inspection = _inspection_scope(r)
+    notice = ""
+    if len(inspection) > 1:
+        notice = (
+            '<p style="background:#fff4d6;color:#603e00;padding:12px">'
+            f"{escape(inspection[0])}<br><strong>{escape(inspection[1])}</strong></p>"
+        )
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">{REPORT_META}
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Delivery {escape(r["delivery_id"])} · {status}</title>
@@ -177,7 +197,7 @@ table{{table-layout:fixed;border-collapse:collapse;width:100%;background:white}}
 td:last-child{{font:13px/1.65 monospace;overflow-wrap:anywhere}} details{{margin:24px 0}}summary{{cursor:pointer;font-weight:600}}dd{{margin:0 0 1em;font:14px/1.5 monospace;overflow-wrap:anywhere}}
 </style></head><body><main>
 <header><small>WORLDFLUX · DELIVERY INSPECTION / {escape(r["tool_version"])}</small>
-<h1>{status}</h1><b>{escape(r["delivery_id"])} · {escape(r["kind"])}</b>
+<h1>{status}</h1>{notice}<b>{escape(r["delivery_id"])} · {escape(r["kind"])}</b>
 <p>{escape(_ACTIONS[status])}</p></header>
 <h2>Coverage</h2><ul>{metrics}</ul><p>{escape(r["scope"])}</p>
 <p>Buyer requirements · {escape(criteria)}</p>

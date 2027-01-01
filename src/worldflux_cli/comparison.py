@@ -199,6 +199,10 @@ def summarize_clock(timeline: list[Any], context: RecordingContext) -> Clock:
         rate = (len(samples) - 1) / span if span else 0.0
         start_out = first / divisor
         end_out = last / divisor
+    if not math.isfinite(rate):
+        # Finite, increasing subnormal timestamps can still overflow the reciprocal.
+        context.problems.add("invalid_timestamp")
+        rate = 0.0
     return Clock(
         source,
         len(samples),

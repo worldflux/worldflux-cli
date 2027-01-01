@@ -7,7 +7,8 @@ optional ``ffprobe`` / ``ffmpeg`` executables with strict offline protocol white
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
@@ -21,6 +22,7 @@ import time
 from typing import Any
 
 from .lerobot_layout import check_episode_layout
+from .mcap_parser import read_bounded_input_bytes
 
 
 _VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".webm", ".mov"}
@@ -42,7 +44,10 @@ _GRIPPER_NAME_RE = re.compile(r"(?:gripper|finger|grasp|jaw|clamp)", re.IGNORECA
 
 
 def _is_finite_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    try:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _opt_num(*vals: Any) -> float | None:
@@ -125,10 +130,9 @@ def _load_json_dict(path: Path | None) -> dict[str, Any] | None:
     if path is None:
         return None
     try:
-        if path.stat().st_size > _MAX_JSON_META_BYTES:
-            return None
-        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, json.JSONDecodeError):
+        raw = read_bounded_input_bytes(path, max_bytes=_MAX_JSON_META_BYTES, nofollow=True)
+        loaded = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return None
     return loaded if isinstance(loaded, dict) else None
 
@@ -183,6 +187,8 @@ def parse_episode_spec(
             if val < 0:
                 raise ValueError(f"Negative episode index not allowed: {val}")
             out.add(val)
+            if len(out) > max_expanded:
+                raise ValueError(f"Episode list exceeds maximum expansion limit ({max_expanded}).")
     return out
 
 
@@ -324,9 +330,8 @@ def _load_aggregated_episodes_stats(path: Path | None) -> dict[str, dict[str, An
     if path is None:
         return None
     try:
-        if path.stat().st_size > _MAX_JSON_META_BYTES:
-            return None
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        raw = read_bounded_input_bytes(path, max_bytes=_MAX_JSON_META_BYTES, nofollow=True)
+        lines = raw.decode("utf-8-sig").splitlines()
     except (OSError, ValueError):
         return None
 
@@ -337,8 +342,8 @@ def _load_aggregated_episodes_stats(path: Path | None) -> dict[str, dict[str, An
             continue
         try:
             obj = json.loads(trimmed)
-        except json.JSONDecodeError:
-            continue
+        except (ValueError, RecursionError):
+            return None
         if not isinstance(obj, dict):
             continue
         stats_obj = obj.get("stats")
@@ -518,13 +523,16 @@ def _named_joint_signals(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare paired position channels only where metadata identifies the same joint."""
     frozen, offsets = [], []
+    action_counts = Counter(action_names)
+    state_counts = Counter(state_names)
+    state_indices = {name: i for i, name in enumerate(state_names)}
     for d in dimensions:
         if d >= len(action_names) or not action_names[d]:
             continue
         joint = action_names[d]
-        if state_names.count(joint) != 1 or action_names.count(joint) != 1:
+        if state_counts[joint] != 1 or action_counts[joint] != 1:
             continue
-        sd = state_names.index(joint)
+        sd = state_indices[joint]
         commands: list[float] = []
         measurements: list[float] = []
         for rows in episodes:
@@ -667,7 +675,7 @@ def _parse_r_frame_rate(raw: Any) -> float | None:
         a, b = s.split("/", 1)
         try:
             num, den = float(a), float(b)
-            if den > 0 and math.isfinite(num / den):
+            if den > 0 and 0 < num / den < math.inf:
                 return num / den
         except ValueError:
             return None
@@ -684,22 +692,28 @@ def _run_subprocess_bounded(
     *,
     timeout_s: float,
 ) -> tuple[int, str, str]:
-    """Run offline media subprocess with stdin isolated, UTF-8 safe decoding, and bounded stderr."""
-    proc = subprocess.Popen(
+    """Drain both pipes concurrently, bounding memory before decoding either stream."""
+    with subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    )
-    try:
-        out_b, err_b = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise
-    out_s = (out_b or b"")[:_MAX_STDERR_BYTES].decode("utf-8", errors="replace")
-    err_s = (err_b or b"")[:_MAX_STDERR_BYTES].decode("utf-8", errors="replace")
-    return proc.returncode, out_s, err_s
+    ) as proc, ThreadPoolExecutor(max_workers=2) as readers:
+        def read_pipe(pipe):
+            data = pipe.read(_MAX_STDERR_BYTES + 1)
+            if len(data) > _MAX_STDERR_BYTES:
+                proc.kill()
+                raise OSError("Media probe exceeded the output limit.")
+            return data.decode("utf-8", errors="replace")
+
+        try:
+            stdout = readers.submit(read_pipe, proc.stdout)
+            stderr = readers.submit(read_pipe, proc.stderr)
+            proc.wait(timeout=timeout_s)
+            return proc.returncode, stdout.result(), stderr.result()
+        except BaseException:
+            proc.kill()
+            raise
 
 
 class _RunningStats:
@@ -880,7 +894,7 @@ def audit_lerobot_dataset_checks(
     layout = check_episode_layout(
         dataset_dir, info_json, frames, source_coverage, follow_symlinks=follow_symlinks
     )
-    for path, parsed in ((info_path, info_json), (stats_path, stats_json)):
+    for path, parsed in ((info_path, info_json), (stats_path or ep_stats_path, stats_json)):
         if path is not None and parsed is None:
             layout.status = "INCOMPLETE"
             layout.issue("metadata_unreadable", file=path.name)

@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Any
+
+
+def _positive_finite(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite number")
+    return number
+
 
 def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     """Build argument parser for `wflux` / `worldflux` / `worldflux-cli`."""
@@ -218,7 +227,7 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_watch.add_argument("directory", type=Path, help="Fleet log spool directory to monitor")
     p_watch.add_argument("--profile", choices=tuple(cli_mod.POLICY_PROFILES.keys()), default=None)
     p_watch.add_argument("--policy", type=Path, default=None, help="Optional custom policy .toml file")
-    p_watch.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2.0)")
+    p_watch.add_argument("--interval", type=_positive_finite, default=2.0, help="Polling interval in seconds (default: 2.0)")
     p_watch.add_argument("--once", action="store_true", help="Run a single non-blocking watch sweep and exit")
     p_watch.add_argument("--format", choices=("json", "text"), default="json")
     p_watch.add_argument("--fail-on", choices=("none", "any-failure"), default="none")
@@ -396,7 +405,7 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_sign.add_argument("--out", type=Path, default=None, help="Signature envelope output path (.sig.json)")
     p_sign.add_argument("--tsa-url", type=str, default=None, help="Optional RFC 3161 TSA URL (posts ONLY the 32-byte SHA-256 hash; zero log egress)")
     p_sign.add_argument("--tsa-token", type=Path, default=None, help="Optional pre-acquired RFC 3161 .tsr response file for air-gapped attachment")
-    p_sign.add_argument("--tsa-timeout", type=float, default=10.0, help="Timeout in seconds for --tsa-url request (default: 10.0)")
+    p_sign.add_argument("--tsa-timeout", type=_positive_finite, default=10.0, help="Timeout in seconds for --tsa-url request (default: 10.0)")
     p_sign.add_argument("--format", choices=("json", "text"), default="json")
     p_sign.set_defaults(func=cli_mod._cmd_sign)
 
@@ -1743,8 +1752,8 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_mg.add_argument("candidate", type=Path, help="PR candidate rollout (.mcap / .jsonl / .json)")
     p_mg.add_argument("--profile", choices=tuple(cli_mod.POLICY_PROFILES.keys()), default=None)
     p_mg.add_argument("--policy", type=Path, default=None)
-    p_mg.add_argument("--mass-kg", type=float, default=85.0, help="Baseline robot mass in kg for kinetic energy check")
-    p_mg.add_argument("--candidate-mass-kg", type=float, default=None, help="Optional candidate robot mass in kg if payload/chassis changed")
+    p_mg.add_argument("--mass-kg", type=_positive_finite, default=85.0, help="Baseline robot mass in kg for kinetic energy check")
+    p_mg.add_argument("--candidate-mass-kg", type=_positive_finite, default=None, help="Optional candidate robot mass in kg if payload/chassis changed")
     p_mg.add_argument(
         "--self-evolving-ml",
         action="store_true",
@@ -1785,8 +1794,8 @@ def build_parser_from_cli(cli_mod: Any) -> argparse.ArgumentParser:
     p_cd.add_argument("--out-dir", type=Path, default=Path("worldflux_48h_deliverable"))
     p_cd.add_argument("--profile", choices=tuple(cli_mod.POLICY_PROFILES.keys()), default=None)
     p_cd.add_argument("--policy", type=Path, default=None)
-    p_cd.add_argument("--mass-kg", type=float, default=85.0)
-    p_cd.add_argument("--candidate-mass-kg", type=float, default=None, help="Optional candidate mass (kg) if robot mass changed")
+    p_cd.add_argument("--mass-kg", type=_positive_finite, default=85.0)
+    p_cd.add_argument("--candidate-mass-kg", type=_positive_finite, default=None, help="Optional candidate mass (kg) if robot mass changed")
     p_cd.add_argument("--self-evolving-ml", action="store_true")
     p_cd.add_argument("--unforeseen", action="store_true", help="Mark delta as unforeseen in original risk assessment")
     p_cd.add_argument("--baseline-onnx", type=Path, default=None, help="Optional baseline .onnx checkpoint for drift/weight hashing")

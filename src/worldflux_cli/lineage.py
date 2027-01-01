@@ -164,10 +164,12 @@ def _accept(doc: Record) -> tuple[_Node, Record]:
         for k in ("state_dim", "action_dim"):
             _count(criteria[k], 2**63 - 1)
     else:
+        minimum = _count(criteria["min_recordings"], MAX_FILES)
+        _require(_count(summary["min_recordings"], MAX_FILES) == minimum)
         _require(
             _count(summary["recordings"], MAX_FILES)
             == passed
-            >= _count(criteria["min_recordings"], MAX_FILES)
+            >= minimum
         )
         _count(summary["unverified"], 0, 0)
     details = {k: doc[k] for k in ("manifest_sha256", "requirements_sha256")}

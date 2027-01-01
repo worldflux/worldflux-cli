@@ -2573,8 +2573,8 @@ def assess_comparability(
     return ComparabilityResult(
         status=status, reasons=blockers + cautions, blockers=blockers, cautions=cautions,
         topic_overlap_pct=round(overlap * 100, 2),
-        duration_ratio=round(span_ratio, 3) if span_ratio else None,
-        sample_rate_ratio=round(rate_ratio, 3) if rate_ratio else None,
+        duration_ratio=round(span_ratio, 3) if span_ratio and math.isfinite(span_ratio) else None,
+        sample_rate_ratio=round(rate_ratio, 3) if rate_ratio and math.isfinite(rate_ratio) else None,
         initial_clearance_delta_m=initial_clearance, initial_speed_delta_mps=initial_speed,
         coverage_grade=coverage_grade,
         ci_status="INCONCLUSIVE" if blockers else status, missing_or_mismatched=missing,
@@ -3259,14 +3259,20 @@ def _serialize_sanitized_mcap_bytes(frames: list[dict[str, Any]]) -> bytes:
     last_ts = 0
     for idx, frame in enumerate(frames):
         ts_ns_raw = frame.get("timestamp_ns")
-        if isinstance(ts_ns_raw, int) and not isinstance(ts_ns_raw, bool) and ts_ns_raw >= 0:
-            log_ns = int(ts_ns_raw)
+        if ts_ns_raw is not None:
+            if type(ts_ns_raw) is not int:
+                raise ValueError("Expected integer timestamp_ns for MCAP export.")
+            log_ns = ts_ns_raw
         else:
             ts_val = frame.get("timestamp")
-            if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and math.isfinite(float(ts_val)) and float(ts_val) >= 0.0:
-                log_ns = int(round(float(ts_val) * 1_000_000_000))
-            else:
+            if ts_val is None:
                 log_ns = idx
+            elif _is_finite_num(ts_val) and 0 <= ts_val <= 2**64 / 1_000_000_000:
+                log_ns = round(ts_val * 1_000_000_000)
+            else:
+                raise ValueError("Invalid timestamp for MCAP export.")
+        if not 0 <= log_ns < 2**64:
+            raise ValueError("MCAP timestamp exceeds the unsigned 64-bit nanosecond range.")
         first_ts = log_ns if first_ts is None else min(first_ts, log_ns)
         last_ts = max(last_ts, log_ns)
         body = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8")

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from array import array
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import math
+import os
 from pathlib import Path
+import stat
 import struct
 import sys
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
+
+from .mcap_parser import read_bounded_input_bytes
 
 ELEM_TYPE_NAMES: dict[int, str] = {
     0: "undefined",
@@ -390,6 +395,16 @@ class _ExternalTensor:
     entries: list[bytes]
 
 
+@dataclass(frozen=True)
+class _ExternalDirectory:
+    path: Path
+    identity: os.stat_result
+
+
+class _ReportConflict(ValueError):
+    """An output alias is a caller error, not a tensor diagnostic."""
+
+
 @dataclass
 class _TensorAudit:
     nonfinite: int = 0
@@ -579,27 +594,84 @@ def _external_fields(entries: list[bytes]) -> dict[str, str]:
     return result
 
 
-def _external_path(root: Path, location: str) -> Path:
-    # External locations are relative POSIX paths. Reject links before resolving
-    # them, and reject drive/UNC paths before any filesystem operation.
+def _external_parts(location: str) -> tuple[str, ...]:
+    # Check POSIX components before handing any part of the path to the OS.
     if not location or location.startswith("/") or any(x in location for x in (":", "\\", "\0")):
         raise ValueError("non-local location")
+    parts = tuple(p for p in location.split("/") if p not in ("", "."))
+    if not parts or ".." in parts or (os.name == "nt" and any(p.endswith((" ", ".")) for p in parts)):
+        raise ValueError("non-local location")
+    return parts
+
+
+def _external_path(root: Path, location: str) -> Path:
     path = root
-    for part in location.split("/"):
-        if part == "..":
-            raise ValueError("non-local location")
+    for part in _external_parts(location):
         path = path / part
-        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ValueError("link in external tensor path")
     if not path.resolve().is_relative_to(root) or not path.is_file():
         raise ValueError("missing tensor file")
     return path
 
 
-def _scan_external(audit: _TensorAudit, directory: Path, hasher: Any) -> bool:
-    root = directory.resolve()
+@contextmanager
+def _open_external(
+    anchor: _ExternalDirectory, location: str,
+) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    root, root_stat = anchor.path, anchor.identity
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = flags | getattr(os, "O_BINARY", 0)
+    expected = None
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd:
+        parts = _external_parts(location)
+        directory = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            if not os.path.samestat(root_stat, os.fstat(directory)):
+                raise ValueError("external tensor directory changed")
+            for part in parts[:-1]:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(parts[-1], file_flags, dir_fd=directory)
+        finally:
+            os.close(directory)
+    else:
+        # Without openat, reject links/reparse points on both sides of open
+        # and verify the opened file identity before consuming any bytes.
+        path = _external_path(root, location)
+        expected = path.lstat()
+        fd = os.open(path, file_flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("non-regular external tensor file")
+        if expected is not None and (
+            not os.path.samestat(expected, opened)
+            or not os.path.samestat(root_stat, root.lstat())
+            or not os.path.samestat(opened, _external_path(root, location).lstat())
+        ):
+            raise ValueError("external tensor changed while opening")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream, opened
+            after = os.fstat(fd)
+            if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            ):
+                raise ValueError("external tensor changed while reading")
+    finally:
+        os.close(fd)
+
+
+def _scan_external(
+    audit: _TensorAudit, directory: _ExternalDirectory, hasher: Any, report_path: Path | None,
+) -> bool:
+    destination = report_path.resolve() if report_path is not None else None
+    output = destination.stat() if destination is not None and destination.exists() else None
     valid = True
-    checksums: dict[Path, str] = {}
+    checksums: dict[tuple[int, ...], str] = {}
     checked = loaded = 0
     for ref in audit.external:
         location = ""
@@ -607,23 +679,29 @@ def _scan_external(audit: _TensorAudit, directory: Path, hasher: Any) -> bool:
         try:
             meta = _external_fields(ref.entries)
             location = meta.get("location", "")
+            # Also protect a declared but missing or malformed tensor. Its path
+            # must not become a report when there is no readable fd to compare.
+            if destination is not None and destination == directory.path.joinpath(*_external_parts(location)):
+                raise _ReportConflict("Report output would replace an external ONNX tensor file.")
             for key in ("offset", "length"):
                 if key in meta and not (meta[key].isascii() and meta[key].isdigit()):
                     raise ValueError("invalid range")
             offset = int(meta.get("offset", "0"))
             issue = "external_file_unavailable"
-            path = _external_path(root, location)
-            file_size = path.stat().st_size
-            issue = "external_range_mismatch"
-            length = int(meta["length"]) if "length" in meta else file_size - offset
-            if length != ref.size or offset + length > file_size:
-                raise ValueError("range does not match shape")
-            issue = "external_read_limit"
-            if loaded + length > _MAX_EXTERNAL_WEIGHT_BYTES:
-                raise ValueError("external tensor budget")
-            with path.open("rb") as stream:
+            with _open_external(directory, location) as (stream, opened):
+                if output is not None and os.path.samestat(output, opened):
+                    raise _ReportConflict("Report output would replace an external ONNX tensor file.")
+                file_size = opened.st_size
+                issue = "external_range_mismatch"
+                length = int(meta["length"]) if "length" in meta else file_size - offset
+                if length != ref.size or offset + length > file_size:
+                    raise ValueError("range does not match shape")
+                issue = "external_read_limit"
+                if loaded + length > _MAX_EXTERNAL_WEIGHT_BYTES:
+                    raise ValueError("external tensor budget")
                 if "checksum" in meta:
-                    if path not in checksums:
+                    identity = (opened.st_dev, opened.st_ino, file_size, opened.st_mtime_ns, opened.st_ctime_ns)
+                    if identity not in checksums:
                         if checked + file_size > _MAX_EXTERNAL_WEIGHT_BYTES:
                             raise ValueError("external checksum budget")
                         # ONNX defines this optional field as the SHA-1 of the
@@ -637,9 +715,9 @@ def _scan_external(audit: _TensorAudit, directory: Path, hasher: Any) -> bool:
                                 raise ValueError("short checksum read")
                             h.update(block)
                             remaining -= len(block)
-                        checksums[path] = h.hexdigest()
+                        checksums[identity] = h.hexdigest()
                     issue = "external_checksum_mismatch"
-                    if checksums[path] != meta["checksum"].lower():
+                    if checksums[identity] != meta["checksum"].lower():
                         raise ValueError("checksum mismatch")
                 issue = "external_file_unavailable"
                 stream.seek(offset)
@@ -656,6 +734,8 @@ def _scan_external(audit: _TensorAudit, directory: Path, hasher: Any) -> bool:
                     length -= n
                 if nonfinite:
                     audit.report(ref.location, "nonfinite", nonfinite)
+        except _ReportConflict:
+            raise
         except (OSError, ValueError, OverflowError, RuntimeError):
             valid = False
             audit.report(ref.location, issue)
@@ -1573,7 +1653,7 @@ def _inspect_onnx_impl(
     file_name: str,
     raw_bytes: bytes,
     *,
-    external_dir: Path | None = None,
+    external_dir: _ExternalDirectory | None = None,
     report_path: Path | None = None,
 ) -> OnnxInspectReport:
     if len(raw_bytes) < 8:
@@ -1809,16 +1889,7 @@ def _inspect_onnx_impl(
     verified = None
     if audit.external:
         if external_dir is not None:
-            if report_path is not None and report_path.exists():
-                for ref in audit.external:
-                    try:
-                        location = _external_fields(ref.entries).get("location", "")
-                        source = _external_path(external_dir.resolve(), location)
-                    except (OSError, ValueError, RuntimeError):
-                        continue
-                    if report_path.samefile(source):
-                        raise ValueError("Report output would replace an external ONNX tensor file.")
-            verified = _scan_external(audit, external_dir, weight_hasher)
+            verified = _scan_external(audit, external_dir, weight_hasher, report_path)
         else:
             for ref in audit.external:
                 audit.report(ref.location, "external_unverified")
@@ -1880,6 +1951,11 @@ def inspect_onnx_file(path: Path, *, report_path: Path | None = None) -> OnnxIns
         raise FileNotFoundError(f"ONNX file not found: {resolved}")
     if report_path is not None and report_path.exists() and report_path.samefile(resolved):
         raise ValueError("Report output would replace the ONNX model.")
+    # Bind the external directory before parsing the model. A directory
+    # replaced while the protobuf is being decoded must not redirect reads.
+    root = resolved.parent.resolve()
+    directory = _ExternalDirectory(root, root.stat())
     return _inspect_onnx_impl(
-        resolved.name, resolved.read_bytes(), external_dir=resolved.parent, report_path=report_path
+        resolved.name, read_bounded_input_bytes(root / resolved.name), external_dir=directory,
+        report_path=report_path
     )

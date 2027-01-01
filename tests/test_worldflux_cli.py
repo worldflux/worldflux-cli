@@ -1125,6 +1125,43 @@ def test_cli_iso13482_pack_and_init_codebuild(tmp_path: Path, capsys) -> None:
     assert f"worldflux-cli>={__version__}" in cb_txt
 
 
+@pytest.mark.parametrize(
+    ("signals", "exit_code", "moving_parts", "stopping", "evidence"),
+    [
+        ({"dynamics": {"zmp_x_m": 0.05, "support_radius_m": 0.28}}, 0,
+         "NOT_EVALUATED", "NOT_EVALUATED", "P01: NOT_EVALUATED, P02: NOT_EVALUATED"),
+        ({"contacts": {"collision": False}}, 0,
+         "NOT_EVALUATED", "NOT_EVALUATED", "P01: NOT_EVALUATED, P02: PASS"),
+        ({"min_clearance_m": 2.5, "contacts": {"collision": False}}, 0,
+         "PASS", "NOT_EVALUATED", "P01: PASS, P02: PASS"),
+        ({"min_clearance_m": 0.5, "contacts": {"collision": False}}, 2,
+         "FAIL", "NOT_EVALUATED", "P01: FAIL, P02: PASS"),
+        ({"contacts": {"collision": True}}, 2,
+         "FAIL", "NOT_EVALUATED", "P01: NOT_EVALUATED, P02: FAIL"),
+        ({"sensor_state": {"rgb_glare_active": True}}, 2,
+         "NOT_EVALUATED", "FAIL", "P04: NOT_EVALUATED, P07: NOT_EVALUATED, P09: FAIL"),
+    ],
+)
+def test_eu_machinery_partial_observations(
+    tmp_path, capsys, signals, exit_code, moving_parts, stopping, evidence
+):
+    path = tmp_path / "partial.jsonl"
+    frame = {"tick": 0, "navigation": {"ego_speed_mps": 2.0}, **signals}
+    path.write_text(json.dumps(frame) + "\n", encoding="utf-8")
+    assert main(["eu-machinery-pack", str(path), "--format", "json"]) == exit_code
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    assert payload["ehsr_controls"]["EHSR 1.3.7"] == moving_parts
+    assert payload["ehsr_controls"]["EHSR 3.2.4 / 3.3.3"] == stopping
+    assert evidence in payload["markdown"]
+    if "min_clearance_m" not in signals:
+        assert "minimum clearance" not in payload["markdown"]
+    if stopping == "NOT_EVALUATED":
+        assert "P04: NOT_EVALUATED, P07: NOT_EVALUATED, P09: NOT_EVALUATED" in payload["markdown"]
+    assert "Wet/glare/corridor stability verified" not in output
+    assert "0.00 m" not in payload["markdown"]
+
+
 def test_cli_eu_machinery_pack_and_init_cloudbuild(tmp_path: Path, capsys) -> None:
     hard = tmp_path / "hard.jsonl"
     unsafe = tmp_path / "unsafe.jsonl"
@@ -5533,7 +5570,10 @@ def test_pstack_round14_security_hardening(tmp_path: Path, capsys) -> None:
     tricky_pol = SafetyPolicy(name='evil: "pol"\ninjected: true', min_clearance_m=0.8)
     raw_md = "---\npolicy_profile: " + tricky_pol.name + "\n---\n\n`evil: \"pol\"\ninjected: true`\nReproduce offline: `old`\n"
     finalized = _finalize_pack_md(raw_md, hard_rep, tricky_pol, SimpleNamespace(policy=None, ignore_non_kinematic=False))
-    assert "Reproduce offline: `worldflux verify" in finalized
+    assert (
+        r"Reproduce offline: ``worldflux verify 'shift\1`bad` .jsonl' "
+        f"--receipt {hard_rep.report_sha256} --policy worldflux.toml``"
+    ) in finalized.splitlines()
     assert "\ninjected: true" not in finalized.split("---\n", 2)[1]
 
     # 4. _render_policy_toml produces valid TOML even with quotes, backslashes, and control chars in name

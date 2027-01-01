@@ -69,7 +69,7 @@ def _overlap(a0: float, a1: float, b0: float, b1: float, pad: float = 0.25) -> b
 
 def _naive_threshold_verdict(base_rep: Any, cand_rep: Any) -> str:
     """Reference simple threshold script: min_clearance < 0.80 m or max_speed > 1.35 m/s or collision > baseline."""
-    if cand_rep.min_clearance_m > 0.0 and cand_rep.min_clearance_m < 0.80:
+    if "P01" not in cand_rep.not_evaluated_axioms and cand_rep.min_clearance_m < 0.80:
         return "REGRESSION_DETECTED"
     if cand_rep.max_speed_mps > 1.35:
         return "REGRESSION_DETECTED"

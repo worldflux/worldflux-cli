@@ -22,6 +22,7 @@ MAX_REPEATED = 65_536
 MAX_MSG_BYTES = 16_777_216
 MAX_STR_LEN = 65_536
 MAX_FIELD_OPS = 200_000
+_MAX_FIELD_NUMBER = (1 << 29) - 1
 
 # Protobuf FieldDescriptorProto.Type enum values
 _T_DOUBLE = 1
@@ -49,6 +50,7 @@ _LABEL_REPEATED = 3
 _VARINT_TYPES = frozenset({_T_INT64, _T_UINT64, _T_INT32, _T_BOOL, _T_UINT32, _T_ENUM, _T_SINT32, _T_SINT64})
 _FIXED32_TYPES = frozenset({_T_FLOAT, _T_FIXED32, _T_SFIXED32})
 _FIXED64_TYPES = frozenset({_T_DOUBLE, _T_FIXED64, _T_SFIXED64})
+_PACKABLE_TYPES = _VARINT_TYPES | _FIXED32_TYPES | _FIXED64_TYPES
 
 
 @dataclass(frozen=True)
@@ -93,8 +95,8 @@ def _iter_wire(buf: memoryview, start: int = 0, end: int | None = None):
         tag, off = tag_res
         field_num = tag >> 3
         wire_type = tag & 0x07
-        if field_num == 0:
-            raise ValueError("Invalid protobuf field number 0.")
+        if not 1 <= field_num <= _MAX_FIELD_NUMBER:
+            raise ValueError(f"Invalid protobuf field number {field_num}.")
         if wire_type == 0:
             v_res = _read_varint(buf, off, limit)
             if v_res is None:
@@ -219,7 +221,7 @@ def _parse_field_proto(mv: memoryview) -> ProtoField | None:
                 oneof_index = int(idx)
     except ValueError:
         return None
-    if not name or number <= 0 or ftype < 1 or ftype > 18 or ftype == _T_GROUP:
+    if not name or not 1 <= number <= _MAX_FIELD_NUMBER or not 1 <= ftype <= 18 or ftype == _T_GROUP:
         return None
     if label not in (1, _LABEL_REQUIRED, _LABEL_REPEATED):
         return None
@@ -363,6 +365,12 @@ def _decode_proto_node(
                 continue
             node.seen.add(fnum)
             ft = pf.field_type
+            # Packed primitives charge by element below. Every other repeated
+            # value consumes one slot, including omitted bytes and submessages.
+            if pf.repeated and not (wt == 2 and ft in _PACKABLE_TYPES):
+                st.repeated_count += 1
+                if st.repeated_count > MAX_REPEATED:
+                    return None
             decoded_vals: list[Any] = []
             if wt == 2 and ft in _VARINT_TYPES:
                 if not pf.repeated:
@@ -463,8 +471,6 @@ def _decode_proto_node(
             if pf.repeated:
                 existing = node.values.setdefault(pf.name, [])
                 existing.extend(decoded_vals)
-                if len(existing) > MAX_REPEATED:
-                    return None
             elif decoded_vals:
                 node.values[pf.name] = decoded_vals[-1]
     except ValueError:

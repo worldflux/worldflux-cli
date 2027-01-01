@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, suppress
 from html import escape
-import os
-from pathlib import Path
-import shutil
-import tempfile
 
-from .standalone import REPORT_META
+from .standalone import REPORT_META, publish_reports
 
 GUIDANCE = {
     "RECORDED": "Candidate only. Review the receipts independently and store the lineage digest in a trusted location.",
@@ -112,39 +107,4 @@ dt{{font-weight:bold}}dd{{font:14px/1.6 monospace;margin:3px 0 10px}}
 
 
 def write_reports(report, output, result, receipt, write):
-    """Stage both outputs, publishing JSON last. Roll back an HTML replacement on error."""
-    with ExitStack() as staging:
-        ready = []
-        for dest in (report, output):
-            if dest is None:
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            directory = staging.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
-            stage = Path(directory) / "artifact"
-            write(stage, receipt if dest == output else lineage_html(result), newline="\n")
-            ready.append((stage, dest))
-
-        if not ready:
-            return
-        first, dest = ready[0]
-        backup = None
-        if len(ready) == 2 and dest.exists():
-            # A private hard link keeps the old bytes without buffering an unbounded file.
-            backup = first.with_name("previous")
-            try:
-                os.link(dest, backup)
-            except OSError:
-                # Portable fallback for volumes without hard links.
-                shutil.copy2(dest, backup)
-        os.replace(first, dest)
-        if len(ready) == 2:
-            try:
-                os.replace(*ready[1])
-            except OSError:
-                # Preserve the publication error even if best-effort recovery fails.
-                with suppress(OSError):
-                    if backup is None:
-                        dest.unlink()
-                    else:
-                        os.replace(backup, dest)
-                raise
+    publish_reports(report, output, lineage_html(result) if report else None, receipt, write)

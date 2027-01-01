@@ -8,7 +8,7 @@ Pure stdlib, zero external dependencies, deterministic SHA-256 10-year receipts.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import hashlib
 import html
 import json
@@ -31,6 +31,7 @@ from .evaluator import (
 )
 from .mcap_parser import parse_container_bytes
 from .onnx_inspector import inspect_onnx_bytes, inspect_onnx_file
+from .report_io import _atomic_write_text
 from .reporter import render_html_report
 
 DEFAULT_DISCLAIMER = (
@@ -147,6 +148,8 @@ def compute_iso15066_biomechanics(
         + 0.05
     )
     transient_force_n = v_rel * math.sqrt(k_eff * reduced_mass)
+    if not math.isfinite(ssm_m) or not math.isfinite(transient_force_n):
+        raise ValueError("Biomechanics calculation exceeded the supported numeric range.")
     return {
         "ssm_min_separation_m": round(ssm_m, 4),
         "transient_contact_force_n": round(transient_force_n, 2),
@@ -243,8 +246,12 @@ def _round_hu(value: float, decimals: int) -> float:
 def _fmt_fixed(value: float, decimals: int) -> str:
     """Format finite float using deterministic half-away-from-zero decimal rounding."""
     q = Decimal(10) ** (-decimals)
-    num = float(value) if math.isfinite(float(value)) else 0.0
-    rounded = Decimal(str(num)).quantize(q, rounding=ROUND_HALF_UP)
+    if not math.isfinite(value):
+        raise ValueError("Modification gate measurements must be finite.")
+    num = Decimal(str(value))
+    with localcontext() as ctx:
+        ctx.prec = max(28, num.adjusted() + decimals + 2)
+        rounded = num.quantize(q, rounding=ROUND_HALF_UP)
     if rounded == 0:
         rounded = Decimal("0").quantize(q)
     return f"{rounded:.{decimals}f}"
@@ -437,7 +444,8 @@ def verify_mod_gate_receipt(payload: dict[str, Any]) -> dict[str, Any]:
             legal_gates=payload.get("legal_gates", []) or [],
             onnx_drift=payload.get("onnx_drift"),
         )
-    except (TypeError, ValueError):
+        computed = compute_canonical_mod_gate_sha256(canonical)
+    except (TypeError, ValueError, ArithmeticError):
         return {
             "valid_format": False,
             "verified": False,
@@ -446,7 +454,6 @@ def verify_mod_gate_receipt(payload: dict[str, Any]) -> dict[str, Any]:
             "verdict": str(payload.get("verdict", "")),
             "schema_id": schema_id,
         }
-    computed = compute_canonical_mod_gate_sha256(canonical)
     return {
         "valid_format": True,
         "verified": computed == expected,
@@ -767,6 +774,10 @@ def evaluate_substantial_modification(
     resolved_region = _region_aliases.get(str(body_region).strip(), str(body_region).strip())
     if resolved_region not in ISO15066_BODY_REGIONS:
         raise ValueError(f"Unsupported ISO/TS 15066 body_region: {body_region!r}")
+    if not _is_finite_num(robot_mass_kg) or robot_mass_kg <= 0:
+        raise ValueError("Robot mass must be positive and finite.")
+    if candidate_mass_kg is not None and (not _is_finite_num(candidate_mass_kg) or candidate_mass_kg <= 0):
+        raise ValueError("Candidate mass must be positive and finite.")
     base_rep = audit_bytes(
         baseline_name,
         baseline_bytes,
@@ -785,8 +796,11 @@ def evaluate_substantial_modification(
     speed_delta = _round_hu(cand_rep.max_speed_mps - base_rep.max_speed_mps, 4)
     base_mass = max(1.0, float(robot_mass_kg))
     cand_mass = max(1.0, float(candidate_mass_kg if candidate_mass_kg is not None else base_mass))
-    base_ke = _round_hu(0.5 * base_mass * (base_rep.max_speed_mps ** 2), 2)
-    cand_ke = _round_hu(0.5 * cand_mass * (cand_rep.max_speed_mps ** 2), 2)
+    try:
+        base_ke = _round_hu(0.5 * base_mass * (base_rep.max_speed_mps ** 2), 2)
+        cand_ke = _round_hu(0.5 * cand_mass * (cand_rep.max_speed_mps ** 2), 2)
+    except OverflowError as exc:
+        raise ValueError("Kinetic energy exceeds the supported numeric range.") from exc
     ke_delta_pct = _round_hu(((cand_ke - base_ke) / max(base_ke, 0.01)) * 100.0, 2)
     collision_delta = cand_rep.unsafe_collision_count - base_rep.unsafe_collision_count
     bio = compute_iso15066_biomechanics(
@@ -1228,6 +1242,18 @@ def render_mod_gate_html(report: SubstantialModReport) -> str:
 """
 
 
+_SUMMARY = "01_EXECUTIVE_SUMMARY.md"
+_AUDIT = "02_SAFETY_AUDIT_REPORT.html"
+_DOSSIER = "03_EU_2023_1230_MOD_GATE_DOSSIER.html"
+_GATE = "03_EU_2023_1230_MOD_GATE.json"
+_FIXES = "04_HARD_NEGATIVES_FIXES.jsonl"
+_MANIFEST = "05_DELIVERABLE_MANIFEST.json"
+
+
+def _deliverable_files(has_baseline: bool) -> tuple[str, ...]:
+    return (_SUMMARY, _AUDIT, _FIXES, _MANIFEST) + ((_DOSSIER, _GATE) if has_baseline else ())
+
+
 def build_client_deliverable_bundle(
     *,
     candidate_bytes: bytes,
@@ -1252,6 +1278,12 @@ def build_client_deliverable_bundle(
 ) -> dict[str, Any]:
     """Generate an executive 48-hour client safety deliverable pack offline (0 bytes uploaded)."""
     target_dir = Path(out_dir)
+    if target_dir.is_symlink():
+        raise ValueError("Refusing a linked deliverable directory.")
+    for name in _deliverable_files(baseline_bytes is not None):
+        output = target_dir / name
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError("Expected regular deliverable destinations.")
     target_dir.mkdir(parents=True, exist_ok=True)
 
     nominal = audit_bytes(
@@ -1338,7 +1370,7 @@ def build_client_deliverable_bundle(
     if mod_rep is not None:
         integrity_lines.append(f"- **10-Year EU 2023/1230 Screening Digest (SHA-256)**: `{mod_rep.evidence_sha256}`")
     policy_suffix = (
-        f" --policy {_safe_sh_arg(str(policy_path))}"
+        f" --policy {_safe_sh_arg(policy_path.name)}"
         if policy_path is not None
         else (f" --profile {_safe_sh_arg(policy.name)}" if policy.name != "iso15066" else "")
     )
@@ -1360,9 +1392,10 @@ def build_client_deliverable_bundle(
         ]
     )
 
+    company_label = html.escape(_md_cell(company), quote=False).replace("[", "&#91;").replace("]", "&#93;")
     exec_summary = "\n".join(
         [
-            f"# WorldFlux 48-Hour Safety Deliverable — {_md_cell(company)}",
+            f"# WorldFlux 48-Hour Safety Deliverable — {company_label}",
             "",
             f"> **Disclaimer:** {mod_disclaimer}",
             "",
@@ -1387,19 +1420,19 @@ def build_client_deliverable_bundle(
     )
 
     files_written: dict[str, str] = {
-        "01_EXECUTIVE_SUMMARY.md": exec_summary,
-        "02_SAFETY_AUDIT_REPORT.html": render_html_report(nominal),
-        "04_HARD_NEGATIVES_FIXES.jsonl": ("\n".join(hard_neg_lines) + "\n") if hard_neg_lines else "",
+        _SUMMARY: exec_summary,
+        _AUDIT: render_html_report(nominal),
+        _FIXES: ("\n".join(hard_neg_lines) + "\n") if hard_neg_lines else "",
     }
     if mod_rep is not None:
-        files_written["03_EU_2023_1230_MOD_GATE_DOSSIER.html"] = render_mod_gate_html(mod_rep)
-        files_written["03_EU_2023_1230_MOD_GATE.json"] = json.dumps(mod_rep.to_dict(), indent=2) + "\n"
+        files_written[_DOSSIER] = render_mod_gate_html(mod_rep)
+        files_written[_GATE] = json.dumps(mod_rep.to_dict(), indent=2) + "\n"
 
     artifacts: dict[str, dict[str, Any]] = {}
     for fname, content in sorted(files_written.items()):
         p = target_dir / fname
         encoded = content.encode("utf-8")
-        p.write_bytes(encoded)
+        _atomic_write_text(p, content, newline="\n")
         artifacts[fname] = {
             "bytes": len(encoded),
             "sha256": hashlib.sha256(encoded).hexdigest(),
@@ -1426,8 +1459,5 @@ def build_client_deliverable_bundle(
     manifest["bundle_sha256"] = hashlib.sha256(
         json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-    (target_dir / "05_DELIVERABLE_MANIFEST.json").write_text(
-        json.dumps(manifest, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    _atomic_write_text(target_dir / _MANIFEST, json.dumps(manifest, indent=2) + "\n", newline="\n")
     return manifest

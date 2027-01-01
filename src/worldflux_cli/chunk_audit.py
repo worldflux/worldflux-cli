@@ -288,7 +288,6 @@ def audit_action_chunks(
             )
             if latency is not None or dt is not None:
                 observations += 1
-                timed_pairs += int(adjacent)
             inference_overruns += int(slow)
             frame_gaps += int(gap)
             if gap or slow:
@@ -314,6 +313,7 @@ def audit_action_chunks(
                 stale = 0
                 continue
             transitions += 1
+            timed_pairs += int(latency is not None or dt is not None)
             if row["id"] is not None and prev["id"] is not None:
                 explicit_pairs += 1
                 boundary = row["id"] != prev["id"]

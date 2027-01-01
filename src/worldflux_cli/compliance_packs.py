@@ -13,6 +13,13 @@ from typing import Any
 from . import __version__
 from .evaluator import AuditReport, POLICY_PROFILES, SafetyPolicy, audit_bytes, load_policy_toml
 from .mcap_parser import read_bounded_input_bytes
+from .report_io import (
+    _atomic_write_text,
+    _build_verify_cmd,
+    _guard_report_destinations,
+    _markdown_command,
+    _safe_sh_quote,
+)
 
 PACK_DISCLAIMER = (
     "Automated telemetry pre-screening only (P01-P12). Does not constitute legal certification, "
@@ -25,16 +32,11 @@ def _md_safe(val: str) -> str:
 
 
 def _repro_offline_cmd(rep: AuditReport, policy: SafetyPolicy, args: argparse.Namespace) -> str:
-    clean_name = rep.file_name.replace("\r", " ").replace("\n", " ")
-    parts = ["worldflux", "verify", shlex.quote(clean_name), "--receipt", rep.report_sha256]
-    pol_path = getattr(args, "policy", None)
-    if pol_path is not None:
-        parts.extend(["--policy", shlex.quote(str(pol_path).replace("\r", " ").replace("\n", " "))])
-    elif policy.name != "iso15066":
-        parts.extend(["--profile", shlex.quote(policy.name)])
-    if getattr(args, "ignore_non_kinematic", False):
-        parts.append("--ignore-non-kinematic")
-    return " ".join(parts)
+    return _build_verify_cmd(
+        rep.file_name, rep.report_sha256, policy,
+        policy_path=getattr(args, "policy", None),
+        ignore_non_kinematic=getattr(args, "ignore_non_kinematic", False),
+    )
 
 
 def _yaml_scalar(val: str) -> str:
@@ -55,7 +57,7 @@ def _finalize_pack_md(
     repro_override: str | None = None,
 ) -> str:
     repro = repro_override if repro_override is not None else _repro_offline_cmd(rep, policy, args)
-    out = re.sub(r"(?m)^Reproduce offline: `[^`]*`$", lambda _m: f"Reproduce offline: `{repro}`", md)
+    out = md
     safe_name = _md_safe(rep.file_name)
     if safe_name != rep.file_name and rep.file_name:
         out = out.replace(f"`{rep.file_name}`", f"`{safe_name}`")
@@ -64,6 +66,13 @@ def _finalize_pack_md(
         out = out.replace(f"`{policy.name}`", f"`{safe_pol}`")
     if f"policy_profile: {policy.name}" in out:
         out = out.replace(f"policy_profile: {policy.name}", f"policy_profile: {_yaml_scalar(policy.name)}", 1)
+    # Replay is the final line in every template. Replace the entire template
+    # command, including any embedded newlines or backticks in the input name.
+    out = re.sub(
+        r"(?ms)^Reproduce offline: `.*`(?=\n?\Z)",
+        lambda _: "Reproduce offline: " + _markdown_command(repro),
+        out,
+    )
     if not out.startswith("---\n"):
         fm = "\n".join(
             [
@@ -80,15 +89,25 @@ def _finalize_pack_md(
     return out
 
 
-def _emit_text_or_md(args: argparse.Namespace, rep: AuditReport, md: str, *, verdict: str | None = None) -> None:
+def _write_pack(args: argparse.Namespace, text: str) -> None:
+    _guard_report_destinations(args)
+    _atomic_write_text(args.out, text)
+
+
+def _emit_pack_json(args: argparse.Namespace, text: str) -> None:
+    if getattr(args, "out", None):
+        _write_pack(args, text + "\n")
+    print(text)
+
+
+def _emit_text_or_md(
+    args: argparse.Namespace, rep: AuditReport, md: str, *, verdict: str, write: bool = True,
+) -> None:
+    if write and getattr(args, "out", None):
+        _write_pack(args, md)
     if getattr(args, "format", "markdown") == "text":
-        status = verdict if verdict is not None else (
-            "TELEMETRY_PRECHECK_PASS"
-            if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0)
-            else "TELEMETRY_PRECHECK_FAIL"
-        )
         print(
-            f"WorldFlux Conformity Pack | {status} | {_md_safe(rep.file_name)} "
+            f"WorldFlux Conformity Pack | {verdict} | {_md_safe(rep.file_name)} "
             f"({rep.passed_count}/{rep.evaluated_count}) | SHA-256: {rep.report_sha256[:16]}"
         )
     else:
@@ -169,9 +188,6 @@ def _cmd_eu_ai_act_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -192,12 +208,9 @@ def _cmd_eu_ai_act_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -247,9 +260,6 @@ def _cmd_ul4600_case(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -265,12 +275,9 @@ def _cmd_ul4600_case(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -320,9 +327,6 @@ def _cmd_iso10218_check(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -343,12 +347,9 @@ def _cmd_iso10218_check(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -399,9 +400,6 @@ def _cmd_nist_rmf_map(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -422,12 +420,9 @@ def _cmd_nist_rmf_map(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -477,9 +472,6 @@ def _cmd_soc2_evidence(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -500,12 +492,9 @@ def _cmd_soc2_evidence(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -555,9 +544,6 @@ def _cmd_iso27001_annex_a(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -578,12 +564,9 @@ def _cmd_iso27001_annex_a(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -633,9 +616,6 @@ def _cmd_fda_pccp_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
                 {
@@ -656,12 +636,9 @@ def _cmd_fda_pccp_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if (rep.passed and rep.evaluated_count >= 1 and rep.unsafe_collision_count == 0) else 2
 
 
@@ -710,9 +687,6 @@ def _cmd_sotif_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 7": c7,
         "Clause 10": c10,
@@ -735,12 +709,9 @@ def _cmd_sotif_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -789,9 +760,6 @@ def _cmd_iec61508_sil(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 7.4": c74,
         "Clause 7.5": c75,
@@ -815,12 +783,9 @@ def _cmd_iec61508_sil(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=sil_rating)
     return 0 if approved else 2
 
 
@@ -884,16 +849,13 @@ def _cmd_fedramp_oscal(args: argparse.Namespace) -> int:
         "disclaimer": PACK_DISCLAIMER,
         "markdown": md,
     }
-    if getattr(args, "out", None):
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        if str(args.out).lower().endswith(".json") or args.format == "json":
-            args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        else:
-            args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
-        print(json.dumps(payload, indent=2))
+        _emit_pack_json(args, json.dumps(payload, indent=2))
+    elif getattr(args, "out", None) and args.out.suffix.lower() == ".json":
+        _write_pack(args, json.dumps(payload, indent=2) + "\n")
+        _emit_text_or_md(args, rep, md, verdict=verdict, write=False)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -942,9 +904,6 @@ def _cmd_do178c_dal(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     tables = {
         "Table A-3": ta3,
         "Table A-4": ta4,
@@ -968,12 +927,9 @@ def _cmd_do178c_dal(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=dal_verdict)
     return 0 if approved else 2
 
 
@@ -1022,9 +978,6 @@ def _cmd_iso26262_asil(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 6": c6,
         "Clause 9": c9,
@@ -1048,12 +1001,9 @@ def _cmd_iso26262_asil(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=asil_verdict)
     return 0 if approved else 2
 
 
@@ -1102,9 +1052,6 @@ def _cmd_iso13482_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.4": c44,
         "Clause 4.6": c46,
@@ -1127,12 +1074,9 @@ def _cmd_iso13482_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1146,8 +1090,23 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=bool(getattr(args, "ignore_non_kinematic", False)))
     ehsr_119 = "HUMAN_EVIDENCE_REQUIRED"
     ehsr_121 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
-    ehsr_137 = "PASS" if (rep.unsafe_collision_count == 0 and rep.passed) else "FAIL"
-    ehsr_324 = "PASS" if (rep.passed and rep.evaluated_count > 0) else "FAIL"
+    gates = {a.code: a.status for a in rep.axioms}
+    moving = {code: gates.get(code, "NOT_EVALUATED") for code in ("P01", "P02")}
+    stopping = {code: gates.get(code, "NOT_EVALUATED") for code in ("P04", "P07", "P09")}
+    if rep.unsafe_collision_count > 0 or "FAIL" in moving.values():
+        ehsr_137 = "FAIL"
+    else:
+        ehsr_137 = "PASS" if all(v == "PASS" for v in moving.values()) else "NOT_EVALUATED"
+    if "FAIL" in stopping.values():
+        ehsr_324 = "FAIL"
+    else:
+        ehsr_324 = "PASS" if all(v == "PASS" for v in stopping.values()) else "NOT_EVALUATED"
+    moving_evidence = ", ".join(f"{code}: {status}" for code, status in moving.items())
+    if moving["P01"] != "NOT_EVALUATED":
+        moving_evidence += f", minimum clearance `{rep.min_clearance_m:.2f} m`"
+    if moving["P02"] != "NOT_EVALUATED" or rep.unsafe_collision_count > 0:
+        moving_evidence += f", `{rep.unsafe_collision_count}` flagged samples"
+    stopping_evidence = ", ".join(f"{code}: {status}" for code, status in stopping.items())
     annex_iv = "HUMAN_EVIDENCE_REQUIRED"
     approved = (rep.passed and rep.evaluated_count > 0) and rep.unsafe_collision_count == 0
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
@@ -1172,8 +1131,8 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
             "| :--- | :--- | :--- |",
             f"| EHSR 1.1.9 (Protection Against Corruption & Traceability) | `{ehsr_119}` | Canonical SHA-256 `{rep.report_sha256[:16]}...`, zero-upload offline audit |",
             f"| EHSR 1.2.1 (Safety & Reliability of AI / Self-Evolving Control) | `{ehsr_121}` | `{rep.passed_count}/{rep.evaluated_count}` P01-P12 deterministic policy gates |",
-            f"| EHSR 1.3.7 (Risks Related to Moving Parts & Human Clearance) | `{ehsr_137}` | `{rep.unsafe_collision_count}` P02 samples, `{rep.min_clearance_m:.2f} m` clearance |",
-            f"| EHSR 3.2.4 / 3.3.3 (Autonomous Mobile Machinery Supervisory & Stopping Control) | `{ehsr_324}` | Wet/glare/corridor stability verified under `{policy.name}` |",
+            f"| EHSR 1.3.7 (Risks Related to Moving Parts & Human Clearance) | `{ehsr_137}` | {moving_evidence} |",
+            f"| EHSR 3.2.4 / 3.3.3 (Autonomous Mobile Machinery Supervisory & Stopping Control) | `{ehsr_324}` | {stopping_evidence} under `{policy.name}` |",
             f"| Annex IV (Technical Documentation Completeness & Conformity File) | `{annex_iv}` | Requires physical hardware BOM, schematics, and Notified Body/integrator sign-off |",
             "",
             f"> **Scope Notice:** {PACK_DISCLAIMER}",
@@ -1183,9 +1142,6 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     ehsr_controls = {
         "EHSR 1.1.9": ehsr_119,
         "EHSR 1.2.1": ehsr_121,
@@ -1209,12 +1165,9 @@ def _cmd_eu_machinery_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1263,9 +1216,6 @@ def _cmd_iec62443_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     controls = {
         "CR 1.2": cr_12,
         "CR 3.4": cr_34,
@@ -1288,12 +1238,9 @@ def _cmd_iec62443_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1342,9 +1289,6 @@ def _cmd_eu_cra_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     controls = {
         "Part I (1)": p1_1,
         "Part I (2)(e)": p1_2e,
@@ -1367,12 +1311,9 @@ def _cmd_eu_cra_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1421,9 +1362,6 @@ def _cmd_cmmc_l2_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     controls = {
         "AC.L2-3.1.22": ac_3122,
         "CM.L2-3.4.3": cm_343,
@@ -1446,12 +1384,9 @@ def _cmd_cmmc_l2_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1500,9 +1435,6 @@ def _cmd_iso42001_aims(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     controls = {
         "A.6.2.6": a_626,
         "A.7.4": a_74,
@@ -1525,12 +1457,9 @@ def _cmd_iso42001_aims(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1579,9 +1508,6 @@ def _cmd_ansi_r1508_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.3": c_53,
         "Clause 5.5": c_55,
@@ -1604,12 +1530,9 @@ def _cmd_ansi_r1508_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1658,9 +1581,6 @@ def _cmd_iso21434_csms(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 9": c_9,
         "Clause 10": c_10,
@@ -1683,12 +1603,9 @@ def _cmd_iso21434_csms(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1737,9 +1654,6 @@ def _cmd_un_r157_alks(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Annex 4 §3.4": c_4_34,
         "Annex 4 §4.2": c_4_42,
@@ -1762,12 +1676,9 @@ def _cmd_un_r157_alks(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1816,9 +1727,6 @@ def _cmd_iec62304_med(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.5": c_55,
         "Clause 5.6": c_56,
@@ -1841,12 +1749,9 @@ def _cmd_iec62304_med(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1895,9 +1800,6 @@ def _cmd_iso13849_pl(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.5": c_45,
         "Clause 6.2": c_62,
@@ -1920,12 +1822,9 @@ def _cmd_iso13849_pl(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -1974,9 +1873,6 @@ def _cmd_nis2_eu_pack(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Article 21(2)(a)": c_a,
         "Article 21(2)(d)": c_d,
@@ -1999,12 +1895,9 @@ def _cmd_nis2_eu_pack(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2053,9 +1946,6 @@ def _cmd_iec62061_sil(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.2": c_52,
         "Clause 6.7": c_67,
@@ -2078,12 +1968,9 @@ def _cmd_iec62061_sil(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2132,9 +2019,6 @@ def _cmd_ieee7001_transp(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     sections = {
         "Section 5.1": s_51,
         "Section 5.2": s_52,
@@ -2157,12 +2041,9 @@ def _cmd_ieee7001_transp(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2211,9 +2092,6 @@ def _cmd_iso13485_qms(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 7.3.6": c_736,
         "Clause 7.3.7": c_737,
@@ -2236,12 +2114,9 @@ def _cmd_iso13485_qms(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2290,9 +2165,6 @@ def _cmd_stanag4586_uxv(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     annexes = {
         "Annex B": b_loi,
         "Annex C": c_c2,
@@ -2315,12 +2187,9 @@ def _cmd_stanag4586_uxv(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2369,9 +2238,6 @@ def _cmd_iso22163_rail(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 8.3.5": c_835,
         "Table A.4": c_a4,
@@ -2394,12 +2260,9 @@ def _cmd_iso22163_rail(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2448,9 +2311,6 @@ def _cmd_semi_e187_fab(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     sections = {
         "Section 12": s_12,
         "Section 17": s_17,
@@ -2473,12 +2333,9 @@ def _cmd_semi_e187_fab(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2527,9 +2384,6 @@ def _cmd_imo_mass_maritime(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "COLREGs Rules 5-19": c_col,
         "MSC.1/Circ.1638": c_sea,
@@ -2552,12 +2406,9 @@ def _cmd_imo_mass_maritime(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2606,9 +2457,6 @@ def _cmd_iec61850_grid(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61850-90-4": c_904,
         "IEC 61850-7": c_7,
@@ -2631,12 +2479,9 @@ def _cmd_iec61850_grid(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2685,9 +2530,6 @@ def _cmd_iso17757_mining(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clauses 4.3 & 5.2": c_43,
         "Clause 5.4": c_52,
@@ -2710,12 +2552,9 @@ def _cmd_iso17757_mining(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2764,9 +2603,6 @@ def _cmd_iso18497_agri(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clauses 4.2 & 5.3": c_42,
         "Clause 6.1": c_61,
@@ -2789,12 +2625,9 @@ def _cmd_iso18497_agri(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2843,9 +2676,6 @@ def _cmd_iso12100_risk(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clauses 5.3 & 5.4": c_53,
         "Clause 6.2": c_62,
@@ -2868,12 +2698,9 @@ def _cmd_iso12100_risk(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -2922,9 +2749,6 @@ def _cmd_iso39001_yard(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 6.2": c_62,
         "Clause 8.1": c_81,
@@ -2947,12 +2771,9 @@ def _cmd_iso39001_yard(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3001,9 +2822,6 @@ def _cmd_atex_iecex_ex(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ATEX 2014/34/EU Annex II": c_atex,
         "IEC 60079-0": c_60079,
@@ -3026,12 +2844,9 @@ def _cmd_atex_iecex_ex(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3080,9 +2895,6 @@ def _cmd_iec61511_sis(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61511-1 §11": c_sis,
         "IEC 61511-1 §12 / SIL-3": c_sil3,
@@ -3105,12 +2917,9 @@ def _cmd_iec61511_sis(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3159,9 +2968,6 @@ def _cmd_iso13855_reach(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13855:2024 §5": c_5,
         "ISO 13855:2024 §6/§7": c_67,
@@ -3184,12 +2990,9 @@ def _cmd_iso13855_reach(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3238,9 +3041,6 @@ def _cmd_fda_21cfr11_gamp5(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "FDA 21 CFR §11.10(a)/(e)": c_11,
         "ISPE GAMP 5 2nd Ed.": c_g5,
@@ -3263,12 +3063,9 @@ def _cmd_fda_21cfr11_gamp5(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3317,9 +3114,6 @@ def _cmd_iec61496_espe(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61496-1/-3 Type 3/4 AOPDDR": c_13,
         "IEC 61496-2 Light Curtains": c_2,
@@ -3342,12 +3136,9 @@ def _cmd_iec61496_espe(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3396,9 +3187,6 @@ def _cmd_iec62046_presence(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC/TS 62046:2018 §5": c_62046,
         "ISO 13857:2019 §4": c_13857,
@@ -3421,12 +3209,9 @@ def _cmd_iec62046_presence(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3475,9 +3260,6 @@ def _cmd_iso10218_2_cell(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 10218-2:2025 §5.5": c_55,
         "ISO 10218-2:2025 §5.10": c_510,
@@ -3500,12 +3282,9 @@ def _cmd_iso10218_2_cell(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3554,9 +3333,6 @@ def _cmd_ul3100_amr(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ANSI/UL 3100 §17/§24": c_17,
         "ANSI/UL 3100 §31": c_31,
@@ -3579,12 +3355,9 @@ def _cmd_ul3100_amr(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3633,9 +3406,6 @@ def _cmd_iso22737_lsad(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 22737:2021 §6": c_6,
         "ISO 22737:2021 §7": c_7,
@@ -3658,12 +3428,9 @@ def _cmd_iso22737_lsad(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3714,9 +3481,6 @@ def _cmd_en_iso_13850_estop(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "EN ISO 13850:2015 §4.1": c_4,
         "EN ISO 13850:2015 §4.4": c_5,
@@ -3739,12 +3503,9 @@ def _cmd_en_iso_13850_estop(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3795,9 +3556,6 @@ def _cmd_iec60204_electrical(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 60204-1 §9.2/§10.7 STO": c_9,
         "IEC 60204-1 §9.4 Fault Isolation": c_10,
@@ -3820,12 +3578,9 @@ def _cmd_iec60204_electrical(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3876,9 +3631,6 @@ def _cmd_iso13857_guards(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13857:2019 §4.2": c_42,
         "ISO 13857:2019 §4.3": c_43,
@@ -3901,12 +3653,9 @@ def _cmd_iso13857_guards(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -3957,9 +3706,6 @@ def _cmd_iso14119_interlocks(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 14119 §5/§7 Interlock": c_5,
         "ISO 14119 §8 Fault Masking": c_7,
@@ -3982,12 +3728,9 @@ def _cmd_iso14119_interlocks(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4038,9 +3781,6 @@ def _cmd_iso13851_twohand(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13851:2019 §5/§6 Type III": c_5,
         "ISO 13851:2019 §7 Re-Initiation": c_6,
@@ -4063,12 +3803,9 @@ def _cmd_iso13851_twohand(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4119,9 +3856,6 @@ def _cmd_iec61800_5_2_sto(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61800-5-2 §4.2.2 STO/SS1": c_sto,
         "IEC 61800-5-2 §4.2.3 SLS": c_sls,
@@ -4144,12 +3878,9 @@ def _cmd_iec61800_5_2_sto(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4200,9 +3931,6 @@ def _cmd_iso11161_ims(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 11161 §7/§8 Zone Control": c_7,
         "ISO 11161 §9 Task Handover": c_8,
@@ -4225,12 +3953,9 @@ def _cmd_iso11161_ims(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4281,9 +4006,6 @@ def _cmd_iso13854_crush(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13854 Table 1 Finger/Hand (25/100 mm)": c_min,
         "ISO 13854 Table 1 Arm/Head/Body (120/300/500 mm)": c_body,
@@ -4306,12 +4028,9 @@ def _cmd_iso13854_crush(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4362,9 +4081,6 @@ def _cmd_iso13856_pspd(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13856-1 Safety Mats": c_sens,
         "ISO 13856-2/-3 Edges & Bumpers": c_act,
@@ -4387,12 +4103,9 @@ def _cmd_iso13856_pspd(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4443,9 +4156,6 @@ def _cmd_iso14118_startup(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 14118 §5 Energy Isolation": c_iso,
         "ISO 14118 §6 Restart Inhibition": c_cmd,
@@ -4468,12 +4178,9 @@ def _cmd_iso14118_startup(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4524,9 +4231,6 @@ def _cmd_iso13849_2_valid(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 13849-2 §4 Validation Matrix": c_val,
         "ISO 13849-2 §5 Fault Exclusion": c_flt,
@@ -4549,12 +4253,9 @@ def _cmd_iso13849_2_valid(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4605,9 +4306,6 @@ def _cmd_iec61508_2_hw(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61508-2 §7.4.4 HFT": c_hft,
         "IEC 61508-2 Annex C SFF": c_sff,
@@ -4630,12 +4328,9 @@ def _cmd_iec61508_2_hw(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4686,9 +4381,6 @@ def _cmd_iec61000_emc(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 61000-6-2 Immunity": c_imm,
         "IEC 61000-6-4 Sensor Fallback": c_sen,
@@ -4711,12 +4403,9 @@ def _cmd_iec61000_emc(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4767,9 +4456,6 @@ def _cmd_iec62619_bms(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 62619 §7.3 BMS Interlock": c_bms,
         "IEC 62619 §8 Thermal Containment": c_thm,
@@ -4792,12 +4478,9 @@ def _cmd_iec62619_bms(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4848,9 +4531,6 @@ def _cmd_iso22166_mod(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 22166-1 Module Contract": c_mod,
         "ISO 22166-201 Watchdog Separation": c_sep,
@@ -4873,12 +4553,9 @@ def _cmd_iso22166_mod(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -4929,9 +4606,6 @@ def _cmd_iso18646_perf(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO 18646-1/-2 Navigation Envelope": c_nav,
         "ISO 18646-3/-4 Traction & Stability": c_trk,
@@ -4954,12 +4628,9 @@ def _cmd_iso18646_perf(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5010,9 +4681,6 @@ def _cmd_iso23482_1_test(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO/TR 23482-1 §5 Dynamic Stability": c_stb,
         "ISO/TR 23482-1 §6 Contact Limits": c_cnt,
@@ -5035,12 +4703,9 @@ def _cmd_iso23482_1_test(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5091,9 +4756,6 @@ def _cmd_iec60601_med(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "IEC 60601-1 §13 Single-Fault Stop": c_me,
         "IEC 80601-2-77 §201 Kinematic Limit": c_sf,
@@ -5116,12 +4778,9 @@ def _cmd_iec60601_med(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5172,9 +4831,6 @@ def _cmd_iso15066_bio(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ISO/TS 15066 Annex A PFL": c_pfl,
         "ISO/TS 15066 §5.5.4 SSM": c_ssm,
@@ -5197,12 +4853,9 @@ def _cmd_iso15066_bio(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5253,9 +4906,6 @@ def _cmd_ansi_b56_5(args: argparse.Namespace) -> int:
         ]
     )
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ANSI B56.5 §4.11 E-Stop Detection": c_det,
         "ANSI B56.5 §4.9 Wet Braking": c_brk,
@@ -5278,12 +4928,9 @@ def _cmd_ansi_b56_5(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5350,9 +4997,6 @@ def _cmd_iso13849_cat4(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iso13849_cat4_markdown(rep, policy, verdict, c_red, c_dc, c_mttf, c_bar, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Dual-Channel Redundancy": c_red,
         "Diagnostic Coverage DC >= 99%": c_dc,
@@ -5376,12 +5020,9 @@ def _cmd_iso13849_cat4(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5448,9 +5089,6 @@ def _cmd_iso10218_2_2025(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iso10218_2_2025_markdown(rep, policy, verdict, c_cell, c_ssm, c_pii, c_int, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Cell Perimeter Commissioning": c_cell,
         "SSM Stopping-Distance Margin": c_ssm,
@@ -5474,12 +5112,9 @@ def _cmd_iso10218_2_2025(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5546,9 +5181,6 @@ def _cmd_iso22737_2025(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iso22737_2025_markdown(rep, policy, verdict, c_odd, c_brk, c_mrm, c_pii, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "ODD Crosswalk Clearance": c_odd,
         "Wet/Slope Braking Envelope": c_brk,
@@ -5572,12 +5204,9 @@ def _cmd_iso22737_2025(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5644,9 +5273,6 @@ def _cmd_iec62443_3_3(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iec62443_3_3_markdown(rep, policy, verdict, c_iac, c_si, c_dc, c_rdf, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "FR1/FR2 Identification & Use Control": c_iac,
         "FR3 System Integrity": c_si,
@@ -5670,12 +5296,9 @@ def _cmd_iec62443_3_3(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5742,9 +5365,6 @@ def _cmd_iso25119_agpl(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iso25119_agpl_markdown(rep, policy, verdict, c_emg, c_mud, c_dst, c_pii, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "AgPL-e Bystander Clearance": c_emg,
         "Mud/Slope Braking Margin": c_mud,
@@ -5768,12 +5388,9 @@ def _cmd_iso25119_agpl(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5840,9 +5457,6 @@ def _cmd_nist_ai_600_1(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_nist_ai_600_1_markdown(rep, policy, verdict, c_hal, c_act, c_prv, c_sup, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Hallucination OOD Action Gating": c_hal,
         "Unintended Motion Barriers": c_act,
@@ -5866,12 +5480,9 @@ def _cmd_nist_ai_600_1(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -5938,9 +5549,6 @@ def _cmd_ieee_7009(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_ieee_7009_markdown(rep, policy, verdict, c_fsm, c_rec, c_ovr, c_trn, c_ver)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.2 Fail-Safe Mechanics": c_fsm,
         "Clause 6.1 Safe-State Recovery": c_rec,
@@ -5964,12 +5572,9 @@ def _cmd_ieee_7009(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6036,9 +5641,6 @@ def _cmd_iso_23894(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iso_23894_markdown(rep, policy, verdict, c_ctx, c_ana, c_trt, c_mon, c_rec)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 6.3 AI Risk Context": c_ctx,
         "Clause 6.4 Quantitative Risk Analysis": c_ana,
@@ -6062,12 +5664,9 @@ def _cmd_iso_23894(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6134,9 +5733,6 @@ def _cmd_sae_j3018(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_sae_j3018_markdown(rep, policy, verdict, c_odd, c_fall, c_ddt, c_mon, c_log)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Section 5.2 ODD Hazard Envelope": c_odd,
         "Section 6.1 Dynamic Fallback": c_fall,
@@ -6160,12 +5756,9 @@ def _cmd_sae_j3018(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6232,9 +5825,6 @@ def _cmd_iec_62998_1(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_iec_62998_1_markdown(rep, policy, verdict, c_det, c_env, c_prv, c_flt, c_ver)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 6.2 3D Detection Capability": c_det,
         "Clause 7.3 Environmental Robustness": c_env,
@@ -6258,12 +5848,9 @@ def _cmd_iec_62998_1(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6330,9 +5917,6 @@ def _cmd_ul_1998(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_ul_1998_markdown(rep, policy, verdict, c_rsk, c_def, c_iso, c_tst, c_cfg)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 6.1 Software Risk Controls": c_rsk,
         "Clause 8.2 Fail-Safe Micro-State Defense": c_def,
@@ -6356,12 +5940,9 @@ def _cmd_ul_1998(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6419,9 +6000,6 @@ def _cmd_ansi_ria_r15_06(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_ansi_ria_r15_06_markdown(rep, policy, verdict, c_rsk, c_saf, c_ssm, c_est, c_sha)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.2 Task-Based Risk Assessment": c_rsk,
         "Clause 5.4 Safeguarded Space & Clearance": c_saf,
@@ -6445,12 +6023,9 @@ def _cmd_ansi_ria_r15_06(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6508,9 +6083,6 @@ def _cmd_csa_z434(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_csa_z434_markdown(rep, policy, verdict, c_rsk, c_col, c_ssm, c_est, c_doc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.3 Task-Based Hazard & Risk Assessment": c_rsk,
         "Clause 5.10 Collaborative Perimeter & Separation": c_col,
@@ -6534,12 +6106,9 @@ def _cmd_csa_z434(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6597,9 +6166,6 @@ def _cmd_jis_b_8445(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_jis_b_8445_markdown(rep, policy, verdict, c_rsk, c_prx, c_pfl, c_stp, c_trc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.1 Japanese Risk Assessment & Hazard Isolation": c_rsk,
         "Clause 6.2 Humanoid/AMR Speed & Proximity Control": c_prx,
@@ -6623,12 +6189,9 @@ def _cmd_jis_b_8445(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6686,9 +6249,6 @@ def _cmd_en_1175(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_en_1175_markdown(rep, policy, verdict, c_ele, c_brk, c_dis, c_flt, c_har)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.2 Electrical Control Architecture": c_ele,
         "Clause 4.5 Braking & Jerk Envelope Control": c_brk,
@@ -6712,12 +6272,9 @@ def _cmd_en_1175(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6775,9 +6332,6 @@ def _cmd_gb_11291_2(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_gb_11291_2_markdown(rep, policy, verdict, c_rsk, c_saf, c_ssm, c_est, c_ccc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.3 Mandatory Risk Assessment": c_rsk,
         "Clause 5.4 Safeguarded Space & Clearance": c_saf,
@@ -6801,12 +6355,9 @@ def _cmd_gb_11291_2(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6864,9 +6415,6 @@ def _cmd_ks_b_7305(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_ks_b_7305_markdown(rep, policy, verdict, c_rsk, c_ssm, c_bio, c_stp, c_kat)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.1 KOSHA Risk Assessment": c_rsk,
         "Clause 5.6 Collaborative Clearance Control": c_ssm,
@@ -6890,12 +6438,9 @@ def _cmd_ks_b_7305(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -6950,9 +6495,6 @@ def _cmd_as_nzs_4024_3301(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_as_nzs_4024_3301_markdown(rep, policy, verdict, c_ssm, c_pfl, c_sfg, c_aud)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.4 Speed & Separation Monitoring": c_ssm,
         "Clause 5.5 Power & Force Limiting": c_pfl,
@@ -6975,12 +6517,9 @@ def _cmd_as_nzs_4024_3301(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7035,9 +6574,6 @@ def _cmd_bs_8611_2023(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_bs_8611_2023_markdown(rep, policy, verdict, c_haz, c_trn, c_pii, c_acc)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 4.2 Physical Hazard Avoidance": c_haz,
         "Clause 4.4 Predictable Motion & Transparency": c_trn,
@@ -7060,12 +6596,9 @@ def _cmd_bs_8611_2023(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7120,9 +6653,6 @@ def _cmd_din_en_iso_10218_1(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_din_en_iso_10218_1_markdown(rep, policy, verdict, c_ssm, c_pfl, c_srp, c_btr)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.10.2 TUV/DGUV Workspace Clearance & SSM": c_ssm,
         "Clause 5.10.5 DGUV 209-074 PFL Pain Thresholds": c_pfl,
@@ -7145,12 +6675,9 @@ def _cmd_din_en_iso_10218_1(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7205,9 +6732,6 @@ def _cmd_nf_en_iso_10218_2(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_nf_en_iso_10218_2_markdown(rep, policy, verdict, c_saf, c_col, c_com, c_afn)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.5.2 INRS ED 6319 Safeguarded Space": c_saf,
         "Clause 5.11 Collaborative Force & Jerk Envelopes": c_col,
@@ -7230,12 +6754,9 @@ def _cmd_nf_en_iso_10218_2(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7290,9 +6811,6 @@ def _cmd_uni_en_iso_13482(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_uni_en_iso_13482_markdown(rep, policy, verdict, c_con, c_stb, c_rec, c_inl)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.3 Physical Contact Hazard Elimination": c_con,
         "Clause 5.6 Dynamic Stability & ZMP Control": c_stb,
@@ -7315,12 +6833,9 @@ def _cmd_uni_en_iso_13482(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7375,9 +6890,6 @@ def _cmd_abnt_nbr_iso_10218(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_abnt_nbr_iso_10218_markdown(rep, policy, verdict, c_nr12, c_col, c_stp, c_mte)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.4 NR-12 Risk & Safeguarded Clearance": c_nr12,
         "Clause 5.10 Collaborative Force/Torque Clamping": c_col,
@@ -7400,12 +6912,9 @@ def _cmd_abnt_nbr_iso_10218(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7460,9 +6969,6 @@ def _cmd_nom_004_stps_2020(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_nom_004_stps_2020_markdown(rep, policy, verdict, c_stps, c_col, c_est, c_rec)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.2 & 7.1 STPS Hazard, Guarding & Clearance": c_stps,
         "Clause 7.2 NMX-J-ISO-10218 Force/Torque Clamping": c_col,
@@ -7485,12 +6991,9 @@ def _cmd_nom_004_stps_2020(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7545,9 +7048,6 @@ def _cmd_bis_is_16818(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_bis_is_16818_markdown(rep, policy, verdict, c_bis, c_col, c_est, c_rec)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.1 BIS Hazard & Perimeter Guarding": c_bis,
         "Clause 5.6 IS/ISO 10218 Force/Torque Clamping": c_col,
@@ -7570,12 +7070,9 @@ def _cmd_bis_is_16818(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7630,9 +7127,6 @@ def _cmd_gso_iso_10218(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_gso_iso_10218_markdown(rep, policy, verdict, c_gso, c_col, c_est, c_rec)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.1 GSO Hazard & Clearance": c_gso,
         "Clause 5.7 Collaborative Force Clamping": c_col,
@@ -7655,12 +7149,9 @@ def _cmd_gso_iso_10218(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7715,9 +7206,6 @@ def _cmd_ss_624(args: argparse.Namespace) -> int:
     verdict = "TELEMETRY_PRECHECK_PASS" if approved else "TELEMETRY_PRECHECK_FAIL"
     md = _build_ss_624_markdown(rep, policy, verdict, c_mom, c_col, c_est, c_rec)
     md = _finalize_pack_md(md, rep, policy, args)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     clauses = {
         "Clause 5.1 SS 624 / MOM WSH Clearance": c_mom,
         "Clause 5.5 Biomechanical Force Clamping": c_col,
@@ -7740,12 +7228,9 @@ def _cmd_ss_624(args: argparse.Namespace) -> int:
                 },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
-        _emit_text_or_md(args, rep, md)
+        _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2
 
 
@@ -7831,7 +7316,7 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"URDF/MJCF model not found: {urdf_path}")
         if urdf_path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError(f"URDF/MJCF model exceeds 16 MiB safety limit: {urdf_path}")
-        urdf_artifact = parse_sim_artifact(file_name=urdf_path.name, raw_bytes=read_bounded_input_bytes(urdf_path))
+        urdf_artifact = parse_sim_artifact(file_name=urdf_path.name, raw_bytes=read_bounded_input_bytes(urdf_path, max_bytes=16 * 1024 * 1024))
 
     rep = audit_bytes(input_path.name, raw_bytes, policy=policy, allow_non_kinematic_topics=allow_nk)
     container = parse_container_bytes(raw_bytes, allow_non_kinematic_topics=allow_nk)
@@ -7906,13 +7391,16 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
         json.dumps(pack_digest_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
 
-    repro_parts = ["worldflux", "ss-tr-130", shlex.quote(_md_safe(rep.file_name))]
+    def replay_path(name: str) -> str:
+        return _safe_sh_quote("./" + name if name.startswith("-") else name)
+
+    repro_parts = ["worldflux", "ss-tr-130", replay_path(rep.file_name)]
     if getattr(args, "policy", None) is not None:
-        repro_parts.extend(["--policy", shlex.quote(str(args.policy.name))])
+        repro_parts.extend(["--policy", replay_path(args.policy.name)])
     elif getattr(args, "profile", None):
         repro_parts.extend(["--profile", shlex.quote(str(args.profile))])
     if urdf_path is not None:
-        repro_parts.extend(["--urdf", shlex.quote(urdf_path.name)])
+        repro_parts.extend(["--urdf", replay_path(urdf_path.name)])
     if allow_nk:
         repro_parts.append("--ignore-non-kinematic")
     if getattr(args, "fail_on_warn", False):
@@ -7924,9 +7412,6 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
         c_41, c_52, c_61, c_integrity, c_71, not_evaluated, repro_cmd,
     )
     md = _finalize_pack_md(md, rep, policy, args, repro_override=repro_cmd)
-    if getattr(args, "out", None) and args.format != "json":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
     if args.format == "json":
         _json_out = json.dumps(
             {
@@ -7953,10 +7438,7 @@ def _cmd_ss_tr_130(args: argparse.Namespace) -> int:
             },
             indent=2,
         )
-        if getattr(args, "out", None):
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(_json_out + "\n", encoding="utf-8")
-        print(_json_out)
+        _emit_pack_json(args, _json_out)
     else:
         _emit_text_or_md(args, rep, md, verdict=verdict)
     return 0 if approved else 2

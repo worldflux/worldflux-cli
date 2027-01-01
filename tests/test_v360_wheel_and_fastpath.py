@@ -118,32 +118,21 @@ def _build_chunked_mcap(
 
 def _run_native_and_fallback(monkeypatch: pytest.MonkeyPatch, fn):
     import os
-    # Ensure native run uses a real loaded library when present, then truly force Python fallback via _LIB = None.
-    orig_lib = _native._LIB
-    orig_feat = _native._LOADED_FEATURES
-    if orig_lib is None:
-        monkeypatch.delenv("WORLDFLUX_DISABLE_NATIVE", raising=False)
-        reloaded = _native._load_native_lib()
-        monkeypatch.setattr(_native, "_LIB", reloaded)
-        orig_lib = reloaded
-        orig_feat = _native._LOADED_FEATURES
-    if orig_lib is not None:
-        assert _native.is_native_available() is True
+    # Respect the import-time loader decision, including an explicitly disabled
+    # native backend. Reloading here mutates status metadata for unrelated tests.
+    if _native.is_native_available():
         nat_res = fn()
     elif os.environ.get("WORLDFLUX_REQUIRE_NATIVE", "").strip() == "1":
         raise RuntimeError("WORLDFLUX_REQUIRE_NATIVE=1 but native library failed to load")
     else:
         nat_res = None
 
-    monkeypatch.setattr(_native, "_LIB", None)
-    monkeypatch.setattr(_native, "_LOADED_FEATURES", 0)
-    monkeypatch.setenv("WORLDFLUX_DISABLE_NATIVE", "1")
-    assert _native.is_native_available() is False
-    py_res = fn()
-
-    monkeypatch.setattr(_native, "_LIB", orig_lib)
-    monkeypatch.setattr(_native, "_LOADED_FEATURES", orig_feat)
-    monkeypatch.delenv("WORLDFLUX_DISABLE_NATIVE", raising=False)
+    with monkeypatch.context() as fallback:
+        fallback.setattr(_native, "_LIB", None)
+        fallback.setattr(_native, "_LOADED_FEATURES", 0)
+        fallback.setenv("WORLDFLUX_DISABLE_NATIVE", "1")
+        assert not _native.is_native_available()
+        py_res = fn()
     return (nat_res if nat_res is not None else py_res), py_res
 
 

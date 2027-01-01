@@ -1245,8 +1245,8 @@ def check_sim_to_real_configs(
     sim_hz = validated_rate("sim", sim_cfg)
     cfg_hz = validated_rate("target", target_cfg) if target_cfg is not None else None
     target_hz = cfg_hz
+    requested = _as_float(deploy_hz)
     if deploy_hz is not None:
-        requested = _as_float(deploy_hz)
         if requested is None or requested <= 0:
             add_finding("SR01", "ERROR", "Invalid Deployment Rate", "deploy_hz must be positive and finite.")
         else:
@@ -1489,7 +1489,7 @@ def check_sim_to_real_configs(
         "simCheckSha256": sim_check_sha256,
         "simSourceSha256": sim_cfg.get("source_sha256"),
         "targetSourceSha256": (target_cfg or {}).get("source_sha256"),
-        "deployHzBinary64": struct.pack(">d", deploy_hz).hex() if deploy_hz is not None else None,
+        "deployHzBinary64": struct.pack(">d", requested).hex() if requested is not None else None,
         "modelSha256": (onnx_summary or {}).get("file_sha256"),
         "weightsSha256": (onnx_summary or {}).get("weights_sha256"),
     }

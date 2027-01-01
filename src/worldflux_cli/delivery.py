@@ -26,6 +26,7 @@ from .input_contract import (
 )
 from .mcap_parser import (
     DecodeLimitError,
+    _file_identity,
     UnsupportedCompressionError,
     read_bounded_file_nofollow,
     read_bounded_input_bytes,
@@ -105,13 +106,7 @@ def _inventory(root: Path) -> dict[str, tuple[int, ...]]:
                 raise ValueError(
                     "Delivery exceeds 2048 files, 8 GiB total or 256 MiB per file. Split the lot."
                 )
-            files[path.relative_to(root).as_posix()] = (
-                st.st_size,
-                st.st_mtime_ns,
-                st.st_ctime_ns,
-                st.st_dev,
-                st.st_ino,
-            )
+            files[path.relative_to(root).as_posix()] = _file_identity(st)
         else:
             raise ValueError("Expected a directory of regular single-link files.")
     return dict(sorted(files.items()))
@@ -121,7 +116,7 @@ def _snapshot(root: Path, inventory: dict[str, tuple[int, ...]]):
     for name, info in inventory.items():
         path = root / name
         data, _ = read_bounded_file_nofollow(
-            path.parent, path.name, max_bytes=info[0], allowed_root=root
+            path.parent, path.name, max_bytes=info[0], allowed_root=root, expected_identity=info
         )
         if len(data) != info[0]:
             raise ValueError("Input changed while reading. Re-run against an immutable delivery.")
@@ -161,6 +156,11 @@ def _expected(doc: Record) -> dict[str, Record]:
         or not 1 <= len(files) <= MAX_FILES
     ):
         raise ValueError("Invalid or empty delivery manifest.")
+    _validate_inventory(files)
+    return files
+
+
+def _validate_inventory(files: Record) -> None:
     if len({_name(n) for n in files}) != len(files):
         raise ValueError("Ambiguous manifest paths.")
     for item in files.values():
@@ -173,7 +173,6 @@ def _expected(doc: Record) -> dict[str, Record]:
             or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
         ):
             raise ValueError("Invalid file size or digest in manifest.")
-    return files
 
 
 def _requirements(doc: Record) -> Record | None:
@@ -388,8 +387,7 @@ def _redelivery(old_path: Path, receipt: Record) -> Record:
     old = prior.get("inventory")
     if not isinstance(old, dict) or len(old) > MAX_FILES:
         raise ValueError("Invalid previous inventory.")
-    for name in old:
-        _name(name)
+    _validate_inventory(old)
     current = receipt["inventory"]
     return {
         "previous_sha256": identity,

@@ -26,14 +26,22 @@ from .mcap_parser import McapChannelTiming
 
 
 _RT_ISFINITE = math.isfinite
+_SAFE_INT_BOUND = 10**308
+_TIME_KEYS = ("log_time_ns", "timestamp_ns", "log_time", "timestamp", "ts", "time")
+_VECTOR_KEYS = ("action", "requested_action", "executed_action", "observation.state", "joint_positions")
+# Pure trajectory rows have no pose, scalar velocity, energy or contact signals.
+# Any additional field takes the full extraction path.
+_TRAJECTORY_FIELDS = frozenset((*_TIME_KEYS, *_VECTOR_KEYS, "episode_index", "frame_index", "seq"))
 
 
 def _is_finite_num(val: Any) -> bool:
+    if val is None:
+        return False
     tv = type(val)
     if tv is float:
         return _RT_ISFINITE(val)
     if tv is int:
-        return -10**308 < val < 10**308 or _try_isfinite(val)
+        return -_SAFE_INT_BOUND < val < _SAFE_INT_BOUND or _try_isfinite(val)
     if tv is bool or not isinstance(val, (int, float)):
         return False
     return _try_isfinite(val)
@@ -55,7 +63,7 @@ def _opt_num(*vals: Any) -> float | None:
             if _RT_ISFINITE(v):
                 return v
         elif tv is int:
-            if -10**308 < v < 10**308 or _try_isfinite(v):
+            if -_SAFE_INT_BOUND < v < _SAFE_INT_BOUND or _try_isfinite(v):
                 return float(v)
         elif _is_finite_num(v):
             return float(v)
@@ -63,9 +71,11 @@ def _opt_num(*vals: Any) -> float | None:
 
 
 def _parse_strict_bool(val: Any) -> bool:
+    if val is None:
+        return False
     if isinstance(val, bool):
         return val
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if _is_finite_num(val):
         return val != 0
     if isinstance(val, str):
         low = val.strip().lower()
@@ -99,7 +109,7 @@ def _nearest_quantile(values: list[float], q: float) -> float:
 def _extract_episode(fr: dict[str, Any]) -> int:
     ep = fr.get("episode_index")
     if _is_finite_num(ep):
-        return int(float(ep))
+        return int(ep)
     return 0
 
 
@@ -331,7 +341,7 @@ def _detect_rt01_clamping(
     # 1. Scalar cmd vs actual speed (episode-aware, E-stop aware, reverse-safe)
     scalar_pairs: list[tuple[int, int, float, float]] = []
     for idx, fr in enumerate(frames):
-        if not isinstance(fr, dict) or _is_override_active(fr):
+        if not isinstance(fr, dict) or _TRAJECTORY_FIELDS.issuperset(fr) or _is_override_active(fr):
             continue
         cmd, act, _ = _extract_scalar_cmd_actual(fr)
         if cmd is not None and act is not None:
@@ -390,7 +400,9 @@ def _detect_rt01_clamping(
     # 2. Explicit requested_action vs executed_action OR action[t] vs observation.state[t+1] (same episode!)
     explicit_pairs: list[tuple[str, int, int, list[float], list[float]]] = []
     for idx, fr in enumerate(frames):
-        if not isinstance(fr, dict) or _is_override_active(fr):
+        if not isinstance(fr, dict) or "requested_action" not in fr or "executed_action" not in fr:
+            continue
+        if _is_override_active(fr):
             continue
         req = _extract_float_vec(fr.get("requested_action"))
         exe = _extract_float_vec(fr.get("executed_action"))
@@ -405,6 +417,8 @@ def _detect_rt01_clamping(
         for idx in range(len(frames) - 1):
             f0, f1 = frames[idx], frames[idx + 1]
             if not isinstance(f0, dict) or not isinstance(f1, dict):
+                continue
+            if "action" not in f0 or "observation.state" not in f1:
                 continue
             if _is_override_active(f0) or _is_override_active(f1):
                 continue
@@ -587,14 +601,13 @@ def _detect_rt02_stale_triage(
             prev_cmd_vec = None
             prev_cmd_scalar = None
         av = _extract_float_vec(fr.get("action"))
-        cs = _extract_scalar_cmd_actual(fr)[0]
         if av is not None:
             if prev_cmd_vec is not None and len(av) == len(prev_cmd_vec):
-                dl = math.hypot(*[(av[d] - prev_cmd_vec[d]) for d in range(len(av))])
+                dl = math.dist(av, prev_cmd_vec)
                 action_deltas.append(dl)
                 step_delta_by_tick[idx] = dl
             prev_cmd_vec = av
-        elif cs is not None:
+        elif (cs := _extract_scalar_cmd_actual(fr)[0]) is not None:
             if prev_cmd_scalar is not None:
                 dl = abs(cs - prev_cmd_scalar)
                 action_deltas.append(dl)
@@ -684,10 +697,11 @@ def _detect_rt02_stale_triage(
             typical = cadence.get(episodes[idx])
             log_normal = dt > 0.0 and (typical is None or dt <= 1.5 * typical)
 
-        cmd_val = _extract_scalar_cmd_actual(fr)[0]
-        is_moving_cmd = cmd_val is not None and abs(cmd_val) > 0.05
         hdr_frozen = hdr is not None and prev_hdr is not None and abs(hdr - prev_hdr) < 1e-9
-        st_frozen = state_sig is not None and prev_state_sig is not None and state_sig == prev_state_sig and (is_moving_cmd or step_delta_by_tick.get(idx, 0.0) > 1e-4)
+        st_frozen = False
+        if log_normal and state_sig is not None and state_sig == prev_state_sig:
+            cmd_val = _extract_scalar_cmd_actual(fr)[0]
+            st_frozen = (cmd_val is not None and abs(cmd_val) > 0.05) or step_delta_by_tick.get(idx, 0.0) > 1e-4
 
         if log_normal and (hdr_frozen or st_frozen):
             frozen_run_ticks.append(idx)
@@ -952,10 +966,12 @@ def _detect_rt03_physical_invariants(
     """Detect RT03 physically invalid yet numerically stable (zero NaN/Inf) states."""
     findings: list[dict[str, Any]] = []
     valid_frames = [fr if isinstance(fr, dict) else {} for fr in frames]
+    joint_limits = _safe_joint_limits(urdf_artifact)
+    if not joint_limits and all(_TRAJECTORY_FIELDS.issuperset(fr) for fr in valid_frames):
+        return findings, {"total_anomaly_count": 0, "anomaly_tick_set": set()}
     episodes = [_extract_episode(fr) for fr in valid_frames]
     stamps = [_extract_timestamp(fr) for fr in valid_frames]
     ts_scale = _detect_ts_scale(stamps)
-    joint_limits = _safe_joint_limits(urdf_artifact)
 
     quat_hits: list[dict[str, Any]] = []
     zero_quat_hits: list[dict[str, Any]] = []
@@ -1196,38 +1212,10 @@ def _detect_rt04_false_alerts(
     """Corroborate teleop safety/fault alerts against physical telemetry (±0.5 s or ±2 ticks) & compute SNR."""
     findings: list[dict[str, Any]] = []
     valid_frames = [fr if isinstance(fr, dict) else {} for fr in frames]
-    episodes = [_extract_episode(fr) for fr in valid_frames]
-    stamps = [_extract_timestamp(fr) for fr in valid_frames]
-    ts_scale = _detect_ts_scale(stamps)
-    use_time_window = all(t is not None for t in stamps) and len(valid_frames) > 0
-
-    physical_ticks: set[int] = set(clamp_ticks) | set(stale_ticks) | set(anomaly_ticks or ())
-    prev_speed: float | None = None
-    prev_ts_s: float | None = None
-    for idx, fr in enumerate(valid_frames):
-        if idx > 0 and episodes[idx] != episodes[idx - 1]:
-            prev_speed = None
-            prev_ts_s = None
-        coll = _parse_strict_bool(_as_dict(fr.get("contacts")).get("collision")) or _parse_strict_bool(fr.get("collision"))
-        clr = _extract_clearance(fr)
-        jerk = _opt_num(fr.get("jerk"), _as_dict(fr.get("kinematics")).get("jerk_mps3"))
-        spd = _extract_scalar_speed(fr)
-        ts_s = (stamps[idx] / ts_scale) if stamps[idx] is not None else None
-        if coll or (clr is not None and clr < 0.85) or (jerk is not None and abs(jerk) > 6.5):
-            physical_ticks.add(idx)
-        if spd is not None and prev_speed is not None:
-            if ts_s is not None and prev_ts_s is not None and ts_s > prev_ts_s:
-                if abs(spd - prev_speed) / (ts_s - prev_ts_s) > 8.0:
-                    physical_ticks.add(idx)
-            elif abs(spd - prev_speed) > 1.0:
-                physical_ticks.add(idx)
-        if spd is not None:
-            prev_speed = spd
-        if ts_s is not None:
-            prev_ts_s = ts_s
-
     alert_ticks: list[tuple[int, str]] = []
     for idx, fr in enumerate(valid_frames):
+        if _TRAJECTORY_FIELDS.issuperset(fr):
+            continue
         diag = _as_dict(fr.get("diagnostics"))
         safety = _as_dict(fr.get("safety"))
         raw_alerts = fr.get("alerts")
@@ -1257,6 +1245,36 @@ def _detect_rt04_false_alerts(
             "false_alert_rate_pct": 0.0,
             "signal_to_noise_ratio": None,
         }
+
+    episodes = [_extract_episode(fr) for fr in valid_frames]
+    stamps = [_extract_timestamp(fr) for fr in valid_frames]
+    ts_scale = _detect_ts_scale(stamps)
+    use_time_window = all(t is not None for t in stamps) and len(valid_frames) > 0
+
+    physical_ticks: set[int] = set(clamp_ticks) | set(stale_ticks) | set(anomaly_ticks or ())
+    prev_speed: float | None = None
+    prev_ts_s: float | None = None
+    for idx, fr in enumerate(valid_frames):
+        if idx > 0 and episodes[idx] != episodes[idx - 1]:
+            prev_speed = None
+            prev_ts_s = None
+        coll = _parse_strict_bool(_as_dict(fr.get("contacts")).get("collision")) or _parse_strict_bool(fr.get("collision"))
+        clr = _extract_clearance(fr)
+        jerk = _opt_num(fr.get("jerk"), _as_dict(fr.get("kinematics")).get("jerk_mps3"))
+        spd = _extract_scalar_speed(fr)
+        ts_s = (stamps[idx] / ts_scale) if stamps[idx] is not None else None
+        if coll or (clr is not None and clr < 0.85) or (jerk is not None and abs(jerk) > 6.5):
+            physical_ticks.add(idx)
+        if spd is not None and prev_speed is not None:
+            if ts_s is not None and prev_ts_s is not None and ts_s > prev_ts_s:
+                if abs(spd - prev_speed) / (ts_s - prev_ts_s) > 8.0:
+                    physical_ticks.add(idx)
+            elif abs(spd - prev_speed) > 1.0:
+                physical_ticks.add(idx)
+        if spd is not None:
+            prev_speed = spd
+        if ts_s is not None:
+            prev_ts_s = ts_s
 
     # Pre-index physical tick times per episode for O(log P) corroboration
     phys_times_by_ep: dict[int, list[float]] = defaultdict(list)
@@ -1333,12 +1351,14 @@ def _detect_rt04_false_alerts(
 def _extract_semantic_signals(fr: dict[str, Any]) -> dict[str, list[float]]:
     """Keep command, measured speed, signed linear velocity and joint state distinct."""
     out: dict[str, list[float]] = {}
-    for key in ("action", "requested_action", "executed_action", "observation.state", "joint_positions"):
+    for key in _VECTOR_KEYS:
         raw_v = fr.get(key)
         if raw_v is not None:
             vector = _extract_float_vec(raw_v)
             if vector is not None:
                 out[key] = vector
+    if _TRAJECTORY_FIELDS.issuperset(fr):
+        return out
     nav_raw = fr.get("navigation")
     ctrl_raw = fr.get("control")
     nav = nav_raw if type(nav_raw) is dict else {}
@@ -1377,7 +1397,6 @@ def _extract_semantic_signals(fr: dict[str, Any]) -> dict[str, list[float]]:
     return out
 
 
-_TIME_KEYS = ("log_time_ns", "timestamp_ns", "log_time", "timestamp", "ts", "time")
 _ALIGNMENT_NS = 50_000_000
 
 

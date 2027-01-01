@@ -4,12 +4,15 @@
 //! - Strict LE/BE ROS 2 CDR decoders (`JointTrajectory`, `JointState`, `Twist`, `TwistStamped`, `Odometry`)
 //! - Single-pass MCAP chunk ROS 2 message walker (`walk_mcap_chunk_ros2_json`)
 
+use super::LimitedJson;
 use std::collections::BTreeSet;
+use std::fmt::{self, Write};
 
 const MAX_CDR_JOINTS: usize = 2_048;
 const MAX_CDR_TRAJ_POINTS: usize = 1_024;
 const MAX_CDR_STR_LEN: usize = 1_024;
-const MAX_CHUNK_JSON_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const CHANNEL_COUNT: usize = u16::MAX as usize + 1;
+const MAX_NATIVE_JSON_BYTES: usize = 128 * 1024 * 1024;
 
 // Schema kind codes passed from Python for `walk_mcap_chunk_ros2_json`.
 pub const SCHEMA_UNKNOWN: u8 = 0;
@@ -23,80 +26,54 @@ pub const SCHEMA_ODOMETRY: u8 = 5;
 // JSON formatting helpers (strict RFC 8259 + exact f64 round-trip)
 // ---------------------------------------------------------------------------
 
-#[inline]
-pub(crate) fn json_push_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+fn write_names(out: &mut LimitedJson<'_>, names: impl IntoIterator<Item = impl AsRef<str>>) -> fmt::Result {
+    for (i, name) in names.into_iter().enumerate() {
+        if i != 0 {
+            out.write_char(',')?;
         }
+        out.quoted(name.as_ref())?;
     }
-    out.push('"');
+    Ok(())
 }
 
-/// Write an IEEE-754 f64 using exact shortest round-trip formatting.
-/// Non-finite values are encoded as `{"__nf":"nan"|"inf"|"-inf"}` so the JSON
-/// stays strictly valid RFC 8259 and Python recovers exact bit-for-bit values.
-#[inline]
-pub(crate) fn json_push_f64(out: &mut String, v: f64) {
-    if v.is_finite() {
-        use std::fmt::Write;
+/// Keep non-finites tagged for Python and use shortest round-trip notation for
+/// extremes (plain Display expands subnormals to hundreds of decimal digits).
+struct JsonFloat(f64);
+
+impl fmt::Display for JsonFloat {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = self.0;
         if v == 0.0 {
-            if v.is_sign_negative() {
-                out.push_str("-0.0");
-            } else {
-                out.push_str("0.0");
-            }
+            out.write_str(if v.is_sign_negative() { "-0.0" } else { "0.0" })
+        } else if v.is_finite() {
+            fmt::Debug::fmt(&v, out)
+        } else if v.is_nan() {
+            out.write_str("{\"__nf\":\"nan\"}")
+        } else if v.is_sign_positive() {
+            out.write_str("{\"__nf\":\"inf\"}")
         } else {
-            let _ = write!(out, "{}", v);
+            out.write_str("{\"__nf\":\"-inf\"}")
         }
-    } else if v.is_nan() {
-        out.push_str("{\"__nf\":\"nan\"}");
-    } else if v.is_sign_positive() {
-        out.push_str("{\"__nf\":\"inf\"}");
-    } else {
-        out.push_str("{\"__nf\":\"-inf\"}");
     }
 }
 
-#[inline]
-fn json_push_f64_slice(out: &mut String, vals: &[f64]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+fn write_floats(out: &mut impl Write, vals: impl Iterator<Item = f64>) -> Result<usize, fmt::Error> {
+    let mut nonfinite = 0;
+    out.write_char('[')?;
+    for (i, v) in vals.enumerate() {
+        nonfinite += usize::from(!v.is_finite());
+        if i != 0 {
+            out.write_char(',')?;
         }
-        json_push_f64(out, v);
+        write!(out, "{}", JsonFloat(v))?;
     }
-    out.push(']');
+    out.write_char(']')?;
+    Ok(nonfinite)
 }
 
 #[inline]
-fn json_push_f64_finite_slice(out: &mut String, vals: &[f64]) {
-    out.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        if v == 0.0 {
-            out.push_str(if v.is_sign_negative() { "-0.0" } else { "0.0" });
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "{}", v);
-        }
-    }
-    out.push(']');
+fn json_push_f64(out: &mut String, v: f64) {
+    let _ = write!(out, "{}", JsonFloat(v));
 }
 
 #[inline]
@@ -122,9 +99,8 @@ const SHA256_K: [u32; 64] = [
 #[inline]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
-        let j = i * 4;
-        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -173,12 +149,10 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let block: &[u8; 64] = chunk.try_into().unwrap();
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
         sha256_compress(&mut state, block);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 64];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
@@ -201,13 +175,11 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 // Exact IEEE-754 LeRobot Kinematics Kernel
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn read_f64_le(bytes: &[u8], idx: usize) -> f64 {
-    let o = idx * 8;
-    f64::from_le_bytes([
-        bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3],
-        bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7],
-    ])
+#[derive(Clone, Copy, Default)]
+struct MotionHistory {
+    delta: f64,
+    velocity: f64,
+    acceleration: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,17 +206,11 @@ pub fn lerobot_kinematics_json(
     if !lerobot_ts_scale.is_finite() || lerobot_ts_scale <= 0.0 {
         return Err("lerobot_ts_scale must be finite and > 0");
     }
-    let act_total = n_frames.checked_mul(dim).ok_or("n_frames * dim overflow")?;
-    let act_bytes_exp = act_total.checked_mul(8).ok_or("actions byte length overflow")?;
-    if actions_bytes.len() != act_bytes_exp {
+    if super::matrix_bytes(n_frames, dim) != Some(actions_bytes.len()) {
         return Err("actions byte length mismatch");
     }
-    if state_dim > 0 {
-        let st_total = n_frames.checked_mul(state_dim).ok_or("n_frames * state_dim overflow")?;
-        let st_bytes_exp = st_total.checked_mul(8).ok_or("states byte length overflow")?;
-        if states_bytes.len() != st_bytes_exp {
-            return Err("states byte length mismatch");
-        }
+    if super::matrix_bytes(n_frames, state_dim) != Some(states_bytes.len()) {
+        return Err("states byte length mismatch");
     }
     if has_state.len() != n_frames
         || orig_idx.len() != n_frames
@@ -258,6 +224,10 @@ pub fn lerobot_kinematics_json(
     }
     if cont_idx.is_empty() && dim > 0 {
         return Err("cont_idx must not be empty when dim > 0");
+    }
+    // Repeated dimensions must not amplify a tiny matrix into unbounded work.
+    if cont_idx.len() > dim {
+        return Err("more continuous indices than action dimensions");
     }
     for &c in cont_idx {
         if (c as usize) >= dim {
@@ -274,15 +244,12 @@ pub fn lerobot_kinematics_json(
     let mut step_deltas: Vec<f64> = Vec::with_capacity(n_frames - 1);
     let mut step_orig_indices: Vec<i64> = Vec::with_capacity(n_frames - 1);
     let mut stale_flagged_indices: Vec<i64> = Vec::new();
-    let mut jerk_mags: Vec<f64> = Vec::with_capacity(n_frames.saturating_sub(3));
+    let mut jerk_mags: Vec<f64> = Vec::with_capacity(n_frames - 1);
     let mut duplicate_transitions: u64 = 0;
 
-    let mut prev_vel: Vec<f64> = Vec::with_capacity(n_cont);
-    let mut cur_vel: Vec<f64> = Vec::with_capacity(n_cont);
-    let mut prev_acc: Vec<f64> = Vec::with_capacity(n_cont);
-    let mut cur_acc: Vec<f64> = Vec::with_capacity(n_cont);
-    let mut prev_delta: Vec<f64> = Vec::with_capacity(n_cont);
-    let mut cur_delta: Vec<f64> = Vec::with_capacity(n_cont);
+    let actions = actions_bytes.as_chunks::<8>().0;
+    let states = states_bytes.as_chunks::<8>().0;
+    let mut history = vec![MotionHistory::default(); n_cont];
     let mut has_prev_vel = false;
     let mut has_prev_acc = false;
     let mut has_prev_delta = false;
@@ -336,72 +303,55 @@ pub fn lerobot_kinematics_json(
         let prev_base = (i - 1) * dim;
         let cur_base = i * dim;
         let mut sum_sq = 0.0f64;
-        cur_delta.clear();
-        for &j_u32 in cont_idx {
-            let j = j_u32 as usize;
-            let diff_a = (read_f64_le(actions_bytes, cur_base + j) - read_f64_le(actions_bytes, prev_base + j))
-                / action_unit_scale;
-            cur_delta.push(diff_a);
-            sum_sq += diff_a * diff_a;
-        }
-        let d_act = sum_sq.sqrt();
-        if has_prev_delta && prev_delta.len() == cur_delta.len() {
-            let mut dot = 0.0f64;
-            for k in 0..cur_delta.len() {
-                dot += prev_delta[k] * cur_delta[k];
+        let mut dot = 0.0;
+        let mut jerk_sq = 0.0f64;
+        // Each component depends only on its own history. Update it in place
+        // so the previous/current vector pairs need no separate buffers.
+        for (&column, prev) in cont_idx.iter().zip(&mut history) {
+            let j = column as usize;
+            let diff = (f64::from_le_bytes(actions[cur_base + j])
+                - f64::from_le_bytes(actions[prev_base + j])) / action_unit_scale;
+            sum_sq += diff * diff;
+            if has_prev_delta {
+                dot += prev.delta * diff;
             }
+            prev.delta = diff;
+            if !non_mono_ts {
+                let velocity = diff / dt;
+                if has_prev_vel {
+                    let acceleration = (velocity - prev.velocity) / dt;
+                    if has_prev_acc {
+                        let jerk = (acceleration - prev.acceleration) / dt;
+                        jerk_sq += jerk * jerk;
+                    }
+                    prev.acceleration = acceleration;
+                }
+                prev.velocity = velocity;
+            }
+        }
+        if has_prev_delta {
             reversal_pairs += 1;
-            if dot < 0.0 {
-                sign_reversal_count += 1;
-            }
+            sign_reversal_count += u64::from(dot < 0.0);
         }
-        std::mem::swap(&mut prev_delta, &mut cur_delta);
+        if !non_mono_ts && has_prev_acc {
+            jerk_mags.push(jerk_sq.sqrt());
+        }
+        has_prev_acc = !non_mono_ts && has_prev_vel;
+        has_prev_vel = !non_mono_ts;
         has_prev_delta = true;
+
+        let d_act = sum_sq.sqrt();
         step_deltas.push(d_act);
         step_orig_indices.push(orig_idx[i]);
-        if d_act < 1e-6 {
-            duplicate_transitions += 1;
-        }
-
-        if non_mono_ts {
-            has_prev_vel = false;
-            has_prev_acc = false;
-        } else {
-            cur_vel.clear();
-            for &j_u32 in cont_idx {
-                let j = j_u32 as usize;
-                let diff_a = (read_f64_le(actions_bytes, cur_base + j) - read_f64_le(actions_bytes, prev_base + j))
-                    / action_unit_scale;
-                cur_vel.push(diff_a / dt);
-            }
-            if has_prev_vel && prev_vel.len() == cur_vel.len() {
-                cur_acc.clear();
-                for k in 0..cur_vel.len() {
-                    cur_acc.push((cur_vel[k] - prev_vel[k]) / dt);
-                }
-                if has_prev_acc && prev_acc.len() == cur_acc.len() {
-                    let mut j_sq = 0.0f64;
-                    for k in 0..cur_acc.len() {
-                        let jk = (cur_acc[k] - prev_acc[k]) / dt;
-                        j_sq += jk * jk;
-                    }
-                    jerk_mags.push(j_sq.sqrt());
-                }
-                std::mem::swap(&mut prev_acc, &mut cur_acc);
-                has_prev_acc = true;
-            }
-            std::mem::swap(&mut prev_vel, &mut cur_vel);
-            has_prev_vel = true;
-        }
+        duplicate_transitions += u64::from(d_act < 1e-6);
 
         if state_dim > 0 && has_state[i - 1] != 0 && has_state[i] != 0 {
             state_pairs_compared += 1;
             let sprev_base = (i - 1) * state_dim;
             let scur_base = i * state_dim;
             let mut s_sq = 0.0f64;
-            for j in 0..state_dim {
-                let diff_s = (read_f64_le(states_bytes, scur_base + j) - read_f64_le(states_bytes, sprev_base + j))
-                    / action_unit_scale;
+            for (&prev, &cur) in states[sprev_base..scur_base].iter().zip(&states[scur_base..]) {
+                let diff_s = (f64::from_le_bytes(cur) - f64::from_le_bytes(prev)) / action_unit_scale;
                 s_sq += diff_s * diff_s;
             }
             let d_st = s_sq.sqrt();
@@ -425,25 +375,46 @@ pub fn lerobot_kinematics_json(
         return Ok(EMPTY_KIN_JSON.to_string());
     }
 
-    let med = if step_deltas.len() >= 5 {
-        let mut sorted = step_deltas.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let mid = sorted.len() / 2;
-        if sorted.len() % 2 == 1 {
-            sorted[mid]
+    let p99_jerk = if !jerk_mags.is_empty() {
+        let pos = 0.99 * ((jerk_mags.len() - 1) as f64);
+        let lo = pos.floor() as usize;
+        let (_, pivot, upper) = jerk_mags.select_nth_unstable_by(lo, f64::total_cmp);
+        let next = if pos.fract() == 0.0 {
+            *pivot
         } else {
-            (sorted[mid - 1] + sorted[mid]) / 2.0
+            upper.iter().copied().min_by(f64::total_cmp).unwrap_or(*pivot)
+        };
+        *pivot + pos.fract() * (next - *pivot)
+    } else {
+        0.0
+    };
+
+    let med = if step_deltas.len() >= 5 {
+        // The series must stay in frame order. Reuse the p99 scratch space
+        // for median selection instead of allocating a second full-size copy.
+        let sorted = &mut jerk_mags;
+        sorted.clear();
+        sorted.extend_from_slice(&step_deltas);
+        let mid = sorted.len() / 2;
+        let (lower, pivot, _) = sorted.select_nth_unstable_by(mid, f64::total_cmp);
+        if step_deltas.len() % 2 == 1 {
+            *pivot
+        } else {
+            let prev = lower.iter().copied().max_by(f64::total_cmp).unwrap_or(*pivot);
+            (prev + *pivot) / 2.0
         }
     } else {
         0.0
     };
+    drop(jerk_mags);
     let threshold = if med > 0.0 {
         let cand = 5.0 * med;
         if cand > 0.75 { cand } else { 0.75 }
     } else {
         0.75
     };
-    let thresh_r = r_half_up(threshold, 10000.0);
+    // Identical for every spike and series entry, including non-finite tags.
+    let suffix = format!(",\"threshold\":{}}}", JsonFloat(r_half_up(threshold, 10000.0)));
 
     let mut spike_count: u64 = 0;
     let mut max_step = 0.0f64;
@@ -455,16 +426,6 @@ pub fn lerobot_kinematics_json(
             max_step = d;
         }
     }
-
-    let p99_jerk = if !jerk_mags.is_empty() {
-        jerk_mags.sort_by(|a, b| a.total_cmp(b));
-        let pos = 0.99 * ((jerk_mags.len() - 1) as f64);
-        let lo = pos.floor() as usize;
-        let hi = pos.ceil() as usize;
-        jerk_mags[lo] + (pos - (lo as f64)) * (jerk_mags[hi] - jerk_mags[lo])
-    } else {
-        0.0
-    };
 
     let dup_pct = r_half_up(((duplicate_transitions as f64) / (transitions_compared as f64)) * 100.0, 100.0);
     let max_step_r = r_half_up(max_step, 10000.0);
@@ -479,8 +440,11 @@ pub fn lerobot_kinematics_json(
     let p99_r = r_half_up(p99_jerk, 10.0);
     let stale_runs: u64 = if max_stale_run >= 4 { 1 } else { 0 };
 
-    use std::fmt::Write;
-    let mut out = String::with_capacity(320 + step_deltas.len() * 44);
+    let capacity = step_deltas.len().checked_mul(44).and_then(|n| n.checked_add(320))
+        .ok_or("Kinematics JSON capacity overflow")?;
+    let mut out = String::new();
+    let cap_error = "Kinematics JSON capacity exceeded";
+    out.try_reserve(capacity.min(MAX_NATIVE_JSON_BYTES)).map_err(|_| cap_error)?;
     let _ = write!(
         out,
         "{{\"transitions_compared\":{},\"state_pairs\":{},\"spike_count\":{},\"max_step_l2\":",
@@ -503,39 +467,29 @@ pub fn lerobot_kinematics_json(
     out.push_str(",\"duplicate_frame_pct\":");
     json_push_f64(&mut out, dup_pct);
     out.push_str(",\"flagged_steps\":[");
-    let mut first_flag = true;
-    for (&s_idx, &d_val) in step_orig_indices.iter().zip(step_deltas.iter()) {
-        if d_val > threshold {
-            if !first_flag {
-                out.push(',');
-            }
-            first_flag = false;
-            let _ = write!(out, "{{\"idx\":{},\"code\":\"P06\",\"delta_l2\":", s_idx);
-            json_push_f64(&mut out, r_half_up(d_val, 10000.0));
-            out.push_str(",\"threshold\":");
-            json_push_f64(&mut out, thresh_r);
-            out.push('}');
+    let mut writer = LimitedJson { out: &mut out, limit: MAX_NATIVE_JSON_BYTES };
+    let mut separator = "";
+    for (&idx, &delta) in step_orig_indices.iter().zip(&step_deltas) {
+        if delta > threshold {
+            write!(writer, "{separator}{{\"idx\":{idx},\"code\":\"P06\",\"delta_l2\":{}{suffix}",
+                JsonFloat(r_half_up(delta, 10000.0)))
+                .map_err(|_| cap_error)?;
+            separator = ",";
         }
     }
-    for &s_idx in &stale_flagged_indices {
-        if !first_flag {
-            out.push(',');
-        }
-        first_flag = false;
-        let _ = write!(out, "{{\"idx\":{},\"code\":\"P11\"}}", s_idx);
+    for &idx in &stale_flagged_indices {
+        write!(writer, "{separator}{{\"idx\":{idx},\"code\":\"P11\"}}").map_err(|_| cap_error)?;
+        separator = ",";
     }
-    out.push_str("],\"step_series\":[");
-    for (i, (&s_idx, &d_val)) in step_orig_indices.iter().zip(step_deltas.iter()).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{{\"idx\":{},\"delta_l2\":", s_idx);
-        json_push_f64(&mut out, r_half_up(d_val, 10000.0));
-        out.push_str(",\"threshold\":");
-        json_push_f64(&mut out, thresh_r);
-        out.push('}');
+    writer.write_str("],\"step_series\":[").map_err(|_| cap_error)?;
+    separator = "";
+    for (&idx, &delta) in step_orig_indices.iter().zip(&step_deltas) {
+        write!(writer, "{separator}{{\"idx\":{idx},\"delta_l2\":{}{suffix}",
+            JsonFloat(r_half_up(delta, 10000.0)))
+            .map_err(|_| cap_error)?;
+        separator = ",";
     }
-    out.push_str("]}");
+    writer.write_str("]}").map_err(|_| cap_error)?;
     Ok(out)
 }
 
@@ -574,18 +528,7 @@ fn cdr_i32(buf: &[u8], off: usize, le: bool) -> Result<i32, &'static str> {
     })
 }
 
-#[inline]
-fn cdr_f64_at(buf: &[u8], off: usize, le: bool) -> Result<f64, &'static str> {
-    let end = off.checked_add(8).ok_or("CDR offset overflow")?;
-    let s = buf.get(off..end).ok_or("Truncated CDR f64")?;
-    Ok(if le {
-        f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
-    } else {
-        f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
-    })
-}
-
-fn cdr_read_str_lossy(buf: &[u8], off: usize, le: bool) -> Result<(String, usize), &'static str> {
+fn cdr_read_str_bytes(buf: &[u8], off: usize, le: bool) -> Result<(&[u8], usize), &'static str> {
     let off = cdr_align(off, 4);
     let len = cdr_u32(buf, off, le)? as usize;
     let start = off.checked_add(4).ok_or("CDR str offset overflow")?;
@@ -593,22 +536,15 @@ fn cdr_read_str_lossy(buf: &[u8], off: usize, le: bool) -> Result<(String, usize
         return Err("Truncated CDR string payload");
     }
     let end = start.checked_add(len).ok_or("CDR str end overflow")?;
-    let mut raw = buf.get(start..end).ok_or("Truncated CDR string payload")?;
-    if raw.last() == Some(&0) {
-        raw = &raw[..raw.len() - 1];
-    }
-    Ok((String::from_utf8_lossy(raw).into_owned(), end))
+    let raw = buf.get(start..end).ok_or("Truncated CDR string payload")?;
+    Ok((raw, end))
 }
 
-fn cdr_read_strict_str(buf: &[u8], off: usize, le: bool) -> Result<(String, usize), &'static str> {
-    let off = cdr_align(off, 4);
-    let len = cdr_u32(buf, off, le)? as usize;
-    let start = off.checked_add(4).ok_or("CDR str offset overflow")?;
-    if len == 0 || len > MAX_CDR_STR_LEN {
+fn cdr_read_strict_str(buf: &[u8], off: usize, le: bool) -> Result<(&str, usize), &'static str> {
+    let (raw, end) = cdr_read_str_bytes(buf, off, le)?;
+    if raw.len() > MAX_CDR_STR_LEN {
         return Err("Invalid or truncated CDR string payload");
     }
-    let end = start.checked_add(len).ok_or("CDR str end overflow")?;
-    let raw = buf.get(start..end).ok_or("Truncated CDR string payload")?;
     if raw.last() != Some(&0) {
         return Err("CDR string missing NUL terminator");
     }
@@ -617,12 +553,12 @@ fn cdr_read_strict_str(buf: &[u8], off: usize, le: bool) -> Result<(String, usiz
         return Err("CDR string contains embedded NUL byte");
     }
     let s = std::str::from_utf8(inner).map_err(|_| "Invalid UTF-8 in CDR string")?;
-    Ok((s.to_owned(), end))
+    Ok((s, end))
 }
 
 fn cdr_read_header(buf: &[u8], off: usize, le: bool, require_nul: bool) -> Result<(f64, usize), &'static str> {
     let off = cdr_align(off, 4);
-    if off.checked_add(8).map_or(true, |e| e > buf.len()) {
+    if off.checked_add(8).is_none_or(|e| e > buf.len()) {
         return Err("Truncated ROS 2 Header stamp");
     }
     let sec = cdr_i32(buf, off, le)?;
@@ -631,37 +567,61 @@ fn cdr_read_header(buf: &[u8], off: usize, le: bool, require_nul: bool) -> Resul
         return Err("Invalid ROS 2 Header nanosec (>= 1e9)");
     }
     let next_off = off + 8;
-    let (_frame_id, after) = if require_nul {
-        cdr_read_strict_str(buf, next_off, le)?
+    // Frame IDs are discarded. Validate the wire representation without
+    // allocating a lossy UTF-8 copy of a potentially very large field.
+    let after = if require_nul {
+        cdr_read_strict_str(buf, next_off, le)?.1
     } else {
-        cdr_read_str_lossy(buf, next_off, le)?
+        cdr_read_str_bytes(buf, next_off, le)?.1
     };
     let ts = (sec as f64) + (nanosec as f64) / 1e9;
     Ok((ts, after))
 }
 
-fn cdr_read_f64_seq(buf: &[u8], off: usize, count: usize, le: bool) -> Result<(Vec<f64>, usize), &'static str> {
+// Check a whole sequence before decoding or allocating. The input need not
+// be aligned in memory, only relative to the start of the CDR body.
+fn cdr_f64_words(buf: &[u8], off: usize, count: usize) -> Result<(&[[u8; 8]], usize), &'static str> {
     let off = cdr_align(off, 8);
     let need = count.checked_mul(8).ok_or("CDR f64 seq overflow")?;
     let end = off.checked_add(need).ok_or("CDR f64 seq end overflow")?;
-    if end > buf.len() {
-        return Err("Truncated CDR float64 sequence");
-    }
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        vals.push(cdr_f64_at(buf, off + i * 8, le)?);
-    }
+    let bytes = buf.get(off..end).ok_or("Truncated CDR float64 sequence")?;
+    Ok((bytes.as_chunks::<8>().0, end))
+}
+
+fn cdr_read_f64_seq(buf: &[u8], off: usize, count: usize, le: bool) -> Result<(Vec<f64>, usize), &'static str> {
+    let (words, end) = cdr_f64_words(buf, off, count)?;
+    let vals = if le {
+        words.iter().copied().map(f64::from_le_bytes).collect()
+    } else {
+        words.iter().copied().map(f64::from_be_bytes).collect()
+    };
     Ok((vals, end))
 }
 
-fn cdr_read_f64_dyn_array(buf: &[u8], off: usize, le: bool) -> Result<(Vec<f64>, usize), &'static str> {
+// Fixed-size fields in TwistStamped and Odometry fit on the stack.
+fn cdr_fixed_f64<const N: usize>(
+    buf: &[u8],
+    off: usize,
+    le: bool,
+) -> Result<([f64; N], usize), &'static str> {
+    let (words, end) = cdr_f64_words(buf, off, N)?;
+    let vals = std::array::from_fn(|i| {
+        if le { f64::from_le_bytes(words[i]) } else { f64::from_be_bytes(words[i]) }
+    });
+    Ok((vals, end))
+}
+
+fn cdr_f64_dyn_words(buf: &[u8], off: usize, le: bool) -> Result<(&[[u8; 8]], usize), &'static str> {
     let off = cdr_align(off, 4);
     let n = cdr_u32(buf, off, le)? as usize;
     let after_len = off + 4;
     if n == 0 {
-        return Ok((Vec::new(), after_len));
+        return Ok((&[], after_len));
     }
-    cdr_read_f64_seq(buf, after_len, n, le)
+    if n > MAX_CDR_JOINTS {
+        return Err("JointState array exceeds limit");
+    }
+    cdr_f64_words(buf, after_len, n)
 }
 
 fn cdr_check_trailing(buf: &[u8], off: usize) -> Result<(), &'static str> {
@@ -691,10 +651,12 @@ fn parse_cdr_encap(msg_bytes: &[u8]) -> Result<(bool, &[u8]), &'static str> {
     Ok((le, body))
 }
 
+pub type JointTrajectoryPoint = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, i64);
+
 pub struct DecodedJointTrajectory {
     pub header_ts: f64,
     pub joint_names: Vec<String>,
-    pub points: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, i64)>,
+    pub points: Vec<JointTrajectoryPoint>,
     pub last_dur_ns: i64,
 }
 
@@ -708,13 +670,13 @@ pub fn decode_cdr_joint_trajectory(msg_bytes: &[u8]) -> Result<DecodedJointTraje
         return Err("Invalid JointTrajectory joint_names length");
     }
     let mut joint_names = Vec::with_capacity(n_joints);
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for _ in 0..n_joints {
         let (jn, next) = cdr_read_strict_str(body, off, le)?;
-        if jn.is_empty() || !seen.insert(jn.clone()) {
+        if jn.is_empty() || !seen.insert(jn) {
             return Err("JointTrajectory contains empty or duplicate joint name");
         }
-        joint_names.push(jn);
+        joint_names.push(jn.to_owned());
         off = next;
     }
     off = cdr_align(off, 4);
@@ -748,7 +710,7 @@ pub fn decode_cdr_joint_trajectory(msg_bytes: &[u8]) -> Result<DecodedJointTraje
             }
         }
         off = cdr_align(off, 4);
-        if off.checked_add(8).map_or(true, |e| e > body.len()) {
+        if off.checked_add(8).is_none_or(|e| e > body.len()) {
             return Err("Truncated JointTrajectoryPoint time_from_start");
         }
         let dsec = cdr_i32(body, off, le)?;
@@ -780,39 +742,33 @@ pub fn decode_cdr_joint_trajectory(msg_bytes: &[u8]) -> Result<DecodedJointTraje
     })
 }
 
-pub fn write_joint_trajectory_json(out: &mut String, jt: &DecodedJointTrajectory) {
-    use std::fmt::Write;
-    out.push_str("{\"k\":\"jt\",\"ht\":");
-    json_push_f64(out, jt.header_ts);
-    let _ = write!(out, ",\"ld\":{},\"jn\":[", jt.last_dur_ns);
-    for (i, jn) in jt.joint_names.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json_push_str(out, jn);
-    }
-    out.push_str("],\"pts\":[");
+fn append_trajectory(out: &mut LimitedJson<'_>, jt: &DecodedJointTrajectory) -> fmt::Result {
+    write!(out, "{{\"k\":\"jt\",\"ht\":{},\"ld\":{},\"jn\":[", JsonFloat(jt.header_ts), jt.last_dur_ns)?;
+    write_names(out, &jt.joint_names)?;
+    out.write_str("],\"pts\":[")?;
     for (i, (pos, vel, acc, eff, dur)) in jt.points.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        if i != 0 {
+            out.write_char(',')?;
         }
-        out.push('[');
-        json_push_f64_finite_slice(out, pos);
-        out.push(',');
-        json_push_f64_finite_slice(out, vel);
-        out.push(',');
-        json_push_f64_finite_slice(out, acc);
-        out.push(',');
-        json_push_f64_finite_slice(out, eff);
-        let _ = write!(out, ",{}]", dur);
+        out.write_char('[')?;
+        for vals in [pos, vel, acc, eff] {
+            write_floats(out, vals.iter().copied())?;
+            out.write_char(',')?;
+        }
+        write!(out, "{dur}]")?;
     }
-    out.push_str("]}");
+    out.write_str("]}")
+}
+
+pub fn write_joint_trajectory_json(out: &mut String, jt: &DecodedJointTrajectory) {
+    let _ = append_trajectory(&mut LimitedJson { out, limit: usize::MAX }, jt);
 }
 
 pub fn decode_cdr_joint_trajectory_json(msg_bytes: &[u8]) -> Result<String, &'static str> {
     let jt = decode_cdr_joint_trajectory(msg_bytes)?;
     let mut out = String::with_capacity(256);
-    write_joint_trajectory_json(&mut out, &jt);
+    append_trajectory(&mut LimitedJson { out: &mut out, limit: MAX_NATIVE_JSON_BYTES }, &jt)
+        .map_err(|_| "JointTrajectory JSON exceeds safety cap")?;
     Ok(out)
 }
 
@@ -824,32 +780,59 @@ pub struct DecodedJointState {
     pub efforts: Vec<f64>,
 }
 
-pub fn decode_cdr_joint_state(msg_bytes: &[u8]) -> Result<DecodedJointState, &'static str> {
+// Validate the complete message before emitting JSON. Keep the words borrowed
+// and reuse name storage across messages in a chunk, including after fallback.
+struct JointStateView<'a> {
+    header_ts: f64,
+    le: bool,
+    arrays: [&'a [[u8; 8]]; 3],
+}
+
+fn read_joint_state<'a, N>(
+    msg_bytes: &'a [u8],
+    names: &mut Vec<N>,
+    map_name: impl Fn(&'a [u8]) -> N,
+) -> Result<JointStateView<'a>, &'static str> {
     let (le, body) = parse_cdr_encap(msg_bytes)?;
     let (ts, mut off) = cdr_read_header(body, 0, le, false)?;
     off = cdr_align(off, 4);
     let n_names = cdr_u32(body, off, le)? as usize;
     off += 4;
-    if n_names > (body.len() - off) / 4 {
+    if n_names > MAX_CDR_JOINTS || n_names > (body.len() - off) / 4 {
         return Err("Invalid JointState name array length in CDR payload");
     }
-    let mut joint_names = Vec::with_capacity(n_names);
+    names.clear();
+    names.reserve(n_names);
     for _ in 0..n_names {
-        let (jn, next) = cdr_read_str_lossy(body, off, le)?;
-        joint_names.push(jn);
+        let (raw, next) = cdr_read_str_bytes(body, off, le)?;
+        if raw.len() > MAX_CDR_STR_LEN {
+            return Err("JointState name exceeds limit");
+        }
+        let name = raw.strip_suffix(&[0]).unwrap_or(raw);
+        names.push(map_name(name));
         off = next;
     }
-    let (positions, next1) = cdr_read_f64_dyn_array(body, off, le)?;
-    let (velocities, next2) = cdr_read_f64_dyn_array(body, next1, le)?;
-    // M01: Only treat efforts as absent when payload ends cleanly at next2; propagate truncation errors.
-    let efforts = if next2 >= body.len() {
-        Vec::new()
+    let (positions, next1) = cdr_f64_dyn_words(body, off, le)?;
+    let (velocities, next2) = cdr_f64_dyn_words(body, next1, le)?;
+    // M01: Omitted efforts are valid only at a clean end, not a truncated length.
+    let efforts = if next2 == body.len() {
+        &[][..]
     } else {
-        let (eff, _) = cdr_read_f64_dyn_array(body, next2, le)?;
-        eff
+        cdr_f64_dyn_words(body, next2, le)?.0
     };
+    Ok(JointStateView { header_ts: ts, le, arrays: [positions, velocities, efforts] })
+}
+
+fn cdr_values(words: &[[u8; 8]], le: bool) -> impl Iterator<Item = f64> + '_ {
+    words.iter().map(move |&w| if le { f64::from_le_bytes(w) } else { f64::from_be_bytes(w) })
+}
+
+pub fn decode_cdr_joint_state(msg_bytes: &[u8]) -> Result<DecodedJointState, &'static str> {
+    let mut joint_names = Vec::new();
+    let js = read_joint_state(msg_bytes, &mut joint_names, |s| String::from_utf8_lossy(s).into_owned())?;
+    let [positions, velocities, efforts] = js.arrays.map(|words| cdr_values(words, js.le).collect());
     Ok(DecodedJointState {
-        header_ts: ts,
+        header_ts: js.header_ts,
         joint_names,
         positions,
         velocities,
@@ -857,147 +840,141 @@ pub fn decode_cdr_joint_state(msg_bytes: &[u8]) -> Result<DecodedJointState, &'s
     })
 }
 
-pub fn write_joint_state_json(out: &mut String, js: &DecodedJointState) {
-    let dropped_nf = js.efforts.iter().filter(|v| !v.is_finite()).count();
-    let has_nf = !js.header_ts.is_finite()
-        || js.positions.iter().any(|v| !v.is_finite())
-        || js.velocities.iter().any(|v| !v.is_finite())
-        || dropped_nf > 0;
-    out.push_str("{\"k\":\"js\",\"ht\":");
-    json_push_f64(out, js.header_ts);
-    out.push_str(",\"jn\":[");
-    for (i, jn) in js.joint_names.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json_push_str(out, jn);
-    }
-    out.push_str("],\"p\":");
-    json_push_f64_slice(out, &js.positions);
-    out.push_str(",\"v\":");
-    json_push_f64_slice(out, &js.velocities);
-    out.push_str(",\"e\":");
-    json_push_f64_slice(out, &js.efforts);
-    if has_nf {
-        out.push_str(",\"nf\":true");
+fn append_state(
+    out: &mut LimitedJson<'_>,
+    header_ts: f64,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+    [positions, velocities, efforts]: [impl Iterator<Item = f64>; 3],
+) -> fmt::Result {
+    write!(out, "{{\"k\":\"js\",\"ht\":{},\"jn\":[", JsonFloat(header_ts))?;
+    write_names(out, names)?;
+    out.write_str("],\"p\":")?;
+    let pos_nf = write_floats(out, positions)?;
+    out.write_str(",\"v\":")?;
+    let vel_nf = write_floats(out, velocities)?;
+    out.write_str(",\"e\":")?;
+    let dropped_nf = write_floats(out, efforts)?;
+    if !header_ts.is_finite() || pos_nf + vel_nf + dropped_nf > 0 {
+        out.write_str(",\"nf\":true")?;
     }
     if dropped_nf > 0 {
-        use std::fmt::Write;
-        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+        write!(out, ",\"dnf\":{dropped_nf}")?;
     }
-    out.push('}');
+    out.write_char('}')
+}
+
+impl JointStateView<'_> {
+    fn append(&self, out: &mut LimitedJson<'_>, names: &[&[u8]]) -> fmt::Result {
+        append_state(
+            out,
+            self.header_ts,
+            names.iter().map(|name| String::from_utf8_lossy(name)),
+            self.arrays.map(|words| cdr_values(words, self.le)),
+        )
+    }
+}
+
+pub fn write_joint_state_json(out: &mut String, js: &DecodedJointState) {
+    let _ = append_state(
+        &mut LimitedJson { out, limit: usize::MAX },
+        js.header_ts,
+        &js.joint_names,
+        [&js.positions, &js.velocities, &js.efforts].map(|vals| vals.iter().copied()),
+    );
 }
 
 pub fn decode_cdr_joint_state_json(msg_bytes: &[u8]) -> Result<String, &'static str> {
-    let js = decode_cdr_joint_state(msg_bytes)?;
+    let mut names = Vec::new();
+    let js = read_joint_state(msg_bytes, &mut names, std::convert::identity)?;
     let mut out = String::with_capacity(256);
-    write_joint_state_json(&mut out, &js);
+    js.append(&mut LimitedJson { out: &mut out, limit: MAX_NATIVE_JSON_BYTES }, &names)
+        .map_err(|_| "JointState JSON exceeds safety cap")?;
     Ok(out)
 }
 
-fn decode_cdr_twist_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'static str> {
-    let (le, body) = parse_cdr_encap(msg_bytes)?;
-    if body.len() < 48 {
-        return Err("Truncated Twist CDR body");
-    }
-    let vx = cdr_f64_at(body, 0, le)?;
-    let vy = cdr_f64_at(body, 8, le)?;
-    let vz = cdr_f64_at(body, 16, le)?;
-    let ax = cdr_f64_at(body, 24, le)?;
-    let ay = cdr_f64_at(body, 32, le)?;
-    let az = cdr_f64_at(body, 40, le)?;
-    let dropped_nf = usize::from(!vz.is_finite())
-        + usize::from(!ax.is_finite())
-        + usize::from(!ay.is_finite());
-    let has_nf = !vx.is_finite() || !vy.is_finite() || !az.is_finite() || dropped_nf > 0;
-    out.push_str("{\"k\":\"tw\",\"vx\":");
-    json_push_f64(out, vx);
-    out.push_str(",\"vy\":");
-    json_push_f64(out, vy);
-    out.push_str(",\"az\":");
-    json_push_f64(out, az);
-    if has_nf {
-        out.push_str(",\"nf\":true");
-    }
-    if dropped_nf > 0 {
-        use std::fmt::Write;
-        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
-    }
-    out.push('}');
-    Ok(())
+// All three fixed-size schemas share the same six twist components. Parse
+// before writing so malformed CDR still falls back even near the JSON limit.
+struct Motion {
+    header_ts: Option<f64>,
+    odometry: Option<([f64; 7], f64)>,
+    twist: [f64; 6],
+    dropped_nf: usize,
 }
 
-fn decode_cdr_twist_stamped_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'static str> {
+fn read_motion(kind: u8, msg_bytes: &[u8]) -> Result<Motion, &'static str> {
     let (le, body) = parse_cdr_encap(msg_bytes)?;
-    let (ts, off) = cdr_read_header(body, 0, le, false)?;
-    let (tw, _) = cdr_read_f64_seq(body, off, 6, le)?;
-    let dropped_nf = usize::from(!tw[2].is_finite())
-        + usize::from(!tw[3].is_finite())
-        + usize::from(!tw[4].is_finite());
-    let has_nf = !ts.is_finite() || !tw[0].is_finite() || !tw[1].is_finite() || !tw[5].is_finite() || dropped_nf > 0;
-    out.push_str("{\"k\":\"tws\",\"ht\":");
-    json_push_f64(out, ts);
-    out.push_str(",\"vx\":");
-    json_push_f64(out, tw[0]);
-    out.push_str(",\"vy\":");
-    json_push_f64(out, tw[1]);
-    out.push_str(",\"az\":");
-    json_push_f64(out, tw[5]);
-    if has_nf {
-        out.push_str(",\"nf\":true");
-    }
-    if dropped_nf > 0 {
-        use std::fmt::Write;
-        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
-    }
-    out.push('}');
-    Ok(())
-}
-
-fn decode_cdr_odometry_json(out: &mut String, msg_bytes: &[u8]) -> Result<(), &'static str> {
-    let (le, body) = parse_cdr_encap(msg_bytes)?;
-    let (ts, off0) = cdr_read_header(body, 0, le, false)?;
-    let (_, off1) = cdr_read_str_lossy(body, off0, le)?;
-    let (pose, off2) = cdr_read_f64_seq(body, off1, 7, le)?;
-    let (pose_cov, off3) = cdr_read_f64_seq(body, off2, 36, le)?;
-    let (twist, off4) = cdr_read_f64_seq(body, off3, 6, le)?;
-    let twist_cov_nf = if off4 < body.len() {
-        let (twist_cov, _) = cdr_read_f64_seq(body, off4, 36, le)?;
-        twist_cov.iter().filter(|v| !v.is_finite()).count()
-    } else {
-        0
+    let (header_ts, mut off) = match kind {
+        SCHEMA_TWIST => (None, 0),
+        SCHEMA_TWIST_STAMPED | SCHEMA_ODOMETRY => {
+            let (ts, off) = cdr_read_header(body, 0, le, false)?;
+            (Some(ts), off)
+        }
+        _ => return Err("Unsupported schema"),
     };
-    let dropped_nf = pose[2..7].iter().filter(|v| !v.is_finite()).count()
-        + pose_cov.iter().filter(|v| !v.is_finite()).count()
-        + twist[2..5].iter().filter(|v| !v.is_finite()).count()
-        + twist_cov_nf;
-    let has_nf = !ts.is_finite()
-        || pose.iter().any(|v| !v.is_finite())
-        || !twist[0].is_finite()
-        || !twist[1].is_finite()
-        || !twist[5].is_finite()
-        || dropped_nf > 0;
-    out.push_str("{\"k\":\"odom\",\"ht\":");
-    json_push_f64(out, ts);
-    out.push_str(",\"pose\":");
-    json_push_f64_slice(out, &pose);
-    out.push_str(",\"cov0\":");
-    json_push_f64(out, pose_cov[0]);
-    out.push_str(",\"vx\":");
-    json_push_f64(out, twist[0]);
-    out.push_str(",\"vy\":");
-    json_push_f64(out, twist[1]);
-    out.push_str(",\"az\":");
-    json_push_f64(out, twist[5]);
-    if has_nf {
-        out.push_str(",\"nf\":true");
+    let mut dropped_nf = 0;
+    let odometry = if kind == SCHEMA_ODOMETRY {
+        let (_, after_child) = cdr_read_str_bytes(body, off, le)?;
+        let (pose, after_pose) = cdr_fixed_f64::<7>(body, after_child, le)?;
+        let (cov, after_cov) = cdr_f64_words(body, after_pose, 36)?;
+        off = after_cov;
+        // ABI v3 counts pose[2..] and the entire covariance, including cov0.
+        dropped_nf += pose[2..].iter().filter(|v| !v.is_finite()).count();
+        dropped_nf += cdr_values(cov, le).filter(|v| !v.is_finite()).count();
+        let cov0 = if le { f64::from_le_bytes(cov[0]) } else { f64::from_be_bytes(cov[0]) };
+        Some((pose, cov0))
+    } else {
+        None
+    };
+    let (twist, after_twist) = cdr_fixed_f64::<6>(body, off, le)?;
+    dropped_nf += twist[2..5].iter().filter(|v| !v.is_finite()).count();
+    if odometry.is_some() && after_twist < body.len() {
+        let (cov, _) = cdr_f64_words(body, after_twist, 36)?;
+        dropped_nf += cdr_values(cov, le).filter(|v| !v.is_finite()).count();
     }
-    if dropped_nf > 0 {
-        use std::fmt::Write;
-        let _ = write!(out, ",\"dnf\":{}", dropped_nf);
+    Ok(Motion { header_ts, odometry, twist, dropped_nf })
+}
+
+impl Motion {
+    fn append(&self, writer: &mut LimitedJson<'_>) -> fmt::Result {
+        // At most 12 shortest-round-trip f64s (or shorter tags) and fixed keys.
+        // Near the cap, check every fragment so an exact fit is still accepted.
+        const MAX_MOTION_BYTES: usize = 512;
+        if writer.limit.saturating_sub(writer.out.len()) < MAX_MOTION_BYTES {
+            return self.write_json(writer);
+        }
+        let start = writer.out.len();
+        self.write_json(writer.out)?;
+        debug_assert!(writer.out.len() - start <= MAX_MOTION_BYTES);
+        Ok(())
     }
-    out.push('}');
-    Ok(())
+
+    fn write_json(&self, out: &mut impl Write) -> fmt::Result {
+        let [vx, vy, _, _, _, az] = self.twist;
+        let mut has_nf = !vx.is_finite() || !vy.is_finite() || !az.is_finite() || self.dropped_nf != 0;
+        if let Some(ts) = self.header_ts {
+            if self.odometry.is_some() {
+                out.write_str("{\"k\":\"odom\",\"ht\":")?;
+            } else {
+                out.write_str("{\"k\":\"tws\",\"ht\":")?;
+            }
+            write!(out, "{}", JsonFloat(ts))?;
+            if let Some((pose, cov0)) = self.odometry {
+                out.write_str(",\"pose\":")?;
+                has_nf |= write_floats(out, pose.into_iter())? > 0;
+                write!(out, ",\"cov0\":{}", JsonFloat(cov0))?;
+            }
+        } else {
+            out.write_str("{\"k\":\"tw\"")?;
+        }
+        write!(out, ",\"vx\":{},\"vy\":{},\"az\":{}", JsonFloat(vx), JsonFloat(vy), JsonFloat(az))?;
+        if has_nf {
+            out.write_str(",\"nf\":true")?;
+        }
+        if self.dropped_nf > 0 {
+            write!(out, ",\"dnf\":{}", self.dropped_nf)?;
+        }
+        out.write_char('}')
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,21 +994,34 @@ pub fn walk_mcap_chunk_ros2_json(
     if channel_ids.len() != schema_kinds.len() {
         return Err("channel_ids and schema_kinds length mismatch");
     }
+    if channel_ids.len() > CHANNEL_COUNT {
+        return Err("Too many channel IDs");
+    }
+    // The small-table case avoids a 64 KiB allocation per chunk. For large
+    // tables cap lookup cost at O(1), preserving first-match semantics.
+    let lookup = if channel_ids.len() > 16 && max_messages != 0 && !chunk.is_empty() {
+        let mut table = vec![SCHEMA_UNKNOWN; CHANNEL_COUNT];
+        for (&id, &kind) in channel_ids.iter().zip(schema_kinds).rev() {
+            table[id as usize] = kind;
+        }
+        Some(table)
+    } else {
+        None
+    };
     let mut off: usize = 0;
     let total = chunk.len();
-    let mut out = String::with_capacity(1024.min(total.saturating_mul(2) + 64));
+    let mut out = String::with_capacity(1024);
+    let mut names = Vec::new();
     out.push_str("{\"records\":[");
-    let mut emitted: usize = 0;
     let mut msg_count: i64 = 0;
     let mut schema_or_channel_mutated = false;
-    use std::fmt::Write;
 
     while off < total {
         // H01: Enforce output JSON memory ceiling unconditionally on every record before appending.
-        if out.len().saturating_add(128) > MAX_CHUNK_JSON_BYTES {
+        if out.len().saturating_add(128) > MAX_NATIVE_JSON_BYTES {
             return Err("Decoded chunk JSON exceeds safety cap");
         }
-        if off.checked_add(9).map_or(true, |e| e > total) {
+        if total - off < 9 {
             return Err("Truncated MCAP record header in chunk");
         }
         let rec_at = off;
@@ -1048,23 +1038,20 @@ pub fn walk_mcap_chunk_ros2_json(
         let payload = &chunk[off..off + rlen];
         off += rlen;
 
-        if emitted > 0 {
+        if rec_at != 0 {
             out.push(',');
         }
-        emitted += 1;
+        if op == 0x05 && payload.len() < 22 {
+            return Err("Truncated MCAP Message record in chunk");
+        }
 
         if op == 0x03 || op == 0x04 {
             // Mid-chunk Schema/Channel definition invalidates the prebuilt channel_ids/schema_kinds table.
             schema_or_channel_mutated = true;
-            let _ = write!(out, "{{\"fb\":true,\"op\":{},\"at\":{},\"len\":{}}}", op, rec_at, rlen);
-            continue;
         }
         if op != 0x05 || schema_or_channel_mutated {
             let _ = write!(out, "{{\"fb\":true,\"op\":{},\"at\":{},\"len\":{}}}", op, rec_at, rlen);
             continue;
-        }
-        if payload.len() < 22 {
-            return Err("Truncated MCAP Message record in chunk");
         }
         // M03: max_messages == 0 decodes ZERO messages; negative means unlimited.
         if max_messages >= 0 && msg_count >= max_messages {
@@ -1074,6 +1061,15 @@ pub fn walk_mcap_chunk_ros2_json(
         msg_count += 1;
 
         let cid = u16::from_le_bytes([payload[0], payload[1]]);
+        let kind = match &lookup {
+            Some(table) => table[cid as usize],
+            None => channel_ids.iter().position(|&id| id == cid)
+                .map_or(SCHEMA_UNKNOWN, |i| schema_kinds[i]),
+        };
+        if !(SCHEMA_JOINT_STATE..=SCHEMA_ODOMETRY).contains(&kind) {
+            let _ = write!(out, "{{\"fb\":true,\"op\":5,\"at\":{rec_at},\"len\":{rlen}}}");
+            continue;
+        }
         let seq = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
         let log_ns = u64::from_le_bytes([
             payload[6], payload[7], payload[8], payload[9],
@@ -1085,71 +1081,25 @@ pub fn walk_mcap_chunk_ros2_json(
         ]);
         let msg_bytes = &payload[22..];
 
-        let mut kind = SCHEMA_UNKNOWN;
-        for (i, &id) in channel_ids.iter().enumerate() {
-            if id == cid {
-                kind = schema_kinds[i];
-                break;
-            }
-        }
-
-        let mut decoded_tmp = String::new();
-        let rem_cap = MAX_CHUNK_JSON_BYTES.saturating_sub(out.len().saturating_add(128));
-        // N-H01: Pre-check serialized element count budget before building temporary JSON buffers.
-        let ok = if rem_cap < 64 {
-            return Err("Decoded chunk JSON exceeds safety cap");
-        } else {
-            match kind {
-                SCHEMA_JOINT_TRAJECTORY => match decode_cdr_joint_trajectory(msg_bytes) {
-                    Ok(jt) => {
-                        let est_floats: usize = jt
-                            .points
-                            .iter()
-                            .map(|(p, v, a, e, _)| p.len() + v.len() + a.len() + e.len())
-                            .sum();
-                        if est_floats.saturating_mul(4) > rem_cap {
-                            return Err("Decoded chunk JSON exceeds safety cap");
-                        }
-                        write_joint_trajectory_json(&mut decoded_tmp, &jt);
-                        if decoded_tmp.len() > rem_cap {
-                            return Err("Decoded chunk JSON exceeds safety cap");
-                        }
-                        true
-                    }
-                    Err(_) => false,
-                },
-                SCHEMA_JOINT_STATE => match decode_cdr_joint_state(msg_bytes) {
-                    Ok(js) => {
-                        let est_floats = js.positions.len() + js.velocities.len() + js.efforts.len();
-                        if est_floats.saturating_mul(4) > rem_cap {
-                            return Err("Decoded chunk JSON exceeds safety cap");
-                        }
-                        write_joint_state_json(&mut decoded_tmp, &js);
-                        if decoded_tmp.len() > rem_cap {
-                            return Err("Decoded chunk JSON exceeds safety cap");
-                        }
-                        true
-                    }
-                    Err(_) => false,
-                },
-                SCHEMA_TWIST => decode_cdr_twist_json(&mut decoded_tmp, msg_bytes).is_ok(),
-                SCHEMA_TWIST_STAMPED => decode_cdr_twist_stamped_json(&mut decoded_tmp, msg_bytes).is_ok(),
-                SCHEMA_ODOMETRY => decode_cdr_odometry_json(&mut decoded_tmp, msg_bytes).is_ok(),
-                _ => false,
-            }
+        let mark = out.len();
+        let _ = write!(out, "{{\"cid\":{cid},\"seq\":{seq},\"log\":{log_ns},\"pub\":{pub_ns},\"at\":{rec_at},\"d\":");
+        // Leave space for the record and enclosing JSON delimiters. Write
+        // variable-size records in place and roll back on CDR fallback.
+        let mut writer = LimitedJson { out: &mut out, limit: MAX_NATIVE_JSON_BYTES - 3 };
+        let cap_error = "Decoded chunk JSON exceeds safety cap";
+        let decoded = match kind {
+            SCHEMA_JOINT_TRAJECTORY => decode_cdr_joint_trajectory(msg_bytes)
+                .map(|jt| append_trajectory(&mut writer, &jt)),
+            SCHEMA_JOINT_STATE => read_joint_state(msg_bytes, &mut names, std::convert::identity)
+                .map(|js| js.append(&mut writer, &names)),
+            _ => read_motion(kind, msg_bytes).map(|motion| motion.append(&mut writer)),
         };
-
-        if ok {
-            if out.len().saturating_add(decoded_tmp.len()).saturating_add(128) > MAX_CHUNK_JSON_BYTES {
-                return Err("Decoded chunk JSON exceeds safety cap");
-            }
-            let _ = write!(
-                out,
-                "{{\"cid\":{},\"seq\":{},\"log\":{},\"pub\":{},\"at\":{},\"d\":{}}}",
-                cid, seq, log_ns, pub_ns, rec_at, decoded_tmp
-            );
+        if let Ok(written) = decoded {
+            written.map_err(|_| cap_error)?;
+            out.push('}');
         } else {
-            let _ = write!(out, "{{\"fb\":true,\"op\":5,\"at\":{},\"len\":{}}}", rec_at, rlen);
+            out.truncate(mark);
+            let _ = write!(out, "{{\"fb\":true,\"op\":5,\"at\":{rec_at},\"len\":{rlen}}}");
         }
     }
 
@@ -1164,10 +1114,315 @@ mod tests {
     fn hex(bytes: &[u8]) -> String {
         let mut s = String::with_capacity(bytes.len() * 2);
         for b in bytes {
-            use std::fmt::Write;
             let _ = write!(s, "{:02x}", b);
         }
         s
+    }
+
+    #[test]
+    fn cdr_array_endianness_alignment_and_truncation() {
+        let patterns = [
+            0, 1, 1 << 63, f64::MIN_POSITIVE.to_bits(), f64::MAX.to_bits(),
+            f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(), 0x7ff0_0000_0000_0001,
+        ];
+        for le in [true, false] {
+            let mut body = vec![0; 8];
+            for bits in patterns {
+                body.extend(if le { bits.to_le_bytes() } else { bits.to_be_bytes() });
+            }
+            for off in 1..=8 {
+                let (fixed, end) = cdr_fixed_f64::<8>(&body, off, le).unwrap();
+                assert_eq!(fixed.map(f64::to_bits), patterns);
+                assert_eq!(end, body.len());
+                let (dynamic, end) = cdr_read_f64_seq(&body, off, 8, le).unwrap();
+                assert_eq!(dynamic.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), patterns);
+                assert_eq!(end, body.len());
+                for n in 0..body.len() {
+                    assert!(cdr_fixed_f64::<8>(&body[..n], off, le).is_err());
+                    assert!(cdr_read_f64_seq(&body[..n], off, 8, le).is_err());
+                }
+            }
+            assert!(cdr_read_f64_seq(&body, 0, usize::MAX, le).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_trajectory_and_lossy_joint_state_utf8() {
+        let mut msg = vec![0, 1, 0, 0];
+        msg.extend([0; 8]);
+        msg.extend(1u32.to_le_bytes());
+        msg.extend([0; 4]);
+        msg.extend(1u32.to_le_bytes());
+        msg.extend(3u32.to_le_bytes());
+        msg.extend([0xc0, 0xaf, 0, 0]);
+        msg.extend([0; 8]);
+        assert_eq!(decode_cdr_joint_trajectory(&msg).err(), Some("Invalid UTF-8 in CDR string"));
+        let js = decode_cdr_joint_state(&msg).unwrap();
+        assert_eq!(js.joint_names, ["\u{fffd}\u{fffd}"]);
+        for width in [MAX_CDR_STR_LEN, MAX_CDR_STR_LEN + 1] {
+            let mut bytes = (width as u32).to_le_bytes().to_vec();
+            bytes.extend(vec![b'x'; width - 1]);
+            bytes.push(0);
+            assert_eq!(cdr_read_strict_str(&bytes, 0, true).is_ok(), width == MAX_CDR_STR_LEN);
+        }
+    }
+
+    #[test]
+    fn joint_state_borrowed_and_owned_agree_on_invalid_names_and_ieee_values() {
+        for name in [&b"\x80"[..], b"\xc0\x80", b"\xed\xa0\x80", b"\xf0\x9f\x92", b"\xf4\x90\x80\x80"] {
+            let mut msg = vec![0, 1, 0, 0];
+            msg.extend([0; 8]);
+            msg.extend(1u32.to_le_bytes());
+            msg.extend([0; 4]);
+            msg.extend(1u32.to_le_bytes());
+            msg.extend((name.len() as u32 + 1).to_le_bytes());
+            msg.extend(name);
+            msg.push(0);
+            msg.resize(msg.len().next_multiple_of(4), 0);
+            for vals in [
+                [f64::MIN, f64::MAX, -0.0],
+                [f64::from_bits(1), -f64::MIN_POSITIVE, f32::MAX as f64],
+                [f64::NEG_INFINITY, f64::INFINITY, f64::from_bits(0x7ff0_0000_0000_0001)],
+            ] {
+                msg.extend(3u32.to_le_bytes());
+                msg.resize(4 + (msg.len() - 4).next_multiple_of(8), 0);
+                msg.extend(vals.into_iter().flat_map(f64::to_le_bytes));
+            }
+            assert_eq!(decode_cdr_joint_trajectory(&msg).err(), Some("Invalid UTF-8 in CDR string"));
+            let owned = decode_cdr_joint_state(&msg).unwrap();
+            assert_eq!(owned.joint_names, [String::from_utf8_lossy(name)]);
+            let mut expected = String::new();
+            write_joint_state_json(&mut expected, &owned);
+            assert_eq!(decode_cdr_joint_state_json(&msg).unwrap(), expected);
+            assert!(expected.contains(r#""p":[-1.7976931348623157e308,1.7976931348623157e308,-0.0]"#));
+            assert!(expected.ends_with(r#""e":[{"__nf":"-inf"},{"__nf":"inf"},{"__nf":"nan"}],"nf":true,"dnf":3}"#));
+            msg.pop();
+            assert_eq!(decode_cdr_joint_state_json(&msg), Err("Truncated CDR float64 sequence"));
+        }
+    }
+
+    #[test]
+    fn json_float_round_trips_extreme_f32_and_f64_bits() {
+        let singles = [
+            f32::MIN, -f32::MIN_POSITIVE, -f32::from_bits(1), -0.0, 0.0,
+            f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX,
+        ];
+        let doubles = [
+            f64::MIN, -f64::MIN_POSITIVE, -f64::from_bits(1), -0.0, 0.0,
+            f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX,
+        ];
+        for v in doubles.into_iter().chain(singles.map(f64::from)) {
+            let json = JsonFloat(v).to_string();
+            assert_eq!(json.parse::<f64>().unwrap().to_bits(), v.to_bits());
+            assert_eq!(json, format!("{v:?}"));
+        }
+    }
+
+    #[test]
+    fn trajectory_point_count_boundaries_and_trailing_padding() {
+        let mut msg = vec![0, 1, 0, 0];
+        msg.extend([0; 8]);
+        msg.extend(1u32.to_le_bytes());
+        msg.extend([0; 8]); // frame ID, padding, zero joint names
+        for count in [0, MAX_CDR_TRAJ_POINTS, MAX_CDR_TRAJ_POINTS + 1] {
+            let mut data = msg.clone();
+            data.extend((count as u32).to_le_bytes());
+            data.resize(data.len() + count * 24, 0);
+            for pad in 0..=4 {
+                assert_eq!(
+                    decode_cdr_joint_trajectory(&data).is_ok(),
+                    count <= MAX_CDR_TRAJ_POINTS && pad <= 3
+                );
+                data.push(0);
+            }
+        }
+    }
+
+    #[test]
+    fn trajectory_budget_counts_escaped_names_and_float_extremes() {
+        let jt = DecodedJointTrajectory {
+            header_ts: -0.0,
+            joint_names: vec!["\u{1}界\"\\".to_string()],
+            points: vec![(vec![f64::MAX, f64::from_bits(1)], vec![], vec![], vec![], 1)],
+            last_dur_ns: 1,
+        };
+        let mut expected = String::new();
+        write_joint_trajectory_json(&mut expected, &jt);
+        assert!(expected.len() < 160);
+        assert!(expected.contains(r#""ht":-0.0"#));
+        assert!(expected.contains(r#"\u0001界\"\\"#));
+        for limit in 0..=expected.len() {
+            let mut out = String::new();
+            let result = append_trajectory(&mut LimitedJson { out: &mut out, limit }, &jt);
+            assert_eq!(result.is_ok(), limit == expected.len());
+            assert!(out.len() <= limit);
+        }
+    }
+
+    #[test]
+    fn joint_state_count_limits_precede_allocation() {
+        let mut msg = vec![0, 1, 0, 0];
+        msg.extend([0; 8]);
+        msg.extend(1u32.to_le_bytes());
+        msg.extend([0; 4]);
+        let mut names = msg.clone();
+        names.extend((MAX_CDR_JOINTS as u32 + 1).to_le_bytes());
+        names.resize(names.len() + 8 * (MAX_CDR_JOINTS + 1), 0);
+        assert_eq!(
+            decode_cdr_joint_state(&names).err(),
+            Some("Invalid JointState name array length in CDR payload")
+        );
+        msg.extend(0u32.to_le_bytes());
+        for n in [MAX_CDR_JOINTS, MAX_CDR_JOINTS + 1] {
+            let mut positions = msg.clone();
+            positions.extend((n as u32).to_le_bytes());
+            positions.resize(positions.len() + n * 8 + 4, 0);
+            assert_eq!(decode_cdr_joint_state(&positions).is_ok(), n == MAX_CDR_JOINTS);
+        }
+        msg.extend(u32::MAX.to_le_bytes());
+        assert!(decode_cdr_joint_state(&msg).is_err());
+    }
+
+    #[test]
+    fn chunk_table_preserves_first_match_budget_and_mutation_fallback() {
+        let mut ids: Vec<u16> = (0..32).collect();
+        let mut kinds = vec![SCHEMA_TWIST; ids.len()];
+        ids.push(31);
+        kinds.push(SCHEMA_UNKNOWN);
+        let mut msg = vec![5];
+        msg.extend(74u64.to_le_bytes());
+        msg.extend(31u16.to_le_bytes());
+        msg.extend([0; 20]);
+        msg.extend([0, 1, 0, 0]);
+        msg.extend([0; 48]);
+        let mut chunk = msg.repeat(2);
+        chunk.extend([4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        chunk.extend(msg);
+        for (budget, count) in [(-1, 2), (0, 0), (1, 1), (2, 2)] {
+            let out = walk_mcap_chunk_ros2_json(&chunk, &ids, &kinds, budget).unwrap();
+            assert_eq!(out.matches(r#""k":"tw""#).count(), count);
+            assert_eq!(out.matches(r#""fb":true"#).count(), 4 - count);
+        }
+        chunk.extend([5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(walk_mcap_chunk_ros2_json(&chunk, &ids, &kinds, 0).is_err());
+        assert!(walk_mcap_chunk_ros2_json(&[0xff; 9], &[], &[], -1).is_err());
+    }
+
+    #[test]
+    fn truncated_protobuf_varints_fall_back_without_consuming_the_next_record() {
+        fn message(id: u16, data: &[u8]) -> Vec<u8> {
+            let mut rec = vec![5];
+            rec.extend((data.len() as u64 + 22).to_le_bytes());
+            rec.extend(id.to_le_bytes());
+            rec.extend([0xff; 20]);
+            rec.extend(data);
+            rec
+        }
+        // Protobuf is opaque to the walker. Its Python decoder needs exactly
+        // the original payload range even when the last byte is a continuation.
+        let mut ids: Vec<_> = (0..=u16::MAX).collect();
+        let mut kinds = vec![SCHEMA_UNKNOWN; CHANNEL_COUNT];
+        kinds[u16::MAX as usize] = SCHEMA_TWIST;
+        let mut twist = vec![0, 1, 0, 0];
+        twist.extend([0; 48]);
+        let good = message(u16::MAX, &twist);
+        for width in 1..=10 {
+            let mut bad = vec![8];
+            bad.extend(vec![0x80; width]);
+            let mut chunk = message(0, &bad);
+            let at = chunk.len();
+            chunk.extend(&good);
+            let json = walk_mcap_chunk_ros2_json(&chunk, &ids, &kinds, i64::MAX).unwrap();
+            assert!(json.starts_with(&format!(
+                "{{\"records\":[{{\"fb\":true,\"op\":5,\"at\":0,\"len\":{}}},{{\"cid\":65535,", at - 9
+            )));
+            assert!(json.contains(&format!(
+                "\"seq\":4294967295,\"log\":18446744073709551615,\"pub\":18446744073709551615,\"at\":{at},\"d\":"
+            )));
+        }
+        ids.push(0);
+        kinds.push(SCHEMA_UNKNOWN);
+        assert_eq!(walk_mcap_chunk_ros2_json(&good, &ids, &kinds, -1), Err("Too many channel IDs"));
+    }
+
+    #[test]
+    fn big_endian_motion_exact_fit_and_truncated_optional_covariance() {
+        let mut msg = vec![0, 0, 0, 0];
+        msg.extend((-1i32).to_be_bytes());
+        msg.extend(500_000_000u32.to_be_bytes());
+        msg.extend(1u32.to_be_bytes());
+        msg.extend([0; 4]);
+        msg.extend(1u32.to_be_bytes());
+        msg.extend([0; 4]);
+        let mut values = [f64::MIN; 85];
+        for idx in [0, 2, 7, 42, 45, 84] {
+            values[idx] = f64::INFINITY;
+        }
+        msg.extend(values.into_iter().flat_map(f64::to_be_bytes));
+        let full = motion_json(SCHEMA_ODOMETRY, &msg);
+        assert!(full.starts_with(r#"{"k":"odom","ht":-0.5,"pose":[{"__nf":"inf"}"#));
+        assert!(full.ends_with(r#""nf":true,"dnf":5}"#));
+        let odom = read_motion(SCHEMA_ODOMETRY, &msg).unwrap();
+        for limit in 0..=full.len() {
+            let mut out = String::new();
+            let result = odom.append(&mut LimitedJson { out: &mut out, limit });
+            assert_eq!(result.is_ok(), limit == full.len());
+            assert!(out.len() <= limit);
+            if result.is_ok() {
+                assert_eq!(out, full);
+            }
+        }
+        let without = msg.len() - 36 * 8;
+        assert!(motion_json(SCHEMA_ODOMETRY, &msg[..without]).ends_with(r#""dnf":4}"#));
+        for end in without + 1..msg.len() {
+            assert_eq!(read_motion(SCHEMA_ODOMETRY, &msg[..end]).err(), Some("Truncated CDR float64 sequence"));
+        }
+    }
+
+    #[test]
+    fn lerobot_quantiles_preserve_order_even_median_and_interpolated_p99() {
+        // Steps 1, 4, 2, 3, 6, 5. At dt = 0.5, absolute jerks are 40, 24, 16, 32.
+        let actions: Vec<u8> = [0.0, 1.0, 5.0, 7.0, 10.0, 16.0, 21.0]
+            .into_iter().flat_map(f64::to_le_bytes).collect();
+        let run = || lerobot_kinematics_json(
+            &actions, 7, 1, &[], 0, &[0; 7], &[0, 1, 2, 3, 4, 5, 6], &[0; 7], &[0; 7],
+            &[0; 7], &[0., 0.5, 1., 1.5, 2., 2.5, 3.], &[1; 7], &[0], 1., 1.,
+        ).unwrap();
+        let json = run();
+        assert_eq!(json, run());
+        assert!(json.contains(r#""median_step_l2":3.5,"unit_basis_norm_step":true"#));
+        assert!(json.contains(r#""p99_arm_jerk_rad_s3":39.8,"duplicate_frame_pct":0.0"#));
+        let steps = [1, 4, 2, 3, 6, 5].iter().enumerate().map(|(i, delta)| {
+            format!(r#"{{"idx":{},"delta_l2":{delta}.0,"threshold":17.5}}"#, i + 1)
+        }).collect::<Vec<_>>().join(",");
+        assert!(json.ends_with(&format!(r#""flagged_steps":[],"step_series":[{steps}]}}"#)));
+    }
+
+    #[test]
+    fn lerobot_rejects_inconsistent_shapes_without_reading_rows() {
+        let kin = |states: &[u8], indices: &[u32]| {
+            lerobot_kinematics_json(
+                &[0; 8],
+                1,
+                1,
+                states,
+                0,
+                &[0],
+                &[0],
+                &[0],
+                &[0],
+                &[0],
+                &[0.0],
+                &[0],
+                indices,
+                1.0,
+                1.0,
+            )
+        };
+        assert!(kin(&[], &[0]).is_ok());
+        assert!(kin(&[1], &[0]).is_err());
+        assert!(kin(&[], &[0, 0]).is_err());
+        assert!(kin(&[], &[u32::MAX]).is_err());
     }
 
     #[test]
@@ -1275,6 +1530,13 @@ mod tests {
         assert!(out.contains("\"code\":\"P06\""), "{}", out);
     }
 
+    fn motion_json(kind: u8, msg: &[u8]) -> String {
+        let mut out = String::new();
+        read_motion(kind, msg).unwrap()
+            .append(&mut LimitedJson { out: &mut out, limit: MAX_NATIVE_JSON_BYTES }).unwrap();
+        out
+    }
+
     #[test]
     fn test_nf_flag_emitted_only_when_nonfinite() {
         // Finite JointState -> no "nf" key
@@ -1320,16 +1582,14 @@ mod tests {
         for v in [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.5] {
             tw_ok.extend_from_slice(&v.to_le_bytes());
         }
-        let mut s_tw_ok = String::new();
-        decode_cdr_twist_json(&mut s_tw_ok, &tw_ok).unwrap();
+        let s_tw_ok = motion_json(SCHEMA_TWIST, &tw_ok);
         assert!(!s_tw_ok.contains("\"nf\""), "{}", s_tw_ok);
 
         let mut tw_inf = vec![0x00, 0x01, 0x00, 0x00];
         for v in [f64::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.5] {
             tw_inf.extend_from_slice(&v.to_le_bytes());
         }
-        let mut s_tw_inf = String::new();
-        decode_cdr_twist_json(&mut s_tw_inf, &tw_inf).unwrap();
+        let s_tw_inf = motion_json(SCHEMA_TWIST, &tw_inf);
         assert!(s_tw_inf.contains("\"nf\":true"), "{}", s_tw_inf);
 
         // Finite vs non-finite Odometry
@@ -1351,12 +1611,10 @@ mod tests {
             cdr.extend_from_slice(&body);
             cdr
         };
-        let mut s_odom_ok = String::new();
-        decode_cdr_odometry_json(&mut s_odom_ok, &build_odom(0.1)).unwrap();
+        let s_odom_ok = motion_json(SCHEMA_ODOMETRY, &build_odom(0.1));
         assert!(!s_odom_ok.contains("\"nf\""), "{}", s_odom_ok);
         assert!(!s_odom_ok.contains("\"dnf\""), "{}", s_odom_ok);
-        let mut s_odom_nf = String::new();
-        decode_cdr_odometry_json(&mut s_odom_nf, &build_odom(f64::NEG_INFINITY)).unwrap();
+        let s_odom_nf = motion_json(SCHEMA_ODOMETRY, &build_odom(f64::NEG_INFINITY));
         assert!(s_odom_nf.contains("\"nf\":true"), "{}", s_odom_nf);
         assert!(s_odom_nf.contains("\"dnf\":1"), "{}", s_odom_nf);
     }

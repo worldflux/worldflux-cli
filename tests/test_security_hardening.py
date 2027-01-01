@@ -132,3 +132,118 @@ def test_mcp_stdio_rejects_bad_content_length_and_header_overflow() -> None:
     assert serve_mcp_stdio(io.BytesIO(dup_cl), out_buf) == 0
     reply = json.loads(out_buf.getvalue().decode("utf-8").split("\r\n\r\n", 1)[1])
     assert reply["error"]["code"] == -32600
+
+
+@pytest.mark.parametrize("alias", ["input", "key", "token", "default"])
+def test_sign_rejects_output_aliases_before_publication(tmp_path, capsys, alias):
+    from worldflux_cli.cli import run_cli
+
+    target = tmp_path / "input"
+    token = tmp_path / "offline.tsr"
+    key = tmp_path / ("input.sig.json" if alias == "default" else "key")
+    for path in (target, key, token):
+        path.write_bytes(b"synthetic fixture")
+    args = ["sign", str(target), "--key-file", str(key)]
+    if alias == "token":
+        args.extend(["--tsa-token", str(token), "--out", str(token)])
+    elif alias == "input":
+        args.extend(["--out", str(target)])
+    elif alias == "key":
+        link = tmp_path / "key-link"
+        link.hardlink_to(key)
+        args.extend(["--out", str(link)])
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    assert run_cli(args) == 2
+    assert "replace an input" in json.loads(capsys.readouterr().out)["error"]
+    assert all(path.read_bytes() == contents for path, contents in before.items())
+
+
+@pytest.mark.parametrize("field", ["signature", "target_sha256"])
+def test_verify_sig_nonascii_fields_preserve_verification_result(tmp_path, capsys, field):
+    from worldflux_cli.cli import run_cli
+
+    target, key, signature = tmp_path / "input", tmp_path / "key", tmp_path / "sig.json"
+    target.write_bytes(b"test")
+    key.write_bytes(b"synthetic")
+    assert run_cli(["sign", str(target), "--key-file", str(key), "--out", str(signature)]) == 0
+    capsys.readouterr()
+    envelope = json.loads(signature.read_bytes())
+    envelope[field] = "非ASCII"
+    signature.write_text(json.dumps(envelope), encoding="utf-8")
+    assert run_cli(["verify-sig", str(target), str(signature), "--key-file", str(key)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["verified"]
+    assert result["signature_valid"] is (field != "signature")
+    assert result["sha256_match"] is (field != "target_sha256")
+
+
+def test_verify_oversized_envelope_is_rejected_before_read(tmp_path, capsys):
+    from worldflux_cli.cli import run_cli
+    from worldflux_cli.mcap_parser import read_bounded_input_bytes
+
+    target, key, signature = tmp_path / "input", tmp_path / "key", tmp_path / "sig.json"
+    target.write_bytes(b"test")
+    key.write_bytes(b"synthetic")
+    with signature.open("wb") as stream:
+        stream.truncate(32 * 1024**2 + 1)
+    with patch("worldflux_cli.cli.read_bounded_input_bytes", wraps=read_bounded_input_bytes) as read:
+        assert run_cli(["verify-sig", str(target), str(signature), "--key-file", str(key)]) == 2
+        assert read.call_count == 1
+    assert not json.loads(capsys.readouterr().out)["verified"]
+
+
+def test_signer_receives_the_exact_hashed_snapshot(tmp_path, monkeypatch):
+    from worldflux_cli import cli
+
+    target, key, output = tmp_path / "input", tmp_path / "key", tmp_path / "out"
+    target.write_bytes(b"before")
+    key.write_text(cli._encode_single_pem(cli._ED25519_OID_DER, "PRIVATE KEY"))
+    monkeypatch.setattr(cli.shutil, "which", lambda *_: "openssl")
+    inputs = []
+
+    def run(args, **kwargs):
+        target.write_bytes(b"after")
+        path = Path(args[args.index("-in") + 1])
+        inputs.append(path)
+        assert path.read_bytes() == b"before"
+        return subprocess.CompletedProcess(args, 0, stdout=b"mock signature")
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert cli.run_cli(["sign", str(target), "--key-file", str(key), "--algorithm", "ed25519",
+                        "--out", str(output)]) == 0
+    assert not inputs[0].parent.exists()
+    assert json.loads(output.read_bytes())["target_sha256"] == hashlib.sha256(b"before").hexdigest()
+
+
+@pytest.mark.parametrize("kind", ["sign", "verify", "timestamp"])
+def test_openssl_temporary_files_cleaned_up_on_write_failure(tmp_path, monkeypatch, kind):
+    from worldflux_cli import cli
+
+    target, key, sig = tmp_path / "input", tmp_path / "key", tmp_path / "signature"
+    target.write_bytes(b"test")
+    key.write_text(cli._encode_single_pem(cli._ED25519_OID_DER, "PRIVATE KEY"))
+    if kind == "verify":
+        key.write_text(cli._encode_single_pem(cli._ED25519_SPKI_PREFIX + bytes(32), "PUBLIC KEY"))
+        sig.write_text(json.dumps({"schema": "worldflux-sig-v1", "algorithm": "ed25519"}))
+    monkeypatch.setattr(cli.shutil, "which", lambda *_: "openssl")
+    monkeypatch.setattr(cli.tempfile, "tempdir", str(tmp_path))
+    before = set(tmp_path.iterdir())
+    failed = []
+    write_bytes = Path.write_bytes
+
+    def fail(path, data):
+        if path.name in ("response.tsr", "data"):
+            failed.append(path)
+            write_bytes(path, b"partial")
+            raise OSError("disk full")
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail)
+    if kind == "timestamp":
+        with pytest.raises(OSError, match="disk full"):
+            _verify_openssl_ts(b"test", bytes(32), key)
+    elif kind == "sign":
+        assert cli.run_cli(["sign", str(target), "--key-file", str(key), "--algorithm", "ed25519"]) == 2
+    else:
+        assert cli.run_cli(["verify-sig", str(target), str(sig), "--key-file", str(key)]) == 2
+    assert failed and set(tmp_path.iterdir()) == before

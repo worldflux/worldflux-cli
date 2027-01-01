@@ -270,3 +270,55 @@ def test_queue_is_bounded_and_cancellation_drops_queued_and_active_outputs(monke
     assert "queue full" in responses[0]["error"]["message"]
     assert "Duplicate" in responses[1]["error"]["message"]
     assert responses[-1]["result"] == {}
+
+
+def test_oversized_json_with_carriage_returns_cannot_split_into_two_requests(monkeypatch):
+    monkeypatch.setattr(mcp, "_MAX_MCP_FRAME_BYTES", 128)
+    head = line(request("ping", 1)).rstrip(b"\n")
+    stream = head.ljust(130, b"\r") + line(request("ping", 2)) + line(request("ping", 3))
+    out = io.BytesIO()
+    mcp.serve_mcp_stdio(io.BytesIO(stream), out)
+    replies = [json.loads(row) for row in out.getvalue().splitlines()]
+    assert len(replies) == 2
+    assert replies[0]["error"]["code"] == -32600
+    assert replies[1]["id"] == 3
+
+
+@pytest.mark.parametrize("padding", [50, 200])
+def test_content_length_header_budget_includes_padding_and_terminators(monkeypatch, padding):
+    monkeypatch.setattr(mcp, "_MAX_MCP_HEADER_BYTES", 48)
+    monkeypatch.setattr(mcp, "_MAX_MCP_FRAME_BYTES", 128)
+    body = line(tool("worldflux_doctor", {}))
+    header = f"Content-Length: {len(body)}".encode().ljust(padding) + b"\r\n\r\n"
+    output = io.BytesIO()
+    mcp.serve_mcp_stdio(
+        io.BytesIO(header + body), output, tool_executor=lambda *_: pytest.fail("ran body")
+    )
+    assert json.loads(output.getvalue().split(b"\r\n\r\n")[1])["error"]["code"] == -32600
+
+
+def test_mcp_text_limit_measures_utf8_bytes_and_bounds_error_details(monkeypatch):
+    monkeypatch.setattr(mcp, "_MAX_TOOL_TEXT_SIZE", 120)
+    call = tool("worldflux_doctor", {})
+    for size, failed in [(40, False), (41, True)]:
+        reply = mcp.handle_mcp_message(call, tool_executor=lambda *_: ("界" * size, False))
+        assert reply["result"]["isError"] is failed
+
+    def failed_call(*args):
+        raise ValueError("界" * 200)
+
+    result = mcp.handle_mcp_message(call, tool_executor=failed_call)["result"]
+    assert result["isError"] and len(result["content"][0]["text"].encode()) <= 120
+
+
+def test_mcp_disallows_special_files_before_starting_cli(tmp_path, monkeypatch):
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX FIFO")
+    pipe = tmp_path / "data.onnx"
+    os.mkfifo(pipe)
+    monkeypatch.setattr(mcp, "_invoke_cli", lambda *_a, **_k: pytest.fail("opened pipe"))
+    message = tool("worldflux_inspect_onnx", {"model_path": str(pipe)})
+    result = mcp.handle_mcp_message(message, allowed_root=tmp_path)["result"]
+    assert result["isError"] and "regular file" in result["content"][0]["text"]

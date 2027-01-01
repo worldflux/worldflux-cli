@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import asdict
-import errno
 import hashlib
 import hmac
 import json
@@ -22,6 +21,13 @@ import time
 from typing import Any, Sequence
 
 from . import __version__, mcap_parser as _container_parser
+from .report_io import (
+    _atomic_write_text,
+    _build_verify_cmd,
+    _guard_report_destinations,
+    _markdown_command,
+    _safe_sh_quote,
+)
 from .chunk_audit import audit_action_chunks
 from .curation import curate_frames, export_clean_curated_jsonl
 from .lerobot_audit import parse_episode_spec
@@ -53,6 +59,7 @@ from .onnx_inspector import inspect_onnx_file
 from .rfc3161 import parse_and_verify_timestamp_response, request_timestamp_token
 from .sim_check import check_sim_to_real_configs, parse_sim_artifact
 from .mod_gate import (
+    _deliverable_files,
     build_client_deliverable_bundle,
     evaluate_substantial_modification,
     render_mod_gate_html,
@@ -502,43 +509,6 @@ def _md_inline(val: str) -> str:
     return str(val).replace("\r", " ").replace("\n", " ").replace("`", "'").replace("|", "\\|")
 
 
-def _safe_sh_quote(val: str) -> str:
-    return shlex.quote(str(val).replace("\r", " ").replace("\n", " "))
-
-
-def _markdown_command(command: str) -> str:
-    """Keep quoted filenames intact in a code span, even when they contain backticks."""
-    marker = "`" * (1 + max((len(value) for value in re.findall(r"`+", command)), default=0))
-    return f"{marker}{command}{marker}"
-
-
-def _build_verify_cmd(
-    file_name: str,
-    receipt_sha256: str,
-    policy: SafetyPolicy,
-    *,
-    policy_path: Path | None = None,
-    perturbations: Sequence[str] | None = None,
-    ignore_non_kinematic: bool = False,
-) -> str:
-    source = f"./{file_name}" if file_name.startswith("-") else file_name
-    parts = [f"worldflux verify {_safe_sh_quote(source)} --receipt {receipt_sha256}"]
-    if policy_path is not None:
-        # A shared report should not disclose the operator's absolute home path.
-        name = policy_path.name if policy_path.is_absolute() or ".." in policy_path.parts else str(policy_path)
-        parts.append(f"--policy {_safe_sh_quote('./' + name if name.startswith('-') else name)}")
-    elif POLICY_PROFILES.get(policy.name) != policy:
-        parts.append("--policy worldflux.toml")
-    elif policy.name != "iso15066":
-        parts.append(f"--profile {_safe_sh_quote(policy.name)}")
-    clean_perturbs = [str(p).strip() for p in (perturbations or ()) if str(p).strip()]
-    if clean_perturbs:
-        parts.append(f"--perturb {_safe_sh_quote(','.join(clean_perturbs))}")
-    if ignore_non_kinematic:
-        parts.append("--ignore-non-kinematic")
-    return " ".join(parts)
-
-
 def _safe_bundle_path(bundle_dir: Path, fname: str) -> Path | None:
     if not fname:
         return None
@@ -572,92 +542,6 @@ def _compute_manifest_bundle_sha256(manifest_obj: dict[str, object]) -> str:
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-
-
-def _guard_report_destinations(args: argparse.Namespace) -> None:
-    """Protect source recordings, sidecars and policies from report path aliases."""
-    outputs = [
-        path for key in ("out", "json", "report", "sarif", "junit", "csv", "export_repro", "export_fixes")
-        if isinstance(path := getattr(args, key, None), Path)
-    ]
-    if not outputs:
-        return
-    source_args = ("input", "baseline", "candidate", "policy", "policy_base", "policy_cand",
-                   "baseline_meta", "candidate_meta", "input_contract", "manifest", "requirements", "previous",
-                   "source", "target", "contract", "acceptance")
-    inputs = [value for name in source_args if isinstance(value := getattr(args, name, None), Path)]
-    if not getattr(args, "policy", None) and not getattr(args, "profile", None):
-        local_policy = Path.cwd() / "worldflux.toml"
-        if local_policy.is_file():
-            inputs.append(local_policy)
-    for path in getattr(args, "inputs", []):
-        if path.is_dir():
-            if any(target.exists() for target in outputs):
-                inputs.extend(item for item in path.iterdir() if item.is_file()
-                              and item.suffix.lower() in {".mcap", ".db3", ".bag", ".parquet", ".json", ".jsonl", ".csv"})
-        else:
-            inputs.append(path)
-    for name in ("baseline", "candidate", "input"):
-        path = getattr(args, name, None)
-        if isinstance(path, Path):
-            inputs.extend((Path(f"{path}.meta.json"), path.with_suffix(".meta.json")))
-    for target in outputs:
-        resolved = target.resolve()
-        exists = target.exists()
-        if any(resolved == path.resolve() or (exists and path.exists() and target.samefile(path)) for path in inputs):
-            raise ValueError("Inputs and report destinations must be different files.")
-        inputs.append(target)
-
-
-def _atomic_write_text(
-    path: Path,
-    content: str,
-    *,
-    encoding: str = "utf-8",
-    newline: str | None = None,
-) -> None:
-    """Atomically write UTF-8 text via temp file + fsync + replace; refuse directories."""
-    if path.exists() and path.is_dir():
-        raise IsADirectoryError(f"Destination path is a directory, expected a file path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            newline=newline,
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        for attempt in range(3):
-            try:
-                os.replace(tmp_path, path)
-                tmp_path = None
-                break
-            except PermissionError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-            except OSError as exc:
-                if exc.errno == errno.EXDEV:
-                    raise OSError(
-                        errno.EXDEV,
-                        f"Atomic replace crossed filesystem boundaries for '{path}'; "
-                        "place destination on a single filesystem volume (existing file kept intact).",
-                    ) from exc
-                raise
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
@@ -1694,6 +1578,7 @@ def _cmd_audit_gate(args: argparse.Namespace) -> int:
 
 
 def _cmd_mod_gate(args: argparse.Namespace) -> int:
+    _guard_report_destinations(args)
     baseline_path: Path = args.baseline
     candidate_path: Path = args.candidate
     if not baseline_path.exists():
@@ -2070,6 +1955,9 @@ def _cmd_quickstart(args: argparse.Namespace) -> int:
 
 
 def _cmd_client_deliverable(args: argparse.Namespace) -> int:
+    _guard_report_destinations(args, [
+        args.out_dir / name for name in _deliverable_files(args.baseline is not None)
+    ])
     input_path: Path = args.input
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
@@ -2625,8 +2513,8 @@ def _measure_onnx_latency(
 
 
 def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
+    report = inspect_onnx_file(args.input, report_path=getattr(args, "json", None))
     if bool(getattr(args, "measure", False)):
-        report = inspect_onnx_file(args.input)
         payload = _measure_onnx_latency(
             args.input,
             report,
@@ -2635,7 +2523,7 @@ def _cmd_check_onnx_budget(args: argparse.Namespace) -> int:
             int(getattr(args, "measure_runs", 20)),
         )
     else:
-        payload = _estimate_onnx_latency(args.input, args.hardware, args.hz)
+        payload = _estimate_onnx_latency(args.input, args.hardware, args.hz, report=report)
     within_budget = bool(payload["within_budget"])
     budget_status = str(payload.get("budget_status") or ("WITHIN_BUDGET" if within_budget else "OVER_BUDGET"))
     _status_labels = {
@@ -2940,14 +2828,21 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         print(json.dumps({"signed": False, "error": f"Key file not found: {key_file}"}))
         return 2
 
-    raw = read_bounded_input_bytes(target)
-    sha256_bytes = hashlib.sha256(raw).digest()
-    sha256_hex = sha256_bytes.hex()
     tsa_url = getattr(args, "tsa_url", None)
     tsa_token_path = getattr(args, "tsa_token", None)
     if tsa_url and tsa_token_path:
         print(json.dumps({"signed": False, "error": "Pass either --tsa-url or --tsa-token, not both."}))
         return 2
+    out_path = args.out or Path(f"{target}.sig.json")
+    for source in (target, key_file, tsa_token_path):
+        if source and (out_path.resolve() == source.resolve() or (
+            out_path.exists() and source.exists() and out_path.samefile(source)
+        )):
+            print(json.dumps({"signed": False, "error": "Signature output would replace an input."}))
+            return 2
+    raw = read_bounded_input_bytes(target)
+    sha256_bytes = hashlib.sha256(raw).digest()
+    sha256_hex = sha256_bytes.hex()
     alg = str(args.algorithm)
     if alg == "hmac-sha256":
         key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024).strip(b"\r\n")
@@ -2968,15 +2863,16 @@ def _cmd_sign(args: argparse.Namespace) -> int:
         if not openssl:
             print(json.dumps({"signed": False, "error": "OpenSSL binary not found for Ed25519 signing."}))
             return 2
-        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", suffix=".pem", delete=False) as tf_key:
-            tf_key.write(_encode_single_pem(priv_der, "PRIVATE KEY"))
-            tmp_key = Path(tf_key.name)
-        if os.name == "posix":
-            os.chmod(tmp_key, 0o600)
-        try:
+        with tempfile.TemporaryDirectory() as work:
+            tmp_key = Path(work) / "key.pem"
+            tmp_key.touch(mode=0o600)
+            tmp_key.write_text(_encode_single_pem(priv_der, "PRIVATE KEY"), encoding="ascii")
+            # Sign exactly the snapshot used to compute the envelope's digest.
+            tmp_data = Path(work) / "data"
+            tmp_data.write_bytes(raw)
             try:
                 proc = subprocess.run(
-                    [openssl, "pkeyutl", "-sign", "-inkey", str(tmp_key), "-rawin", "-in", str(target)],
+                    [openssl, "pkeyutl", "-sign", "-inkey", str(tmp_key), "-rawin", "-in", str(tmp_data)],
                     capture_output=True,
                     check=False,
                     timeout=30.0,
@@ -2984,8 +2880,6 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 print(json.dumps({"signed": False, "error": "Ed25519 signing timed out after 30s."}))
                 return 2
-        finally:
-            tmp_key.unlink(missing_ok=True)
         if proc.returncode != 0:
             print(json.dumps({"signed": False, "error": proc.stderr.decode("utf-8", errors="replace").strip()}))
             return 2
@@ -3026,7 +2920,6 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             "tsr_sha256": hashlib.sha256(tsr_der).hexdigest(),
             "tsr_der_b64": base64.b64encode(tsr_der).decode("ascii"),
         }
-    out_path = args.out or Path(f"{target}.sig.json")
     _atomic_write_text(out_path, json.dumps(envelope, indent=2) + "\n")
     if args.format == "text":
         print(f"WorldFlux Signed | {target.name} | {alg} | {out_path} | SHA-256: {sha256_hex[:16]}")
@@ -3043,7 +2936,8 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
         print(json.dumps({"verified": False, "error": "Target, signature, or key file missing."}))
         return 2
     try:
-        envelope = json.loads(sig_path.read_text(encoding="utf-8"))
+        # Allow the 16 MiB offline token after base64 expansion plus envelope fields.
+        envelope = json.loads(read_bounded_input_bytes(sig_path, max_bytes=32 * 1024**2).decode())
     except Exception:
         print(json.dumps({"verified": False, "error": "Malformed signature envelope JSON."}))
         return 2
@@ -3058,7 +2952,7 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
     raw = read_bounded_input_bytes(target)
     actual_sha_bytes = hashlib.sha256(raw).digest()
     actual_sha = actual_sha_bytes.hex()
-    sha_ok = hmac.compare_digest(actual_sha, expected_sha)
+    sha_ok = expected_sha.isascii() and hmac.compare_digest(actual_sha, expected_sha)
     sig_ok = False
     err_msg = ""
 
@@ -3116,7 +3010,8 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
             err_msg = "Empty HMAC key file."
         else:
             expected_sig = hmac.new(key_bytes, raw, hashlib.sha256).hexdigest()
-            sig_ok = hmac.compare_digest(expected_sig, str(envelope.get("signature", "")).lower())
+            supplied = str(envelope.get("signature", "")).lower()
+            sig_ok = supplied.isascii() and hmac.compare_digest(expected_sig, supplied)
     elif alg == "ed25519":
         key_bytes = read_bounded_input_bytes(key_file, max_bytes=1024 * 1024)
         spki_der = _extract_pem_der(key_bytes, "PUBLIC KEY")
@@ -3131,14 +3026,13 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
                     sig_raw = base64.b64decode(str(envelope.get("signature", "")), validate=True)
                 except Exception:
                     sig_raw = b""
-                with tempfile.NamedTemporaryFile(delete=False) as tf_sig, tempfile.NamedTemporaryFile(delete=False) as tf_data, tempfile.NamedTemporaryFile(mode="w", encoding="ascii", suffix=".pem", delete=False) as tf_pub:
-                    tf_sig.write(sig_raw)
-                    tf_data.write(raw)
-                    tf_pub.write(_encode_single_pem(spki_der, "PUBLIC KEY"))
-                    tmp_sig = Path(tf_sig.name)
-                    tmp_data = Path(tf_data.name)
-                    tmp_pub = Path(tf_pub.name)
-                try:
+                with tempfile.TemporaryDirectory() as work:
+                    tmp_sig = Path(work) / "signature"
+                    tmp_data = Path(work) / "data"
+                    tmp_pub = Path(work) / "public.pem"
+                    tmp_sig.write_bytes(sig_raw)
+                    tmp_data.write_bytes(raw)
+                    tmp_pub.write_text(_encode_single_pem(spki_der, "PUBLIC KEY"), encoding="ascii")
                     try:
                         proc = subprocess.run(
                             [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(tmp_pub), "-sigfile", str(tmp_sig), "-rawin", "-in", str(tmp_data)],
@@ -3152,10 +3046,6 @@ def _cmd_verify_sig(args: argparse.Namespace) -> int:
                     except subprocess.TimeoutExpired:
                         sig_ok = False
                         err_msg = "Ed25519 verification timed out after 30s."
-                finally:
-                    tmp_sig.unlink(missing_ok=True)
-                    tmp_data.unlink(missing_ok=True)
-                    tmp_pub.unlink(missing_ok=True)
     else:
         err_msg = f"Unsupported signature algorithm: {alg}"
 
@@ -3619,13 +3509,13 @@ def _cmd_explain(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_csv(args: argparse.Namespace) -> int:
+    _guard_report_destinations(args)
     policy = _resolve_policy(args)
     ignore_non_kinematic = bool(getattr(args, "ignore_non_kinematic", False))
     batch = audit_batch_files(args.inputs, policy=policy, allow_non_kinematic_topics=ignore_non_kinematic)
     csv_text = render_batch_csv(batch)
     out_path: Path = args.out
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(csv_text, encoding="utf-8")
+    _atomic_write_text(out_path, csv_text, newline="\n")
     meta = {
         "out": str(out_path),
         "policy": policy.name,
@@ -4595,6 +4485,16 @@ def _cmd_runtime_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _github_receipt_paths(args: argparse.Namespace) -> list[Path]:
+    """Include implicit CI destinations in the same checks as explicit reports."""
+    if not _github_output_requested(args):
+        return []
+    names = ["GITHUB_OUTPUT"]
+    if args.github_summary:
+        names.append("GITHUB_STEP_SUMMARY")
+    return [Path(raw) for name in names if (raw := os.environ.get(name, "").strip())]
+
+
 def _cmd_lineage(args: argparse.Namespace) -> int:
     from .lineage import verify_lineage
     from .lineage_report import lineage_summary, lineage_text
@@ -4603,9 +4503,7 @@ def _cmd_lineage(args: argparse.Namespace) -> int:
     outputs = [args.json, args.report]
     publish = not args.record and _github_output_requested(args)
     if publish:
-        outputs.append(os.environ.get("GITHUB_OUTPUT"))
-        if args.github_summary:
-            outputs.append(os.environ.get("GITHUB_STEP_SUMMARY"))
+        outputs.extend(_github_receipt_paths(args))
     result = verify_lineage(args.target, args.evidence, source=args.source, expect=args.expect,
                             record=args.record, outputs=outputs)
     receipt = json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -4638,10 +4536,12 @@ def _cmd_verify_conversion(args: argparse.Namespace) -> int:
     from .conversion import verify_conversion
     from .conversion_report import conversion_html, conversion_summary, conversion_text
     from .delivery import MAX_DOCUMENT
+    from .standalone import publish_reports
 
-    _guard_report_destinations(args)
+    ci_outputs = _github_receipt_paths(args)
+    _guard_report_destinations(args, ci_outputs)
     source, target = args.source.resolve(), args.target.resolve()
-    for path in (args.contract, args.acceptance, args.json, args.report):
+    for path in (args.contract, args.acceptance, args.json, args.report, *ci_outputs):
         if path is not None and (
             path.is_symlink() or any(path.resolve().is_relative_to(root) or
                                      path.parent.resolve().is_relative_to(root)
@@ -4652,10 +4552,10 @@ def _cmd_verify_conversion(args: argparse.Namespace) -> int:
     receipt = json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n"
     if len(receipt.encode("utf-8")) > MAX_DOCUMENT:
         raise ValueError("Conversion receipt exceeds document byte limit.")
-    if args.report:
-        _atomic_write_text(args.report, conversion_html(result), newline="\n")
-    if args.json:
-        _atomic_write_text(args.json, receipt, newline="\n")
+    publish_reports(
+        args.report, args.json, conversion_html(result) if args.report else None,
+        receipt, _atomic_write_text,
+    )
     headline = f"WorldFlux conversion · {result['verdict']}"
     if args.format == "json":
         print(receipt, end="")
@@ -4678,13 +4578,17 @@ def _cmd_verify_conversion(args: argparse.Namespace) -> int:
 def _cmd_delivery(args: argparse.Namespace) -> int:
     from .delivery import MAX_DOCUMENT, inspect_delivery, make_manifest
     from .delivery_report import delivery_html, delivery_summary, delivery_text
+    from .standalone import publish_reports
 
     root = args.input
     if not root.is_dir() or root.is_symlink():
         raise ValueError("Expected a local delivery directory.")
-    _guard_report_destinations(args)
-    for key in ("manifest", "requirements", "previous", "out", "json", "report"):
-        path = getattr(args, key, None)
+    ci_outputs = [] if getattr(args, "delivery_id", None) is not None else _github_receipt_paths(args)
+    _guard_report_destinations(args, ci_outputs)
+    keys = ("manifest", "requirements", "previous", "out", "json", "report")
+    paths = [(key, getattr(args, key, None)) for key in keys]
+    paths.extend(("CI output", path) for path in ci_outputs)
+    for key, path in paths:
         if path is not None and (
             path.is_symlink() or path.resolve().is_relative_to(root.resolve())
             or path.parent.resolve().is_relative_to(root.resolve())
@@ -4705,10 +4609,10 @@ def _cmd_delivery(args: argparse.Namespace) -> int:
 
     result = inspect_delivery(root, args.manifest, args.requirements, args.previous)
     receipt = serialize(result)
-    if args.report:
-        _atomic_write_text(args.report, delivery_html(result), newline="\n")
-    if args.json:
-        _atomic_write_text(args.json, receipt, newline="\n")
+    publish_reports(
+        args.report, args.json, delivery_html(result) if args.report else None,
+        receipt, _atomic_write_text,
+    )
     headline = f"WorldFlux delivery · {result['verdict']}"
     if args.format == "json":
         print(receipt, end="")

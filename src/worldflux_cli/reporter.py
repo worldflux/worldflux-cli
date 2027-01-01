@@ -258,7 +258,8 @@ def render_html_report(
 
 
 def _md_safe_inline(val: object) -> str:
-    return str(val).replace("`", "'").replace("\r", " ").replace("\n", " ").replace("<", "&lt;").replace(">", "&gt;")
+    value = str(val).replace("`", "'").replace("\r", " ").replace("\n", " ")
+    return value.replace("<", "&lt;").replace(">", "&gt;").replace("|", "&#124;")
 
 
 def render_github_markdown(report: AuditReport) -> str:
@@ -884,7 +885,7 @@ def render_batch_html_report(batch: BatchAuditReport) -> str:
 """
 
 
-_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 
 
 def _strip_invalid_xml_chars(val: object) -> str:
@@ -979,7 +980,7 @@ def render_junit_xml(
 def _csv_safe_cell(val: object) -> object:
     if isinstance(val, str):
         stripped_spaces = val.lstrip(" ")
-        stripped_ws = re.sub(r"^[\s\ufeff\u200b]+", "", val)
+        stripped_ws = re.sub(r"^[\s\ufeff\u200b-\u200f\u2060]+", "", val)
         if (stripped_spaces and stripped_spaces[0] in ("=", "+", "-", "@", "\t", "\r", "\n")) or (
             stripped_ws and stripped_ws[0] in ("=", "+", "-", "@")
         ):

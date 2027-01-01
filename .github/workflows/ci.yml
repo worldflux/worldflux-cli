@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ${{ startsWith(github.ref, 'refs/tags/') && format('cli-ci-{0}-{1}', github.ref, github.run_id) || format('cli-ci-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,30 +26,29 @@ jobs:
     outputs:
       native_changed: ${{ steps.filter.outputs.native_changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
       - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "native_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          set -euo pipefail
+          native_changed=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$BASE_SHA" ]]; then
+            # Skip only for a nonempty diff (exit 1) with no native paths.
+            # Let Git match both sides of renames without printing PR filenames.
+            status=0
+            git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- || status=$?
+            if [[ "$status" == 1 ]] && git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- \
+              rust/ scripts/build_native_wheel.py pyproject.toml .github/workflows/ci.yml; then
+              native_changed=false
+            fi
           fi
-          base_ref="${{ github.event.pull_request.base.sha }}"
-          if [ -z "$base_ref" ] || ! changed=$(git diff --name-only "$base_ref" "${{ github.sha }}" 2>/dev/null) || [ -z "$changed" ]; then
-            echo "native_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Changed files:"
-          echo "$changed"
-          if grep -qE '^(rust/|scripts/build_native_wheel\.py$|pyproject\.toml$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
-            echo "native_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "native_changed=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "native_changed=$native_changed" >> "$GITHUB_OUTPUT"
 
   build-rust-linux:
     name: Build Rust Linux .so (shared)
@@ -54,21 +57,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "rust/worldflux_core -> target"
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
-        run: cargo test && cargo build --release
+        run: cargo test --locked && cargo build --locked --release
       - name: Upload internal Linux .so for parallel Python matrix
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: internal-linux-so
           path: rust/worldflux_core/target/release/libworldflux_core.so
+          if-no-files-found: error
           retention-days: 1
 
   fast-ci:
@@ -77,23 +81,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "rust/worldflux_core -> target"
       - name: Build Rust & install Python deps in parallel
         run: |
-          (cd rust/worldflux_core && cargo test && cargo build --release) > "$RUNNER_TEMP/rust.log" 2>&1 & p_rust=$!
+          set -euo pipefail
+          (cd rust/worldflux_core && cargo test --locked && cargo build --locked --release) > "$RUNNER_TEMP/rust.log" 2>&1 & p_rust=$!
           (uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7') > "$RUNNER_TEMP/py.log" 2>&1 & p_py=$!
           (uvx 'ruff>=0.11,<1' check src tests scripts/build_native_wheel.py) > "$RUNNER_TEMP/ruff.log" 2>&1 & p_ruff=$!
           rc=0
@@ -117,8 +122,9 @@ jobs:
       - name: Build pure wheel and sdist (Python 3.12)
         if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
         run: |
+          set -euo pipefail
           uv build --out-dir dist
-          python - <<'PY'
+          python -I - <<'PY'
           import glob, re, tarfile, zipfile
           bad_re = re.compile(r"(\.so(\.[0-9]+)*|\.dylib|\.dll|\.pyd|\.exe|\.node)$", re.I)
           wheels = glob.glob("dist/*.whl")
@@ -136,10 +142,13 @@ jobs:
           PY
       - name: Upload dist artifact
         if: github.event_name != 'pull_request' || needs.changes.outputs.native_changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: worldflux-cli-pure-dist
-          path: dist/*
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
           retention-days: 7
 
   python-matrix:
@@ -152,23 +161,26 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: internal-linux-so
           path: rust/worldflux_core/target/release
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Create venv and install worldflux-cli[all] + test tools
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
-          uv venv --python ${{ matrix.python-version }} .venv
+          set -euo pipefail
+          uv venv --python "$PYTHON_VERSION" .venv
           uv pip install --python .venv/bin/python -e ".[all]" 'pytest>=8,<10' pytest-xdist 'PyYAML>=6,<7'
       - name: Verify documentation truth against live CLI code
         run: .venv/bin/python -E -s -B scripts/verify_doc_truth.py
@@ -190,29 +202,44 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-latest
+            rustup_sha256: dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            rustup_sha256: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
     container:
       image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install Rust stable toolchain
+        env:
+          RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsS --retry 3 --connect-timeout 10 --max-time 120 \
+            "https://static.rust-lang.org/rustup/archive/1.29.4/$ARCH-unknown-linux-gnu/rustup-init" \
+            -o "$tmp/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$tmp/rustup-init" | sha256sum --check --strict -
+          chmod 0700 "$tmp/rustup-init"
+          "$tmp/rustup-init" -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "rust/worldflux_core -> target"
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
-        run: cargo test && cargo build --release
+        run: cargo test --locked && cargo build --locked --release
       - name: Verify glibc symbol compatibility (<= 2.28)
         run: |
-          /opt/python/cp312-cp312/bin/python - <<'PY'
+          set -euo pipefail
+          /opt/python/cp312-cp312/bin/python -I - <<'PY'
           import re, subprocess
           out = subprocess.check_output(["readelf", "-V", "rust/worldflux_core/target/release/libworldflux_core.so"], text=True)
           vers = sorted({tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)})
@@ -223,16 +250,18 @@ jobs:
           PY
       - name: Build and smoke-test native wheel
         run: |
+          set -euo pipefail
           /opt/python/cp312-cp312/bin/python scripts/build_native_wheel.py \
             --project-dir . \
             --lib-path rust/worldflux_core/target/release/libworldflux_core.so \
-            --platform-tag manylinux_2_28_${{ matrix.arch }} \
+            --platform-tag "manylinux_2_28_$ARCH" \
             --out-dir dist \
             --smoke-test
       - name: Verify manylinux policy compliance via auditwheel
         run: |
-          /opt/python/cp312-cp312/bin/python - <<'PY'
-          import glob, re, subprocess
+          set -euo pipefail
+          /opt/python/cp312-cp312/bin/python -I - <<'PY'
+          import glob, os, re, subprocess
           whls = glob.glob("dist/*.whl")
           if len(whls) != 1:
               raise SystemExit(f"Expected 1 wheel, got {whls}")
@@ -245,7 +274,7 @@ jobs:
           if not m:
               raise SystemExit("Could not parse computed platform tag from auditwheel show output")
           overall = m.group(1)
-          arch = "${{ matrix.arch }}"
+          arch = os.environ["ARCH"]
           tm = re.fullmatch(rf"manylinux_(\d+)_(\d+)_{re.escape(arch)}", overall)
           if not tm:
               raise SystemExit(f"Unexpected auditwheel overall_tag: {overall!r}")
@@ -255,10 +284,11 @@ jobs:
           print(f"Verified auditwheel overall_tag={overall}")
           PY
       - name: Upload native wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: worldflux-cli-wheel-linux-${{ matrix.arch }}
           path: dist/*.whl
+          if-no-files-found: error
           retention-days: 7
 
   build-native-desktop-wheels:
@@ -281,31 +311,41 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "rust/worldflux_core -> target"
       - name: Test and build Rust worldflux_core (release)
         working-directory: rust/worldflux_core
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_target }}
-        run: cargo test && cargo build --release
+        run: cargo test --locked && cargo build --locked --release
       - name: Build and smoke-test native wheel
+        env:
+          LIB_PATH: ${{ matrix.lib_path }}
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
         run: |
-          python scripts/build_native_wheel.py --project-dir . --lib-path ${{ matrix.lib_path }} --platform-tag ${{ matrix.platform_tag }} --out-dir dist --smoke-test
+          set -euo pipefail
+          python scripts/build_native_wheel.py \
+            --project-dir . \
+            --lib-path "$LIB_PATH" \
+            --platform-tag "$PLATFORM_TAG" \
+            --out-dir dist \
+            --smoke-test
       - name: Upload native wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: worldflux-cli-wheel-${{ matrix.name }}
           path: dist/*.whl
+          if-no-files-found: error
           retention-days: 7

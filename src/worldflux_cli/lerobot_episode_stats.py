@@ -117,7 +117,10 @@ def _vector(value: Any) -> list[Any]:
 
 
 def _finite(x: Any) -> bool:
-    return type(x) in (int, float) and math.isfinite(x)
+    try:
+        return type(x) in (int, float) and math.isfinite(x)
+    except OverflowError:
+        return False
 
 
 @dataclass
@@ -273,14 +276,14 @@ class EpisodeStatistics:
                     ):
                         self.skipped["extrema_mismatch"] += 1
                         break
-                    if _f32(lo) == _f32(hi):
-                        self.constant_axes += 1
-                        continue
-                    eligible += 1
                     stored = fields["mean"][dim], fields["std"][dim]
                     if stored[1] < 0:
                         self.skipped["invalid_std"] += 1
                         break
+                    if _f32(lo) == _f32(hi):
+                        self.constant_axes += 1
+                        continue
+                    eligible += 1
                     consistent, witness, drift = _compare_moments(
                         values, stored, max(abs(lo), abs(hi))
                     )

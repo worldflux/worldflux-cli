@@ -11,7 +11,7 @@ import subprocess
 import pytest
 
 from worldflux_cli.cli import run_cli
-from worldflux_cli.curation import curate_frames
+from worldflux_cli.curation import _population_stddev, curate_frames
 from worldflux_cli.lerobot_audit import audit_lerobot_dataset_checks
 
 
@@ -394,3 +394,34 @@ def test_single_held_endpoint_is_distinct_from_repeated_clipping():
     for i in range(0, 64, 4):
         rows[i]["action"][0] = 1.0
     assert curate_frames(rows, file_name="clipped.jsonl")["saturated_action_dims"] == [0]
+
+
+def test_population_stddev_handles_extreme_values_and_small_spreads():
+    largest = math.nextafter(math.inf, 0.0)
+    adjacent = math.nextafter(largest, 0.0)
+    assert _population_stddev([largest, largest]) == 0
+    assert _population_stddev([largest, -largest]) == largest
+    assert _population_stddev([largest, adjacent]) == (largest - adjacent) / 2
+    assert _population_stddev([largest, -largest, largest]) == pytest.approx(largest * (math.sqrt(8) / 3))
+    assert _population_stddev([1e-300, -1e-300]) == 1e-300
+
+
+def test_large_finite_derivatives_and_final_pose_use_stable_norms():
+    frames = [
+        {"episode_index": ep, "timestamp": i / 10, "action": [sign * value]}
+        for ep, sign in [(0, 1), (1, -1)]
+        for i, value in enumerate([0, 1e180, 0, 1e180])
+    ]
+    result = curate_frames(frames, file_name="large")
+    for ep in result["episodes"]:
+        assert ep["peak_action_vel"] == pytest.approx(1e181)
+        assert ep["p95_jerk"] == pytest.approx(4e183)
+        assert ep["final_pose_dist"] == pytest.approx(1e180)
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("value", [1e308, 1e306])
+def test_unrepresentable_derivatives_do_not_become_zero(value):
+    frames = [{"timestamp": i / 10, "action": [x]} for i, x in enumerate([0, value, 0, value])]
+    with pytest.raises(ValueError, match="numeric range"):
+        curate_frames(frames, file_name="large")

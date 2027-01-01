@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Sequence
 
-from .evaluator import AuditReport, SafetyPolicy, _incomplete
+from .evaluator import AuditReport, SafetyPolicy, _incomplete, _is_finite_num
 
 
 def measurement_coverage(reports: Sequence[AuditReport], *, require_speed: bool = False) -> dict[str, Any]:
@@ -46,6 +47,9 @@ def regime_severity(report: AuditReport, policy: SafetyPolicy) -> dict[str, Any]
     measured_clearance = report.min_clearance_m if coverage["measured_clearance_frames"] else None
     measured_speed = report.max_speed_mps if coverage["measured_speed_frames"] else None
     flagged = report.unsafe_collision_count if coverage["p02_observation_frames"] else None
+    for value in (measured_clearance, measured_speed, policy.min_clearance_m, policy.corridor_speed_mps):
+        if value is not None and not _is_finite_num(value):
+            raise ValueError("Severity measurements and thresholds must be finite.")
     deficit = (
         max(0.0, round(policy.min_clearance_m - measured_clearance, 4))
         if measured_clearance is not None
@@ -63,6 +67,8 @@ def regime_severity(report: AuditReport, policy: SafetyPolicy) -> dict[str, Any]
         "speed": excess * 40.0 if excess is not None else None,
     }
     observed = round(sum(value for value in points.values() if value is not None), 2)
+    if not math.isfinite(observed):
+        raise ValueError("Severity score exceeds the supported numeric range.")
     return {
         "coverage": coverage,
         "min_clearance_m": measured_clearance,

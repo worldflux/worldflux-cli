@@ -461,6 +461,13 @@ def test_mcap_accepted_source(tmp_path, monkeypatch):
     save(root / "001-conversion.json", match)
     result = lin.verify_lineage(target, root, source=raw, record=True)
     assert result["verdict"] == "RECORDED"
+    accept_path = root / "000-accept.json"
+    original = accept_path.read_bytes()
+    summary = json.loads(original)["summary"]
+    change(accept_path, {"summary": {**summary, "min_recordings": 2}})
+    invalid = lin.verify_lineage(target, root, source=raw, record=True)
+    assert invalid["finding"]["code"] == "INVALID_RECEIPT"
+    accept_path.write_bytes(original)
     raw.write_bytes(other["mcap"](skew=0))
     assert (
         lin.verify_lineage(target, root, source=raw, expect=result["lineage_sha256"])["finding"][

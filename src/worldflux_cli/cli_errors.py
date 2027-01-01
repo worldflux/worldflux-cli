@@ -10,11 +10,16 @@ from typing import Sequence
 
 from ._native import NativeInternalError, NativeInvalidInputError  # noqa: F401
 from .mcap_parser import UnsupportedCompressionError, UnsupportedMessageEncodingError  # noqa: F401
+from .redaction import scrub_text
 
 def _safe_exc_str(exc: BaseException) -> str:
     """Safely stringify an exception without raising secondary errors (e.g. int-str digit limit)."""
     try:
-        return str(exc).strip() or type(exc).__name__
+        detail = str(exc).strip() or type(exc).__name__
+        # Paths and decoder diagnostics can contain credentials, terminal
+        # escapes or extra lines that would masquerade as CI output.
+        safe = scrub_text(detail)[0]
+        return "".join(c if c.isprintable() else " " for c in safe)
     except Exception:
         return f"<{type(exc).__name__}: unformattable message>"
 
@@ -131,24 +136,22 @@ def _resolve_error_exit_code() -> int:
 
 def _argv_wants_json(argv: Sequence[str] | None) -> bool:
     tokens = list(argv) if argv is not None else sys.argv[1:]
-    explicit_text = False
+    selected = None
+    json_flag = False
     for i, tok in enumerate(tokens):
-        if tok == "--format=json":
-            return True
-        if tok == "--format=text":
-            explicit_text = True
-        if tok == "--format" and i + 1 < len(tokens):
-            if tokens[i + 1] == "json":
-                return True
-            if tokens[i + 1] == "text":
-                explicit_text = True
+        if tok == "--":
+            break
+        if tok.startswith("--format="):
+            selected = tok.partition("=")[2]
+        elif tok == "--format" and i + 1 < len(tokens):
+            selected = tokens[i + 1]
         if tok == "--json":
             # Only treat bare --json as stdout JSON when not followed by a filename-like arg
             if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
-                return True
-    if not explicit_text and tokens and tokens[0] == "summary":
-        return True
-    return False
+                json_flag = True
+    if selected is not None:
+        return selected == "json"
+    return json_flag or bool(tokens and tokens[0] == "summary")
 
 
 def _emit_shielded_error(exc: BaseException, *, argv: Sequence[str] | None, supports_force: bool) -> int:

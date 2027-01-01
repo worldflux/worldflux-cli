@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import statistics
 from typing import Any
 
@@ -232,7 +233,9 @@ def scan_responses(
     after_hold: bool,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     """Compute medians once per axis. Same-axis event windows never overlap."""
-    pairs = (len(rows) - 1) * len(axes)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Response clock scale must be positive and finite.")
+    pairs = max(0, len(rows) - 1) * len(axes)
     summary = {
         "axis_count": len(axes),
         "examined_pairs": pairs if pairs <= budget else 0,
@@ -244,7 +247,7 @@ def scan_responses(
         "continued": 0,
         "complete": pairs <= budget,
     }
-    if not axes or pairs > budget:
+    if not pairs or pairs > budget:
         return summary, None, None
     links = _time_links(rows, scale)
     selected = peak = rank = None

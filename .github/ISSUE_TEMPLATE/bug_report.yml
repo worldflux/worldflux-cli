@@ -14,7 +14,7 @@ body:
     id: repro
     attributes:
       label: Minimal reproduction command
-      description: Paste the exact wflux command and output (strip any private telemetry first with `wflux sanitize`).
+      description: Paste the command and output using public or synthetic data. Remove credentials, private paths and identifying telemetry. Do not attach raw logs.
       placeholder: "wflux diff baseline.mcap candidate.mcap --profile iso15066"
     validations:
       required: true

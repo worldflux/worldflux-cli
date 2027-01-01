@@ -24,12 +24,14 @@ from .delivery import (
     _rows,
     _sha,
     _snapshot,
+    _validate_inventory,
 )
 from .input_contract import MAX_CONTRACT_BYTES, MAX_INPUT_BYTES, _records
 from .mcap_parser import (
     DecodeLimitError,
     UnsupportedCompressionError,
     _decode_ros2_cdr,
+    _file_identity,
     read_bounded_input_bytes,
     read_bounded_file_nofollow,
     visit_mcap_messages,
@@ -351,7 +353,8 @@ def _files(path: Path):
     else:
         _name(path.name)
         raw, _ = read_bounded_file_nofollow(
-            path.parent, path.name, max_bytes=MAX_INPUT_BYTES, allowed_root=path.parent
+            path.parent, path.name, max_bytes=MAX_INPUT_BYTES,
+            allowed_root=path.parent, expected_identity=_file_identity(before),
         )
         yield path.name, {"bytes": len(raw), "sha256": _sha(raw)}, raw
     after = _input_stat(path)
@@ -475,7 +478,10 @@ def _acceptance(path: Path, doc: Record) -> tuple[str, Record]:
     if (
         digest != _digest(prior)
         or prior.get("verdict") != "ACCEPT"
-        or prior.get("exit_code") != 0
+        or type(prior.get("exit_code")) is not int
+        or prior["exit_code"] != 0
+        or prior.get("counts") != {}
+        or prior.get("findings") != []
         or prior["delivery_id"] != doc["delivery_id"]
         or prior.get("kind") != "trajectory"
         or not isinstance(prior.get("inventory"), dict)
@@ -483,6 +489,7 @@ def _acceptance(path: Path, doc: Record) -> tuple[str, Record]:
         raise ValueError(
             "Expected an intact ACCEPT receipt for this exact target lot and delivery ID."
         )
+    _validate_inventory(prior["inventory"])
     return digest, prior["inventory"]
 
 

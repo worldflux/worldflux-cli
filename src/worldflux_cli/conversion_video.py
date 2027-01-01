@@ -47,7 +47,8 @@ def _active_digest(frame, aspect, budget: VideoBudget) -> bytes:
     fmt = frame.format.name
     if fmt not in _PLANES or len(frame.planes) != _PLANES[fmt]:
         raise UnsupportedCompressionError("Unsupported pixel layout.")
-    if not 0 < frame.width * frame.height <= MAX_PIXELS or budget.remaining_frames <= 0:
+    if (frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > MAX_PIXELS
+            or budget.remaining_frames <= 0):
         raise DecodeLimitError("Video decode budget exceeded.")
     budget.remaining_frames -= 1
     # Normalize the legacy full-range pixel format without hiding display changes.
@@ -64,7 +65,13 @@ def _active_digest(frame, aspect, budget: VideoBudget) -> bytes:
     digest = hashlib.sha256(
         f"{pixel_format}:{frame.width}:{frame.height}:{display}:".encode("ascii")
     )
-    for plane in frame.planes:
+    for index, plane in enumerate(frame.planes):
+        # A short chroma plane could otherwise omit active pixels from a digest.
+        chroma = index > 0 and pixel_format in ("yuv420p", "yuv422p")
+        expected_width = (frame.width + 1) // 2 if chroma else frame.width
+        expected_height = (frame.height + 1) // 2 if chroma and pixel_format == "yuv420p" else frame.height
+        if plane.width != expected_width or plane.height != expected_height:
+            raise ValueError("Unexpected video plane dimensions.")
         view = memoryview(plane)
         width = plane.width * (3 if fmt in ("rgb24", "bgr24") else 1)
         stride = plane.line_size

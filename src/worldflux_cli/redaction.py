@@ -94,9 +94,19 @@ def normalize_key(key: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", words).strip("_").lower()
 
 
-@lru_cache(maxsize=4096)
 def sensitive_category(key: str) -> str | None:
     """Return a fixed category, never the source's potentially identifying key text."""
+    if len(key) <= 128:
+        return _cached_category(key)
+    return _sensitive_category(key)
+
+
+@lru_cache(maxsize=4096)
+def _cached_category(key: str) -> str | None:
+    return _sensitive_category(key)
+
+
+def _sensitive_category(key: str) -> str | None:
     if key in _SAFE_FIELDS:
         return None
     if key in PROHIBITED_BIOMETRIC_KEYS:
@@ -109,7 +119,9 @@ def sensitive_category(key: str) -> str | None:
                 break
             encoded = decoded
         key = encoded.decode("utf-8", "surrogateescape")
-    if key.lstrip("\ufeff\x1c\x1d\x1e\x1f").strip().lower() in {"__proto__", "constructor", "prototype"}:
+    if not key.isascii():
+        key = _FORMAT.sub("", unicodedata.normalize("NFKC", key))
+    if key.strip().lower() in {"__proto__", "constructor", "prototype"}:
         return "reserved_key"
     norm = normalize_key(key)
     if norm.startswith("observation_image"):
@@ -143,9 +155,16 @@ _ADDRESS = re.compile(
 _CARD = re.compile(r"(?<!\w)[0-9](?:[ -]?[0-9]){12,18}(?![0-9])")
 _SAFE_CONTEXT = re.compile(r"(?:version|release|firmware|build|epoch|timestamp|tick|error[_ -]?code)[ :=#-]*$", re.I)
 _CREDENTIAL = re.compile(
-    r"\b(bearer[ \t]+|(?:api[_ -]?key|access[_ -]?token|password)[ \t]*[:=][ \t]*)"
-    r"[A-Za-z0-9._~+/=-]{6,}", re.I | re.ASCII,
+    r"""\b(?P<prefix>authorization[ \t]*:[ \t]*(?:basic|bearer)[ \t]+|(?P<bare>bearer[ \t]+)"""
+    r"""|(?:api[_ -]?key|(?:access|refresh)[_ -]?token|client[_ -]?secret|password|pwd)"""
+    r"""(?:\\?["'])?[ \t]*[:=][ \t]*)"""
+    # Keep the exact delimiters. A missing closing quote masks to the line boundary.
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))*)"""
+    r"""(?P<closing>(?P=quote))?"""
+    r"""|(?P<plain>[^\s,;&"']+))""",
+    re.I | re.ASCII,
 )
+_BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{8,}=*")
 _MEDIA = re.compile(
     r"(?:data:(?:image|audio|video|application)/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}"
     r"|(?:/9j/|iVBORw0KGgo|R0lGOD|UklGR|JVBERi0)[A-Za-z0-9+/=]{16,}"
@@ -274,7 +293,24 @@ def scrub_text(value: str) -> tuple[str, int]:
 
 
 def _scrub_text_impl(value: str) -> tuple[str, int]:
-    text, hits = _mask_mailboxes(value)
+    hits = 0
+
+    def mask_secret(match: re.Match[str]) -> str:
+        nonlocal hits
+        token = match["plain"] or match["quoted"]
+        if token == _MASK:
+            return match[0]
+        if match["bare"] and not _BEARER_TOKEN.fullmatch(token):
+            return match[0]
+        hits += 1
+        opening = match["quote"] or ""
+        closing = match["closing"] or ""
+        return match["prefix"] + opening + _MASK + closing
+
+    # Mask the entire credential before an embedded mailbox or IP can split it.
+    text = _CREDENTIAL.sub(mask_secret, value)
+    text, mail_hits = _mask_mailboxes(text)
+    hits += mail_hits
 
     def replace_valid(match: re.Match[str]) -> str:
         nonlocal hits
@@ -294,9 +330,6 @@ def _scrub_text_impl(value: str) -> tuple[str, int]:
         hits += 1
         return _MASK
 
-    if len(text) >= 8:
-        text, count = _CREDENTIAL.subn(r"\1[REDACTED_PII]", text)
-        hits += count
     if "." in text or ":" in text:
         text = _ADDRESS.sub(replace_valid, text)
     if len(text) >= 8:

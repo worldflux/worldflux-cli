@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, suppress
 import html
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
 from typing import Iterator, Sequence
 
 from .evaluator import AuditReport, TimelineSample
@@ -147,3 +153,46 @@ def policy_summary(report: AuditReport) -> str:
         f'<section class="audit-policy"><h2>Applied policy · {html.escape(policy.name)}</h2>'
         f"<dl>{values}</dl></section>"
     )
+
+
+def publish_reports(report, output, markup, receipt, write):
+    """Stage both outputs, publishing JSON last. Roll back an HTML replacement on error."""
+    with ExitStack() as staging:
+        ready = []
+        for dest in (report, output):
+            if dest is None:
+                continue
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise ValueError("Expected a regular report destination.")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            directory = staging.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
+            stage = Path(directory) / "artifact"
+            write(stage, receipt if dest == output else markup, newline="\n")
+            if dest.exists():
+                stage.chmod(stat.S_IMODE(dest.stat().st_mode))
+            ready.append((stage, dest))
+
+        if not ready:
+            return
+        first, dest = ready[0]
+        backup = None
+        if len(ready) == 2 and dest.exists():
+            # A private hard link keeps the old bytes without buffering an unbounded file.
+            backup = first.with_name("previous")
+            try:
+                os.link(dest, backup)
+            except OSError:
+                # Portable fallback for volumes without hard links.
+                shutil.copy2(dest, backup)
+        os.replace(first, dest)
+        if len(ready) == 2:
+            try:
+                os.replace(*ready[1])
+            except OSError:
+                # Preserve the publication error even if best-effort recovery fails.
+                with suppress(OSError):
+                    if backup is None:
+                        dest.unlink()
+                    else:
+                        os.replace(backup, dest)
+                raise

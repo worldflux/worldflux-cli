@@ -213,6 +213,41 @@ def test_delivery_mutation_during_inspection(tmp_path, monkeypatch):
         lot.scan()
 
 
+def test_accept_distinguishes_inventory_only_files(tmp_path, monkeypatch, capsys):
+    from worldflux_cli.delivery_report import delivery_summary, delivery_text
+
+    lot = Lot(tmp_path, "trajectory")
+    assert "INVENTORY_ONLY" not in delivery_text(lot.scan())
+    (lot.root / "videos").mkdir()
+    (lot.root / "videos/a.mp4").write_bytes(b"broken mp4")
+    (lot.root / "meta").mkdir()
+    write(lot.root / "meta/info.json", {})
+    lot.seal()
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    assert lot.run("--format", "summary", "--github-summary") == 0
+    receipt = json.loads(lot.receipt.read_bytes())
+    assert receipt["verdict"] == "ACCEPT"
+    assert receipt == lot.scan()
+    assert receipt["report_sha256"] == d._digest(
+        {k: v for k, v in receipt.items() if k != "report_sha256"}
+    )
+    warning = "Not content-inspected (INVENTORY_ONLY): 2 files (bytes hashed only; content not verified)"
+    header = lot.html.read_text(encoding="utf-8").split("<h1>ACCEPT</h1>")[1].split("</header>")[0]
+    for section in (
+        "\n".join(delivery_summary(receipt)[:3]),
+        "\n".join(delivery_text(receipt).splitlines()[:4]),
+        header,
+    ):
+        assert "1 of 1 eligible files passed individual checks" in section
+        assert warning in section
+    for aggregate in (capsys.readouterr().out, summary.read_text(encoding="utf-8")):
+        assert warning in aggregate
+        for private in (*receipt["file_checks"], receipt["delivery_id"]):
+            assert private not in aggregate
+
+
 def test_delivery_does_not_echo_names_to_ci(tmp_path, monkeypatch, capsys):
     lot = Lot(tmp_path)
     (lot.root / "customer-private.txt").write_bytes(b"secret")
@@ -503,3 +538,66 @@ def test_delivery_guard_hardlink_and_oserror(tmp_path, monkeypatch, capsys):
     assert lot.run("--json", alias) == 2
     assert "metadata race" in capsys.readouterr().err
     assert lot.req.read_bytes() == before and not lot.html.exists()
+
+
+def test_accept_rollback_on_json_publish_failure(tmp_path, monkeypatch):
+    import errno
+
+    lot = Lot(tmp_path)
+    lot.html.write_bytes(b"prior html")
+    lot.receipt.write_bytes(b"prior json")
+    original = os.replace
+
+    def fail_json(src, dst):
+        if dst == lot.receipt:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return original(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_json)
+    before = set(tmp_path.iterdir())
+    assert lot.run() == 2
+    assert lot.html.read_bytes() == b"prior html"
+    assert lot.receipt.read_bytes() == b"prior json"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_accept_protects_implicit_ci_destinations(tmp_path, monkeypatch):
+    lot = Lot(tmp_path)
+    for path in (lot.file, lot.root / "new", lot.req, lot.receipt):
+        before = path.read_bytes() if path.exists() else None
+        monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+        assert lot.run() == 2
+        assert (path.read_bytes() if path.exists() else None) == before
+        assert not lot.html.exists()
+
+
+def test_snapshot_rejects_same_length_substitution_before_yield(tmp_path, monkeypatch):
+    root = tmp_path / "lot"
+    root.mkdir()
+    member = root / "sample"
+    member.write_bytes(b"good")
+    inventory = d._inventory(root)
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"swap")
+    original = os.open
+
+    def replace_on_open(path, flags, *args, **kwargs):
+        if Path(path).name == member.name:
+            replacement.replace(member)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_on_open)
+    if original in os.supports_dir_fd:
+        monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {replace_on_open})
+    with pytest.raises(ValueError, match="changed"):
+        next(d._snapshot(root, inventory))
+
+
+def test_previous_receipt_cannot_substitute_boolean_for_byte_count(tmp_path):
+    lot = Lot(tmp_path)
+    receipt = lot.scan()
+    receipt.pop("report_sha256")
+    receipt["inventory"]["run.mcap"]["bytes"] = True
+    receipt["report_sha256"] = d._digest(receipt)
+    with pytest.raises(ValueError, match="size or digest"):
+        lot.scan(write(lot.receipt, receipt))

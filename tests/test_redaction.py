@@ -301,3 +301,38 @@ def test_parquet_integer_clocks_and_joint_measurements(tmp_path):
     pq.write_table(pa.Table.from_pylist([{**expected, "operator_name": MARKER}]), src)
     assert sanitize_file(src, dst, strict_allowlist=True).output_written
     assert json.loads(dst.read_text()) == expected
+
+
+@pytest.mark.parametrize(
+    "prefix,token,suffix",
+    [
+        ('{"password":"', 'a b%zz!#', '"}'),
+        ("client_secret=", "a#b!z", "&phase=1"),
+        ("refresh_token=", "short", "; ok"),
+        ("Authorization: Basic ", "QUJDREU=", " next"),
+        ("api_key=", "pilot@example.com!more", " done"),
+        (r'password=\"', "hunter22xyz", r'\" next'),
+        (r"password=\'", "hunter22xyz", r"\' next"),
+        ('password="', "hunter22xyz", ""),
+        ("password='", "hunter22xyz with spaces", "\nnext"),
+        (r'password=\"', "hunter22xyz", "\r\nnext"),
+        ('password="', r'hunter\"22xyz', '" next'),
+        ("Authorization: Bearer ", "abc", " next"),
+        ("pwd='", "a b", "'"),
+    ],
+)
+def test_mask_complete_inline_credential_and_preserve_boundaries(prefix, token, suffix):
+    expected = prefix + MASK + suffix
+    assert scrub_text(prefix + token + suffix) == (expected, 1)
+    assert scrub_text(expected) == (expected, 0)
+
+
+def test_reserved_keys_after_format_and_compatibility_normalization():
+    assert strip_biometrics({"__pro\u200bto__": 1, "ｃonstructor": 2, "action": [1]}, set()) == (
+        {"action": [1]}, 2
+    )
+
+
+def test_bearer_in_ordinary_prose_is_not_a_credential():
+    message = "the bearer of this letter"
+    assert scrub_text(message) == (message, 0)

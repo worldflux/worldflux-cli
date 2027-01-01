@@ -505,6 +505,8 @@ def _resolve_existing_path(
         raise FileNotFoundError(f"{label} not found: {candidate}")
     if not allow_dir and candidate.is_dir():
         raise ValueError(f"{label} must be a file, got directory: {candidate}")
+    if not candidate.is_file() and not (allow_dir and candidate.is_dir()):
+        raise ValueError(f"{label} must be a regular file or supported directory.")
     return candidate
 
 
@@ -664,7 +666,9 @@ def _execute_tool(
         rc, out, err = _invoke_cli(argv, allowed_root=allowed_root)
     elif name == "worldflux_inspect_onnx":
         model = resolve(arguments.get("model_path"), "model_path", allow_dir=False)
-        rc, out, err = _invoke_cli(["inspect-onnx", str(model), "--format", "json"])
+        rc, out, err = _invoke_cli(
+            ["inspect-onnx", str(model), "--format", "json"], allowed_root=allowed_root
+        )
     elif name == "worldflux_mod_gate":
         base = resolve(arguments.get("baseline_path"), "baseline_path")
         cand = resolve(arguments.get("candidate_path"), "candidate_path")
@@ -804,7 +808,7 @@ def handle_mcp_message(
                 if isinstance(payload, dict)
                 else payload
             )
-            if len(text) > _MAX_TOOL_TEXT_SIZE:
+            if len(text.encode("utf-8")) > _MAX_TOOL_TEXT_SIZE:
                 raise ValueError(
                     "Report exceeds the MCP output limit. Run wflux locally to save the full report."
                 )
@@ -812,6 +816,8 @@ def handle_mcp_message(
             return success(content=[{"type": "text", "text": text}], isError=is_error, **output)
         except Exception as exc:
             detail = f"WorldFlux MCP error ({name}): {exc}"
+            if len(detail.encode("utf-8", errors="replace")) > _MAX_TOOL_TEXT_SIZE:
+                detail = "MCP output limit"
             return success(content=[{"type": "text", "text": detail}], isError=True)
 
     if method == "resources/list":
@@ -837,6 +843,7 @@ def handle_mcp_message(
 _MAX_MCP_FRAME_BYTES = 16 * 1024 * 1024
 _MAX_TOOL_TEXT_SIZE = 4 * 1024 * 1024
 _MAX_MCP_HEADER_BYTES = 8192
+_CONTENT_LENGTH = b"content-length:"
 _MAX_PENDING_CALLS = 8
 _MAX_LEGACY_BATCH = 32
 
@@ -847,7 +854,11 @@ def _read_next_stdio_frame(stream: BinaryIO) -> tuple[bytes, bool] | None:
         line = stream.readline(_MAX_MCP_FRAME_BYTES + 2)
         if not line:
             return None
-        if len(line.rstrip(b"\r\n")) > _MAX_MCP_FRAME_BYTES:
+        line_size = len(line)
+        terminator = 2 if line.endswith(b"\r\n") else int(line.endswith(b"\n"))
+        if line_size - terminator > _MAX_MCP_FRAME_BYTES:
+            if line.lstrip()[:len(_CONTENT_LENGTH)].lower() == _CONTENT_LENGTH:
+                return b"", True
             # Drain just this line. Never interpret its tail as a second request.
             while line and not line.endswith(b"\n"):
                 line = stream.readline(64 * 1024)
@@ -855,7 +866,7 @@ def _read_next_stdio_frame(stream: BinaryIO) -> tuple[bytes, bool] | None:
         line = line.strip()
         if not line:
             continue
-        if not line.lower().startswith(b"content-length:"):
+        if line[:len(_CONTENT_LENGTH)].lower() != _CONTENT_LENGTH:
             return line, False
 
         # Legacy Content-Length transport. Resynchronization is ambiguous after
@@ -866,7 +877,7 @@ def _read_next_stdio_frame(stream: BinaryIO) -> tuple[bytes, bool] | None:
         length = int(raw_len)
         if length < 1 or length > _MAX_MCP_FRAME_BYTES:
             return b"", True
-        remaining = _MAX_MCP_HEADER_BYTES - len(line)
+        remaining = _MAX_MCP_HEADER_BYTES - line_size
         while remaining > 0:
             header = stream.readline(remaining + 1)
             if not header or len(header) > remaining:
@@ -874,7 +885,7 @@ def _read_next_stdio_frame(stream: BinaryIO) -> tuple[bytes, bool] | None:
             if header in (b"\r\n", b"\n"):
                 body = stream.read(length)
                 return (body if len(body) == length else b""), True
-            if header.strip().lower().startswith(b"content-length:"):
+            if header.partition(b":")[0].strip().lower() == b"content-length":
                 return b"", True
             remaining -= len(header)
         return b"", True

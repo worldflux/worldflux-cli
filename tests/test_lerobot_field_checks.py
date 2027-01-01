@@ -7,6 +7,9 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+import pytest
 
 from worldflux_cli import audit_lerobot_dataset_checks
 from worldflux_cli.cli import main
@@ -308,7 +311,6 @@ def test_wflux_curate_cli_end_to_end_field_checks(tmp_path: Path, capsys) -> Non
 
 
 def test_lerobot_v3_layout_skips_meta_and_supports_v21_episodes_stats(tmp_path: Path, capsys) -> None:
-    import pytest
     from worldflux_cli.lerobot_audit import parse_episode_spec
 
     # parse_episode_spec OOM guard & invalid tokens
@@ -502,3 +504,88 @@ def test_lr08_corrupt_mp4_and_repo_id_shell_quoting(tmp_path: Path) -> None:
         check_video=False,
     )
     assert "'org/ds; rm -rf /'" in cur["lerobot_delete_command"]
+
+
+def test_unrepresentable_integer_in_trajectory_and_statistics():
+    from worldflux_cli.curation import curate_frames
+    from worldflux_cli.lerobot_episode_stats import EpisodeStatistics
+
+    frames = [{"episode_index": 0, "frame_index": 0, "action": [10**500]}]
+    result = curate_frames(frames, file_name="example")
+    assert result["nan_inf_count"] == 1
+    assert result["invalid_samples"][0]["dimensions"] == [0]
+    stats = EpisodeStatistics(rows=1)
+    fields = {f"stats/action/{k}": [1] for k in ("count", "min", "max", "mean", "std")}
+    stats.observe(fields, frames, (0, 1), 0, 0)
+    assert stats.skipped == {"missing_or_invalid_frames": 1}
+    frames[0]["action"] = [1]
+    fields["stats/action/std"] = [-1]
+    stats.observe(fields, frames, (0, 1), 0, 0)
+    assert stats.skipped["invalid_std"] == 1
+    assert not stats.constant_axes
+
+
+@pytest.mark.parametrize("name", ["info.json", "stats.json", "episodes_stats.jsonl"])
+def test_invalid_or_excessive_metadata_prevents_complete_scan(tmp_path, name, monkeypatch):
+    from worldflux_cli import lerobot_audit as lr
+
+    path = tmp_path / name
+    frames = _make_episode_frames(0)
+    for text, limit in [("[" * 2000 + "]" * 2000, 5000), ('{"ignored":true}', 4)]:
+        monkeypatch.setattr(lr, "_MAX_JSON_META_BYTES", limit)
+        path.write_text(text, encoding="utf-8")
+        checks = audit_lerobot_dataset_checks(frames, dataset_dir=tmp_path, check_video=False)
+        assert checks["incomplete"] and not checks["passed"]
+        assert checks["episode_layout"]["issues"]["metadata_unreadable"] == 1
+
+
+def test_partial_v21_aggregate_does_not_hide_invalid_metadata(tmp_path):
+    valid = {"stats": {"action": {"count": 1, "min": [0], "max": [1], "mean": [0.5]}}}
+    (tmp_path / "episodes_stats.jsonl").write_text(json.dumps(valid) + "\n{", encoding="utf-8")
+    checks = audit_lerobot_dataset_checks(_make_episode_frames(0), dataset_dir=tmp_path)
+    assert checks["episode_layout"]["issues"] == {"metadata_unreadable": 1}
+
+
+def test_episode_list_and_frame_rate_limits():
+    from worldflux_cli.lerobot_audit import parse_episode_spec, _parse_r_frame_rate
+
+    assert parse_episode_spec("0,0,1", max_expanded=2) == {0, 1}
+    with pytest.raises(ValueError, match="maximum expansion"):
+        parse_episode_spec("0:2,2", max_expanded=2)
+    for value in ("-2/1", "0/1", "1/0", "1/inf", "nan/1"):
+        assert _parse_r_frame_rate(value) is None
+    assert _parse_r_frame_rate("30000/1001") == pytest.approx(29.97003)
+
+
+def test_named_joints_match_reordered_columns_and_skip_ambiguous_names():
+    from worldflux_cli.lerobot_audit import _named_joint_signals
+
+    rows = [
+        dict(ep=0, fi=i, row_idx=i, action=[i, i], state=[i, 0],
+             valid_a=[True, True], valid_s=[True, True]) for i in range(16)
+    ]
+    frozen, _ = _named_joint_signals([rows], ["x", "y"], ["y", "x"], [0, 1])
+    assert [(item["joint"], item["dim"]) for item in frozen] == [("x", 1)]
+    for action, state in [(["x", "x"], ["y", "x"]), (["x", "y"], ["x", "x"])]:
+        assert _named_joint_signals([rows], action, state, [0, 1]) == ([], [])
+
+
+@pytest.mark.parametrize("pipe", ["stdout", "stderr"])
+def test_media_probe_terminates_on_excess_output(monkeypatch, pipe):
+    from worldflux_cli import lerobot_audit as lr
+
+    monkeypatch.setattr(lr, "_MAX_STDERR_BYTES", 1024)
+    script = f"import sys, time; sys.{pipe}.buffer.write(b'x' * 200000); time.sleep(20)"
+    with pytest.raises(OSError, match="output limit"):
+        lr._run_subprocess_bounded([sys.executable, "-c", script], timeout_s=3)
+
+
+def test_media_probe_drains_both_pipes_and_reaps_on_timeout(monkeypatch):
+    from worldflux_cli import lerobot_audit as lr
+
+    monkeypatch.setattr(lr, "_MAX_STDERR_BYTES", 200000)
+    script = "import sys; sys.stderr.buffer.write(b'x'*200000); sys.stdout.buffer.write(bytes([255]))"
+    rc, out, err = lr._run_subprocess_bounded([sys.executable, "-c", script], timeout_s=3)
+    assert rc == 0 and out == "\ufffd" and err == "x" * 200000
+    with pytest.raises(subprocess.TimeoutExpired):
+        lr._run_subprocess_bounded([sys.executable, "-c", "import time; time.sleep(20)"], timeout_s=0.1)

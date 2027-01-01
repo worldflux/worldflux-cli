@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+from email.parser import Parser
 import hashlib
 import importlib.util
 import io
@@ -20,14 +21,19 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import venv
 import zipfile
 
 VALID_LIB_NAMES = frozenset({"libworldflux_core.so", "libworldflux_core.dylib", "worldflux_core.dll"})
-PLATFORM_TAG_RE = re.compile(r"^[a-z0-9_]+$")
+PLATFORM_TAG_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+# The release wheel contains Python sources and a single small cdylib. Reject
+# unexpected expansion before reading compressed members into memory.
+MAX_WHEEL_BYTES = 256 * 1024 * 1024
 COPY_IGNORE = shutil.ignore_patterns(
     ".git",
     ".venv",
@@ -54,6 +60,8 @@ def _sha256_b64(data: bytes) -> str:
 
 
 def _inject_native_package_data(pyproject_path: Path, lib_name: str) -> None:
+    if lib_name not in VALID_LIB_NAMES:
+        raise ValueError(f"Unexpected native library filename {lib_name!r}")
     text = pyproject_path.read_text(encoding="utf-8")
     if "[tool.setuptools.package-data]" in text:
         raise RuntimeError(
@@ -87,11 +95,104 @@ def _build_base_wheel(stage_dir: Path, out_dir: Path) -> Path:
             str(stage_dir),
         ]
     print(f"[build_native_wheel] Running: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+    env = dict(os.environ, SOURCE_DATE_EPOCH=str(_build_epoch()))
+    subprocess.run(cmd, check=True, cwd=stage_dir, env=env)
     wheels = sorted(out_dir.glob("*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected exactly 1 wheel in {out_dir}, found: {[w.name for w in wheels]}")
+    if wheels[0].is_symlink() or not wheels[0].is_file():
+        raise RuntimeError("Build output must be a regular wheel file")
     return wheels[0]
+
+
+def _check_target(platform_tag: str, member: str) -> None:
+    if not PLATFORM_TAG_RE.fullmatch(platform_tag) or platform_tag == "any":
+        raise ValueError(f"Invalid platform tag: {platform_tag!r}")
+    if platform_tag == "win32" or platform_tag.startswith("win_"):
+        lib = "worldflux_core.dll"
+    elif platform_tag.startswith("macosx_"):
+        lib = "libworldflux_core.dylib"
+    elif platform_tag.startswith(("linux_", "manylinux_", "manylinux1_", "manylinux2010_",
+                                  "manylinux2014_", "musllinux_", "freebsd_")):
+        lib = "libworldflux_core.so"
+    else:
+        raise ValueError(f"Unsupported platform tag: {platform_tag!r}")
+    if member != f"worldflux_cli/{lib}":
+        raise ValueError(f"Expected worldflux_cli/{lib} for {platform_tag}, got {member!r}")
+
+
+def _build_epoch() -> int:
+    # DOS timestamps have two-second resolution and a 1980-2107 range.
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "315532800"))
+    return max(315532800, min(4354819198, epoch)) & ~1
+
+
+def _wheel_members(archive: zipfile.ZipFile, prefix: str, lib: str) -> list[str]:
+    names = []
+    seen: set[str] = set()
+    total = 0
+    for info in archive.infolist():
+        name = info.filename
+        parts = name.removesuffix("/").split("/")
+        if (
+            name != info.orig_filename
+            or any(ch in '\\:<>"|?*' or ord(ch) < 32 for ch in name)
+            or any(not part or part.endswith((" ", ".")) for part in parts)
+            or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFDIR if info.is_dir() else stat.S_IFREG)
+        ):
+            raise ValueError(f"Unsafe wheel member: {name!r}")
+        key = name.rstrip("/").casefold()
+        if key in seen:
+            raise ValueError(f"Duplicate wheel member: {name!r}")
+        seen.add(key)
+        if parts[0].endswith(".dist-info") and parts[0] != prefix:
+            raise ValueError(f"Unexpected dist-info directory: {name!r}")
+        if info.is_dir():
+            continue
+        if name != lib and name.lower().endswith((".so", ".dll", ".dylib", ".pyd")):
+            raise ValueError(f"Unexpected native binary: {name!r}")
+        if name in (f"{prefix}/RECORD.jws", f"{prefix}/RECORD.p7s"):
+            raise ValueError("Cannot retag a signed wheel")
+        total += info.file_size
+        if total > MAX_WHEEL_BYTES:
+            raise ValueError("Uncompressed wheel exceeds size limit")
+        names.append(name)
+    for required in (lib, f"{prefix}/WHEEL", f"{prefix}/METADATA", f"{prefix}/RECORD"):
+        if required not in names:
+            raise RuntimeError(f"Missing wheel member: {required}")
+    if not archive.getinfo(lib).file_size:
+        raise ValueError("Empty native library")
+    # Place .dist-info last, with RECORD following all hashed files.
+    names.remove(f"{prefix}/RECORD")
+    return sorted(names, key=lambda name: (name.startswith(prefix + "/"), name))
+
+
+def _metadata(archive: zipfile.ZipFile, prefix: str, dist: str, version: str, tag: str) -> bytes:
+    metadata = Parser().parsestr(archive.read(f"{prefix}/METADATA").decode("utf-8"), headersonly=True)
+    if (
+        metadata.defects
+        or len(metadata.get_all("Metadata-Version", [])) != 1
+        or not re.fullmatch(r"1\.[12]|2\.[1-9][0-9]*", metadata["Metadata-Version"])
+        or len(metadata.get_all("Name", [])) != 1
+        or re.sub(r"[-_.]+", "_", metadata["Name"]).lower() != dist
+        or metadata.get_all("Version") != [version]
+    ):
+        raise ValueError("Invalid METADATA or project name/version mismatch")
+
+    wheel = Parser().parsestr(archive.read(f"{prefix}/WHEEL").decode("utf-8"))
+    if (
+        wheel.defects
+        or wheel.is_multipart()
+        or wheel.get_payload().strip()
+        or wheel.get_all("Wheel-Version") != ["1.0"]
+    ):
+        raise ValueError("Malformed or unsupported WHEEL metadata")
+    # Delete all occurrences (including folded and case-insensitive headers).
+    del wheel["Root-Is-Purelib"]
+    del wheel["Tag"]
+    wheel["Root-Is-Purelib"] = "false"
+    wheel["Tag"] = tag
+    return wheel.as_string(maxheaderlen=0).encode("utf-8")
 
 
 def _retag_wheel(
@@ -99,89 +200,52 @@ def _retag_wheel(
     dest_dir: Path,
     platform_tag: str,
     expected_lib_member: str,
+    *,
+    library_digest: bytes | None = None,
 ) -> Path:
-    if not PLATFORM_TAG_RE.fullmatch(platform_tag):
-        raise ValueError(f"Invalid platform tag: {platform_tag!r}")
-    parts = src_wheel.stem.split("-")
-    if len(parts) != 5:
+    _check_target(platform_tag, expected_lib_member)
+    match = re.fullmatch(
+        r"([a-z0-9]+(?:_[a-z0-9]+)*)-([0-9][a-zA-Z0-9.!+_]*)-py3-none-any\.whl", src_wheel.name
+    )
+    if not match:
         raise ValueError(f"Unexpected wheel filename format: {src_wheel.name}")
-    dist, ver, _py, _abi, _plat = parts
-    dest_wheel = dest_dir / f"{dist}-{ver}-py3-none-{platform_tag}.whl"
-    new_tag = f"py3-none-{platform_tag}"
+    dist, version = match.groups()
+    tag = f"py3-none-{platform_tag}"
+    dest_wheel = dest_dir / f"{dist}-{version}-{tag}.whl"
+    prefix = f"{dist}-{version}.dist-info"
+    record = f"{prefix}/RECORD"
+    timestamp = time.gmtime(_build_epoch())[:6]
 
-    entries: list[tuple[zipfile.ZipInfo, bytes]] = []
-    dist_info_prefix: str | None = None
-    found_lib = False
-    with zipfile.ZipFile(src_wheel, "r") as zf_in:
-        bad = zf_in.testzip()
-        if bad is not None:
-            raise RuntimeError(f"Source wheel CRC check failed on member: {bad}")
-        for info in zf_in.infolist():
-            name = info.filename
-            if name == expected_lib_member:
-                found_lib = True
-            if name.endswith(".dist-info/WHEEL"):
-                dist_info_prefix = name.rsplit("/", 1)[0]
-                text = zf_in.read(name).decode("utf-8")
-                out_lines: list[str] = []
-                saw_purelib = False
-                saw_tag = False
-                for line in text.splitlines():
-                    if line.startswith("Root-Is-Purelib:"):
-                        out_lines.append("Root-Is-Purelib: false")
-                        saw_purelib = True
-                    elif line.startswith("Tag:"):
-                        if not saw_tag:
-                            out_lines.append(f"Tag: {new_tag}")
-                            saw_tag = True
-                    else:
-                        out_lines.append(line)
-                if not saw_purelib:
-                    out_lines.append("Root-Is-Purelib: false")
-                if not saw_tag:
-                    out_lines.append(f"Tag: {new_tag}")
-                data = ("\n".join(out_lines) + "\n").encode("utf-8")
-                entries.append((info, data))
-            elif name.endswith(".dist-info/RECORD"):
-                continue
-            else:
-                entries.append((info, zf_in.read(name)))
+    def member_info(name: str) -> zipfile.ZipInfo:
+        info = zipfile.ZipInfo(name, timestamp)
+        info.create_system = 3
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = (0o100755 if name == expected_lib_member else 0o100644) << 16
+        return info
 
-    if not found_lib:
-        raise RuntimeError(f"Expected native library member {expected_lib_member!r} missing from {src_wheel.name}")
-    if dist_info_prefix is None:
-        raise RuntimeError(f"Missing .dist-info/WHEEL in {src_wheel.name}")
-
-    record_name = f"{dist_info_prefix}/RECORD"
-    record_buf = io.StringIO()
-    writer = csv.writer(record_buf, lineterminator="\n")
-    for info, data in entries:
-        writer.writerow([info.filename, f"sha256={_sha256_b64(data)}", str(len(data))])
-    writer.writerow([record_name, "", ""])
-    record_bytes = record_buf.getvalue().encode("utf-8")
-
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dest_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf_out:
-        for info, data in entries:
-            zi = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = info.external_attr
-            zi.create_system = info.create_system
-            if info.filename == expected_lib_member and os.name != "nt":
-                zi.external_attr = 0o100755 << 16
-            zf_out.writestr(zi, data)
-        rec_zi = zipfile.ZipInfo(filename=record_name, date_time=(2026, 1, 1, 0, 0, 0))
-        rec_zi.compress_type = zipfile.ZIP_DEFLATED
-        rec_zi.external_attr = 0o100644 << 16
-        zf_out.writestr(rec_zi, record_bytes)
-
-    with zipfile.ZipFile(dest_wheel, "r") as zf_chk:
-        bad = zf_chk.testzip()
-        if bad is not None:
-            raise RuntimeError(f"Retagged wheel CRC check failed on member: {bad}")
-        if expected_lib_member not in zf_chk.namelist():
-            raise RuntimeError(f"Retagged wheel missing {expected_lib_member!r}")
-
+    with zipfile.ZipFile(src_wheel) as src:
+        names = _wheel_members(src, prefix, expected_lib_member)
+        wheel = _metadata(src, prefix, dist, version, tag)
+        src.read(record)  # CRC check the replaced RECORD as well.
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".wf_retag_") as td:
+            staged = Path(td) / dest_wheel.name
+            with zipfile.ZipFile(staged, "w") as dest, io.StringIO(newline="") as rows:
+                writer = csv.writer(rows, lineterminator="\n")
+                for name in names:
+                    data = wheel if name == f"{prefix}/WHEEL" else src.read(name)
+                    if name == expected_lib_member and library_digest is not None:
+                        if hashlib.sha256(data).digest() != library_digest:
+                            raise RuntimeError("Bundled native library differs from the staged input")
+                    dest.writestr(member_info(name), data)
+                    writer.writerow((name, "sha256=" + _sha256_b64(data), len(data)))
+                writer.writerow((record, "", ""))
+                dest.writestr(member_info(record), rows.getvalue().encode("utf-8"))
+            with zipfile.ZipFile(staged) as check:
+                bad = check.testzip()
+                if bad is not None:
+                    raise RuntimeError(f"Retagged wheel CRC check failed on member: {bad}")
+            os.replace(staged, dest_wheel)
     return dest_wheel
 
 
@@ -203,10 +267,11 @@ def _smoke_test_wheel(wheel_path: Path, lib_name: str) -> None:
         env.pop("WORLDFLUX_NATIVE_LIB", None)
         env.pop("WORLDFLUX_DISABLE_NATIVE", None)
         env["WORLDFLUX_REQUIRE_NATIVE"] = "1"
-        cwd = tempfile.gettempdir()
+        env.pop("PYTHONHOME", None)
+        cwd = td
 
         subprocess.run(
-            [str(vpy), "-m", "pip", "install", "--no-deps", "--no-index", "--quiet", str(wheel_path.resolve())],
+            [str(vpy), "-I", "-m", "pip", "--isolated", "install", "--no-deps", "--no-index", "--quiet", str(wheel_path.resolve())],
             check=True,
             cwd=cwd,
             env=env,
@@ -312,7 +377,7 @@ if nf_rep.passed is not False or nf_rep.non_finite_value_count < 1:
 
 print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf=", nf_rep.non_finite_value_count)
 """
-        subprocess.run([str(vpy), "-c", check_code], check=True, cwd=cwd, env=env)
+        subprocess.run([str(vpy), "-I", "-c", check_code], check=True, cwd=cwd, env=env)
         subprocess.run([str(wflux_bin), "--version"], check=True, cwd=cwd, env=env)
         # Exercise the installed artifact, not the source checkout or an existing CLI.
         examples = Path(__file__).resolve().parents[1] / "examples"
@@ -382,7 +447,27 @@ print("SMOKE_OK:", worldflux_cli.__version__, rep.report_sha256[:16], "mcap_nf="
             raise RuntimeError("Installed wheel ignored a changed delivery")
 
 
+def _stage_project(project: Path, stage: Path) -> None:
+    # Only stage build inputs. In particular, never follow links into local
+    # recordings, other checkouts or an output directory inside the project.
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = COPY_IGNORE(directory, names)
+        for name in names:
+            path = Path(directory) / name
+            if name not in ignored and (path.is_symlink() or not (path.is_file() or path.is_dir())):
+                raise ValueError(f"Unsafe build input: {path}")
+        return ignored
 
+    stage.mkdir()
+    for filename in ("pyproject.toml", "README.md", "LICENSE"):
+        source = project / filename
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f"Missing or unsafe build input: {source}")
+        shutil.copyfile(source, stage / filename)
+    src = project / "src"
+    if src.is_symlink() or stage.resolve().is_relative_to(src.resolve()):
+        raise ValueError(f"Unsafe source directory: {src}")
+    shutil.copytree(src, stage / "src", ignore=ignore)
 
 
 def main() -> int:
@@ -395,43 +480,39 @@ def main() -> int:
     args = parser.parse_args()
 
     project_dir = args.project_dir.resolve()
+    member = f"worldflux_cli/{args.lib_path.name}"
+    _check_target(args.platform_tag, member)
     lib_path = args.lib_path.resolve()
     if not lib_path.is_file():
         raise FileNotFoundError(f"Native library not found: {lib_path}")
-    if lib_path.name not in VALID_LIB_NAMES:
-        raise ValueError(f"Unexpected native library filename {lib_path.name!r}; expected one of {sorted(VALID_LIB_NAMES)}")
+    if lib_path.name != args.lib_path.name:
+        raise ValueError(f"Unexpected resolved native library filename {lib_path.name!r}")
+    if not 0 < lib_path.stat().st_size <= MAX_WHEEL_BYTES:
+        raise ValueError(f"Empty or oversized native library: {lib_path}")
     if not (project_dir / "pyproject.toml").is_file():
         raise FileNotFoundError(f"pyproject.toml not found in {project_dir}")
 
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wf_native_wheel_") as td:
         stage_dir = Path(td) / "pkg"
         tmp_build_out = Path(td) / "build_out"
-        tmp_retag_out = Path(td) / "retag_out"
-        tmp_build_out.mkdir(parents=True, exist_ok=True)
-        tmp_retag_out.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(project_dir, stage_dir, ignore=COPY_IGNORE)
+        tmp_build_out.mkdir()
+        _stage_project(project_dir, stage_dir)
         _inject_native_package_data(stage_dir / "pyproject.toml", lib_path.name)
-        shutil.copy2(lib_path, stage_dir / "src" / "worldflux_cli" / lib_path.name)
+        staged_lib = stage_dir / "src" / member
+        shutil.copyfile(lib_path, staged_lib)
+        library_digest = hashlib.sha256(staged_lib.read_bytes()).digest()
         base_whl = _build_base_wheel(stage_dir, tmp_build_out)
-        staged_whl = _retag_wheel(
-            base_whl,
-            tmp_retag_out,
-            args.platform_tag,
-            f"worldflux_cli/{lib_path.name}",
-        )
-        if args.smoke_test:
-            _smoke_test_wheel(staged_whl, lib_path.name)
-
-        out_dir = args.out_dir.resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        final_whl = out_dir / staged_whl.name
-        tmp_dest = out_dir / f".{staged_whl.name}.{os.getpid()}.tmp"
-        try:
-            shutil.copy2(staged_whl, tmp_dest)
-            os.replace(tmp_dest, final_whl)
-        finally:
-            if tmp_dest.exists():
-                tmp_dest.unlink(missing_ok=True)
+        # Publish only a verified wheel. Keep the final rename on the same filesystem.
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".wf_publish_") as publish:
+            staged_whl = _retag_wheel(
+                base_whl, Path(publish), args.platform_tag, member, library_digest=library_digest,
+            )
+            if args.smoke_test:
+                _smoke_test_wheel(staged_whl, lib_path.name)
+            final_whl = out_dir / staged_whl.name
+            os.replace(staged_whl, final_whl)
 
     print(f"[build_native_wheel] Built {final_whl} ({final_whl.stat().st_size:,} bytes)", flush=True)
     return 0

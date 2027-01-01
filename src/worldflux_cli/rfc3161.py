@@ -225,10 +225,9 @@ def _verify_openssl_ts(
     if not ca_file.is_file():
         return False, f"TSA CA bundle not found: {ca_file}"
     clamped_timeout = _clamp_timeout(timeout_sec)
-    with tempfile.NamedTemporaryFile(suffix=".tsr", delete=False) as tf:
-        tf.write(tsr_der)
-        tmp_tsr = Path(tf.name)
-    try:
+    with tempfile.TemporaryDirectory() as work:
+        tmp_tsr = Path(work) / "response.tsr"
+        tmp_tsr.write_bytes(tsr_der)
         try:
             proc = subprocess.run(
                 [
@@ -252,8 +251,6 @@ def _verify_openssl_ts(
         ok = proc.returncode == 0
         msg = (proc.stderr or proc.stdout or "").strip()
         return ok, "" if ok else (msg or f"openssl ts -verify failed ({proc.returncode})")
-    finally:
-        tmp_tsr.unlink(missing_ok=True)
 
 
 def parse_and_verify_timestamp_response(

@@ -7,6 +7,7 @@ body:
     id: dataset
     attributes:
       label: Public dataset URL or repository
+      description: Use a public link that works without signing in. Omit access tokens and signed URLs.
       placeholder: "e.g. https://huggingface.co/datasets/... or https://github.com/org/repo"
     validations:
       required: true

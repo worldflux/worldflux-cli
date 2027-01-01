@@ -248,3 +248,22 @@ def test_drift_thresholds_use_unrounded_measurements(ratio, expected):
         second["timestamp"] = first["timestamp"] * ratio
     result = diff_reports(audit_bytes("a", _raw(a)), audit_bytes("b", _raw(b)))
     assert result.comparability.status == expected
+
+
+def test_overflowing_frequency_does_not_approve_or_emit_nonfinite_json():
+    report = audit_bytes("tiny.jsonl", _raw([dict(timestamp=t, speed_mps=1) for t in (0, 1e-320)]))
+    assert report.sample_rate_hz == 0
+    assert "invalid_timestamp" in report.context.problems
+    assert diff_reports(report, report).verdict == "INCOMPARABLE"
+    json.dumps(report.to_dict(), allow_nan=False)
+
+
+def test_overflowing_clock_ratios_preserve_mismatch_and_emit_json_null():
+    def recording(end):
+        return audit_bytes("x", _raw([dict(timestamp=t, speed_mps=1) for t in (0, end)]))
+
+    diff = diff_reports(recording(1e-307), recording(1000))
+    assert diff.verdict == "INCOMPARABLE"
+    assert {"duration_mismatch", "sample_rate_mismatch"} <= set(diff.comparability.blockers)
+    assert diff.comparability.duration_ratio is diff.comparability.sample_rate_ratio is None
+    json.dumps(diff.to_dict(), allow_nan=False)

@@ -292,6 +292,8 @@ def read_checked_mcap(path: Path, contract: dict[str, Any], contract_path: Path)
 
 def check_mcap_bytes(raw: bytes, contract: dict[str, Any]) -> dict[str, Any]:
     """Apply validated rules to the same immutable bytes used for delivery identity."""
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("MCAP exceeds input contract byte limit.")
     return _evaluate_channels(inspect_mcap_channels(raw), contract, _empty_result("", ""))
 
 

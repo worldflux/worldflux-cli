@@ -215,3 +215,25 @@ def test_dense_irregular_clocks_keep_short_reversals_and_never_bridge_a_missing_
     points[first + 7] = replace(points[first + 7], clearance_measured=False)
     page = render_html_report(replace(rep, timeline=points, frame_count=len(points)))
     assert "Chart omitted" in page and "<svg" not in page
+
+
+def test_export_csv_rejects_source_alias_and_preserves_prior_output(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(b'{"speed_mps":0.25,"clearance_m":2}')
+    dest = tmp_path / "report.csv"
+    dest.hardlink_to(source)
+    args = ["export-csv", str(source), "--out", str(dest)]
+    assert run_cli(args) == 2
+    assert source.read_bytes() == b'{"speed_mps":0.25,"clearance_m":2}'
+    dest.unlink()
+    dest.write_bytes(b"prior")
+
+    def fail(*args):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(os, "replace", fail)
+    assert run_cli(args) == 2
+    assert dest.read_bytes() == b"prior" and set(tmp_path.iterdir()) == {source, dest}

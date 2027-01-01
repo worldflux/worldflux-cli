@@ -60,6 +60,30 @@ MAX_MCAP_TIMING_MESSAGES = MAX_FRAMES * 4
 MAX_PARQUET_ROWS = MAX_FRAMES
 
 
+def _file_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+
+
+def _read_sized_fd(
+    fd: int, size: int, expected_identity: tuple[int, ...] | None = None,
+) -> bytes:
+    """Consume a checked descriptor, detecting growth and short reads."""
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        # BufferedReader can allocate the requested size up front. The safety
+        # ceiling may be hundreds of MiB even for a tiny input.
+        data = fh.read(size + 1)
+        if expected_identity is not None and _file_identity(os.fstat(fd)) != expected_identity:
+            raise ValueError("Input changed while reading. Retry with an immutable file.")
+    if len(data) != size:
+        raise ValueError("Input file size changed while reading. Retry with an immutable file.")
+    return data
+
+
 def read_bounded_input_bytes(
     path: Path,
     max_bytes: int | None = None,
@@ -71,10 +95,11 @@ def read_bounded_input_bytes(
     Evaluation order:
     1. Open a single file descriptor (with `O_NOFOLLOW` when requested) to avoid stat-then-open races.
     2. Check `stat.S_ISREG(st.st_mode)` and `st.st_size <= limit` on that fd via `os.fstat(fd)`.
-    3. Read at most `limit + 1` bytes from that same fd and verify `len(data) <= limit`.
+    3. Read at most `st.st_size + 1` bytes from that same fd and verify the size is unchanged.
     """
     limit = MAX_RAW_INPUT_BYTES if max_bytes is None else max_bytes
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    # Opening a FIFO for reading can block indefinitely before the fstat check.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     if nofollow and hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -97,19 +122,7 @@ def read_bounded_input_bytes(
     except BaseException:
         os.close(fd)
         raise
-    try:
-        fh = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-    with fh:
-        data = fh.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(
-            f"Input file size exceeds {limit} byte in-memory safety limit while reading. "
-            "Pre-filter large recordings with `mcap filter` (topic/time window) before running wflux."
-        )
-    return data
+    return _read_sized_fd(fd, st.st_size)
 
 
 def read_bounded_file_nofollow(
@@ -118,6 +131,7 @@ def read_bounded_file_nofollow(
     *,
     max_bytes: int,
     allowed_root: Path | None = None,
+    expected_identity: tuple[int, ...] | None = None,
 ) -> tuple[bytes, Path]:
     """Read a regular file from `parent_dir/filename` using dir_fd + O_NOFOLLOW + fstat."""
     if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
@@ -149,7 +163,8 @@ def read_bounded_file_nofollow(
                     dir_fd = cur_fd
             else:
                 dir_fd = os.open(os.fspath(parent_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0), dir_fd=dir_fd)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(filename, flags | getattr(os, "O_BINARY", 0), dir_fd=dir_fd)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 raise ValueError(f"Refusing symlink or non-directory LeRobot metadata: {filename}") from exc
@@ -159,30 +174,29 @@ def read_bounded_file_nofollow(
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"Refusing non-regular LeRobot metadata: {filename}")
-            if st.st_size > max_bytes:
-                raise ValueError(
-                    f"Input file size ({st.st_size} bytes) exceeds {max_bytes} byte in-memory safety limit."
-                )
-        except BaseException:
-            os.close(fd)
-            raise
-        try:
-            fh = os.fdopen(fd, "rb")
-        except BaseException:
-            os.close(fd)
-            raise
-        with fh:
-            data = fh.read(max_bytes + 1)
-        if len(data) > max_bytes:
+    else:
+        before = candidate.lstat()
+        if not stat.S_ISREG(before.st_mode) or getattr(before, "st_reparse_tag", 0):
+            raise ValueError(f"Refusing non-regular LeRobot metadata: {filename}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(candidate, flags | getattr(os, "O_NOFOLLOW", 0))
+        if expected_identity is None:
+            expected_identity = _file_identity(before)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular LeRobot metadata: {filename}")
+        if expected_identity is not None and _file_identity(st) != expected_identity:
+            raise ValueError("Input changed while opening. Retry with an immutable file.")
+        if st.st_size > max_bytes:
             raise ValueError(
-                f"Input file size exceeds {max_bytes} byte in-memory safety limit while reading."
+                f"Input file size ({st.st_size} bytes) exceeds {max_bytes} byte in-memory safety limit."
             )
-        return data, resolved
-    return read_bounded_input_bytes(candidate, max_bytes=max_bytes, nofollow=True), resolved
+    except BaseException:
+        os.close(fd)
+        raise
+    return _read_sized_fd(fd, st.st_size, expected_identity), resolved
+
 
 NON_KINEMATIC_ROS2_SCHEMAS: frozenset[str] = frozenset(
     {
@@ -462,13 +476,18 @@ def _decode_cdr_utf8_cached(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _cdr_read_str(buf: bytes, off: int, little_endian: bool = True, *, require_nul: bool = False) -> tuple[str, int]:
+def _cdr_read_str(
+    buf: bytes, off: int, little_endian: bool = True, *,
+    require_nul: bool = False, max_length: int | None = None,
+) -> tuple[str, int]:
     endian = "<" if little_endian else ">"
     off = _cdr_align(off, 4)
     if off + 4 > len(buf):
         raise ValueError("Truncated CDR string length")
     (length,) = struct.unpack_from(f"{endian}I", buf, off)
     off += 4
+    if max_length is not None and length > max_length:
+        raise _JointStateLimitError("JointState name exceeds limit")
     if length == 0 or off + length > len(buf):
         raise ValueError("Truncated CDR string payload")
     raw = buf[off : off + length]
@@ -799,6 +818,10 @@ def _parse_joint_trajectory_cdr(
     return out_jt
 
 
+class _JointStateLimitError(ValueError):
+    """An embedded schema must not bypass the built-in JointState limits."""
+
+
 def _cdr_read_f64_dyn_array(buf: bytes, off: int, little_endian: bool = True) -> tuple[list[float], int]:
     endian = "<" if little_endian else ">"
     off = _cdr_align(off, 4)
@@ -806,6 +829,8 @@ def _cdr_read_f64_dyn_array(buf: bytes, off: int, little_endian: bool = True) ->
         raise ValueError("Truncated CDR array length")
     (n,) = struct.unpack_from(f"{endian}I", buf, off)
     off += 4
+    if n > _MAX_CDR_JOINTS:
+        raise _JointStateLimitError("JointState array exceeds limit")
     if n == 0:
         return [], off
     off = _cdr_align(off, 8)
@@ -814,6 +839,31 @@ def _cdr_read_f64_dyn_array(buf: bytes, off: int, little_endian: bool = True) ->
         raise ValueError("Truncated CDR float64 array")
     vals = list(struct.unpack_from(f"{endian}{n}d", buf, off))
     return vals, off + need
+
+
+def _cdr_joint_state(
+    body: bytes, little_endian: bool,
+) -> tuple[float, list[str], list[float], list[float], list[float]]:
+    stamp, _, off = _cdr_read_header(body, 0, little_endian)
+    off = _cdr_align(off, 4)
+    if off + 4 > len(body):
+        raise ValueError("Truncated JointState name array length")
+    (n_names,) = struct.unpack_from("<I" if little_endian else ">I", body, off)
+    off += 4
+    if n_names > _MAX_CDR_JOINTS:
+        raise _JointStateLimitError("Invalid JointState name array length in CDR payload.")
+    if n_names > (len(body) - off) // 4:
+        raise ValueError("Truncated JointState names")
+    names = []
+    for _ in range(n_names):
+        name, off = _cdr_read_str(body, off, little_endian, max_length=_MAX_CDR_STR_LEN)
+        names.append(name)
+    positions, off = _cdr_read_f64_dyn_array(body, off, little_endian)
+    velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian)
+    efforts = []
+    if off < len(body):
+        efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian)
+    return stamp, names, positions, velocities, efforts
 
 
 def _decode_ros2_cdr(
@@ -966,26 +1016,9 @@ def _decode_ros2_cdr(
         }
 
     if norm_schema in ("sensor_msgs/msg/jointstate", "sensor_msgs/jointstate"):
-        ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
-        off = _cdr_align(off, 4)
-        if off + 4 > len(body):
-            return None
-        (n_names,) = struct.unpack_from(f"{endian}I", body, off)
-        off += 4
-        if n_names > (len(body) - off) // 4:
-            raise ValueError("Invalid JointState name array length in CDR payload.")
-        jnames: list[str] = []
-        for _ in range(n_names):
-            jn, off = _cdr_read_str(body, off, little_endian=little_endian)
-            jnames.append(jn)
-        positions, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        if off < len(body):
-            efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-            if dropped_nf_out is not None:
-                dnf = sum(1 for v in efforts if not math.isfinite(v))
-                if dnf:
-                    dropped_nf_out[0] += dnf
+        ts, jnames, positions, velocities, efforts = _cdr_joint_state(body, little_endian)
+        if dropped_nf_out is not None:
+            dropped_nf_out[0] += sum(1 for v in efforts if not math.isfinite(v))
         out_js: dict[str, Any] = {
             "timestamp": round(ts if ts > 0 else ts_fallback, 6),
             "header_stamp": round(ts, 6),
@@ -1237,24 +1270,7 @@ def _decode_ros2_runtime_cdr(
         return base
 
     if norm_schema in ("sensor_msgs/msg/jointstate", "sensor_msgs/jointstate"):
-        hdr_ts, _, off = _cdr_read_header(body, 0, little_endian=little_endian)
-        off = _cdr_align(off, 4)
-        if off + 4 > len(body):
-            return None
-        (n_names,) = struct.unpack_from(f"{endian}I", body, off)
-        off += 4
-        if n_names > (len(body) - off) // 4:
-            return None
-        jnames: list[str] = []
-        for _ in range(n_names):
-            jn, off = _cdr_read_str(body, off, little_endian=little_endian)
-            jnames.append(jn)
-        positions, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        velocities, off = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
-        if off >= len(body):
-            efforts: list[float] = []
-        else:
-            efforts, _ = _cdr_read_f64_dyn_array(body, off, little_endian=little_endian)
+        hdr_ts, jnames, positions, velocities, efforts = _cdr_joint_state(body, little_endian)
         if hdr_ts >= 0:
             base["header_stamp"] = round(hdr_ts, 6)
             if "timestamp" not in base:
@@ -1476,6 +1492,43 @@ def _coalesce_runtime_frames(
     return merged
 
 
+def _check_zstd_frame_ends(data: bytes, codec: Any) -> None:
+    """Confirm framing after a bounded python-zstandard stream read.
+
+    stream_reader can return EOF on a partial final block or checksum, even
+    after emitting the full expected output. Walk only block headers, leaving
+    content and checksum validation to the codec (RFC 8878, sections 3.1.1-2).
+    """
+    view = memoryview(data)
+    pos = 0
+    while pos < len(view):
+        if pos + 4 > len(view):
+            raise ValueError("MCAP zstd chunk contains trailing incomplete frame bytes.")
+        magic = struct.unpack_from("<I", view, pos)[0]
+        if 0x184D2A50 <= magic <= 0x184D2A5F:
+            if pos + 8 > len(view):
+                raise ValueError("Truncated MCAP zstd skippable frame header.")
+            pos += 8 + struct.unpack_from("<I", view, pos + 4)[0]
+        else:
+            params = codec.get_frame_parameters(view[pos:])
+            pos += codec.frame_header_size(view[pos:])
+            while True:
+                if pos + 3 > len(view):
+                    raise ValueError("Truncated MCAP zstd block header.")
+                block = int.from_bytes(view[pos : pos + 3], "little")
+                kind = (block >> 1) & 3
+                if kind == 3:
+                    raise ValueError("Invalid MCAP zstd block type.")
+                # An RLE block stores one byte regardless of its decoded length.
+                pos += 3 + (1 if kind == 1 else block >> 3)
+                if block & 1:
+                    break
+            if params.has_checksum:
+                pos += 4
+        if pos > len(view):
+            raise ValueError("MCAP zstd chunk did not reach frame EOF.")
+
+
 def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX_CHUNK_BYTES) -> bytes:
     comp = compression.strip().lower()
     limit = min(MAX_CHUNK_BYTES, max(0, max_bytes))
@@ -1486,17 +1539,17 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
 
     if comp == "zlib":
         dec = zlib.decompressobj()
-        inflated = dec.decompress(chunk_bytes, limit + 1)
+        try:
+            inflated = dec.decompress(chunk_bytes, limit + 1)
+        except zlib.error as exc:
+            raise ValueError(f"MCAP zlib chunk decompression failed: {exc}") from exc
         if len(inflated) > limit:
             raise DecodeLimitError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
         if not dec.eof:
             raise ValueError("MCAP zlib chunk stream did not reach EOF inside quota.")
-        tail = dec.flush(limit + 1 - len(inflated))
-        if len(inflated) + len(tail) > limit:
-            raise DecodeLimitError("MCAP zlib chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
         if dec.unused_data:
             raise ValueError("MCAP zlib chunk contains trailing unconsumed bytes.")
-        return inflated + tail
+        return inflated
 
     if comp == "zstd":
         if not chunk_bytes:
@@ -1513,9 +1566,11 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                 decomp_param = getattr(std_zstd, "DecompressionParameter", None)
                 if decomp_param is not None and hasattr(decomp_param, "window_log_max"):
                     zstd_opts = {decomp_param.window_log_max: 26}  # 64 MiB max window parity with zstandard
-                remaining = chunk_bytes
+                compressed = memoryview(chunk_bytes)
+                pos = 0
                 try:
-                    while len(remaining) > 0:
+                    while pos < len(compressed):
+                        frame_start = pos
                         if zstd_opts is not None:
                             try:
                                 dobj = decomp_cls(options=zstd_opts)
@@ -1523,26 +1578,25 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                                 dobj = decomp_cls()
                         else:
                             dobj = decomp_cls()
-                        pos = 0
-                        while pos < len(remaining) and not getattr(dobj, "eof", False):
-                            step = remaining[pos : pos + 65536]
+                        while pos < len(compressed) and not dobj.eof:
+                            # unused_data copies read-ahead bytes at each frame end.
+                            # Start small when a chunk contains concatenated frames.
+                            step_size = 1024 if frame_start and pos == frame_start else 65536
+                            step = compressed[pos : pos + step_size]
                             pos += len(step)
-                            try:
-                                out = dobj.decompress(step, max_length=limit + 1 - total_out)
-                            except TypeError:
-                                out = dobj.decompress(step)
+                            out = dobj.decompress(step, max_length=limit + 1 - total_out)
                             total_out += len(out)
                             if total_out > limit:
                                 raise DecodeLimitError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
                             if out:
                                 decompressed_parts.append(out)
-                        if hasattr(dobj, "eof") and not dobj.eof:
+                        if not dobj.eof:
                             raise ValueError("MCAP zstd chunk did not reach frame EOF.")
-                        unused = getattr(dobj, "unused_data", b"")
-                        next_remaining = bytes(unused) + remaining[pos:]
-                        if len(next_remaining) >= len(remaining):
+                        # Rewind only the bytes read ahead. Copying the entire suffix
+                        # for every frame is quadratic for concatenated recordings.
+                        pos -= len(dobj.unused_data)
+                        if pos <= frame_start:
                             raise ValueError("MCAP zstd chunk made no decompression progress.")
-                        remaining = next_remaining
                 except ValueError:
                     raise
                 except zstd_err as exc:
@@ -1575,6 +1629,7 @@ def _decompress_chunk(compression: str, chunk_bytes: bytes, max_bytes: int = MAX
                         if total_stream > limit:
                             raise DecodeLimitError("MCAP zstd chunk exceeds maximum uncompressed size quota (Zip-bomb guard).")
                         stream_out.append(blk)
+                _check_zstd_frame_ends(chunk_bytes, zstandard)
             except zstandard.ZstdError as exc:
                 raise ValueError(f"MCAP zstd chunk decompression failed: {exc}") from exc
             if raw_bio.tell() < len(chunk_bytes):
@@ -1962,9 +2017,14 @@ def _walk_ros1_bag_records(
                 inflated = raw_chunk
             elif comp == "bz2":
                 dec = bz2.BZ2Decompressor()
-                inflated = dec.decompress(raw_chunk, max_length=max_allowed + 1)
-                if len(inflated) > max_allowed or not dec.eof:
+                try:
+                    inflated = dec.decompress(raw_chunk, max_length=max_allowed + 1)
+                except OSError as exc:
+                    raise ValueError("ROS 1 .bag bz2 chunk decompression failed.") from exc
+                if len(inflated) > max_allowed:
                     raise ValueError("ROS 1 .bag bz2 chunk exceeds maximum uncompressed quota.")
+                if not dec.eof or dec.unused_data:
+                    raise ValueError("Truncated ROS 1 .bag bz2 chunk or trailing unconsumed bytes.")
             else:
                 raise UnsupportedCompressionError(f"Unsupported ROS 1 .bag chunk compression '{comp}'.")
             state["total_inflated"] += len(inflated)
@@ -2002,6 +2062,7 @@ def _ingest_ros2_message(
     seq: int | None = None,
     runtime_raw_frames: list[dict[str, Any]] | None = None,
     schema_id: int | None = None,
+    track_actions: bool = True,
 ) -> None:
     """Decode and ingest one ROS 2 message from MCAP or SQLite3 .db3 into raw frames."""
     def _record_skipped_nk() -> None:
@@ -2067,7 +2128,7 @@ def _ingest_ros2_message(
             if len(frames) >= max_premerge:
                 state["truncated_frames"] = True
                 return True
-            if "action" in frame:
+            if track_actions and "action" in frame:
                 act_list = state.setdefault("ros_action_indices", [])
                 if isinstance(act_list, list):
                     act_list.append(len(frames))
@@ -2129,10 +2190,14 @@ def _ingest_ros2_message(
     has_cdr_magic = len(msg_bytes) >= 4 and msg_bytes[:2] in (b"\x00\x01", b"\x00\x00")
     if msg_encoding == "cdr" or (msg_encoding == "" and has_cdr_magic):
         dnf_box = [0]
+        limit_exceeded = False
         try:
             decoded_cdr = _decode_ros2_cdr(
                 schema_name, msg_bytes, log_time_ns, topic=topic, dropped_nf_out=dnf_box
             )
+        except _JointStateLimitError:
+            limit_exceeded = True
+            decoded_cdr = None
         except Exception:
             decoded_cdr = None
         if decoded_cdr is not None:
@@ -2145,14 +2210,14 @@ def _ingest_ros2_message(
             if len(frames) >= max_premerge:
                 state["truncated_frames"] = True
                 return
-            if norm_schema_raw in (
+            if track_actions and (norm_schema_raw in (
                 "sensor_msgs/msg/jointstate",
                 "sensor_msgs/jointstate",
                 "control_msgs/msg/dynamicjointstate",
                 "control_msgs/dynamicjointstate",
                 "trajectory_msgs/msg/jointtrajectory",
                 "trajectory_msgs/jointtrajectory",
-            ) or "action" in decoded_cdr:
+            ) or "action" in decoded_cdr):
                 act_list = state.setdefault("ros_action_indices", [])
                 if isinstance(act_list, list):
                     act_list.append(len(frames))
@@ -2171,7 +2236,7 @@ def _ingest_ros2_message(
         if allow_non_kinematic_topics and norm_schema_raw in NON_KINEMATIC_ROS2_SCHEMAS:
             state["skipped_non_kinematic"] = state.get("skipped_non_kinematic", 0) + 1
             return
-        if _try_embedded_schema_decode():
+        if not limit_exceeded and _try_embedded_schema_decode():
             return
         state["undecoded"] += 1
         if undecoded_counts is not None:
@@ -2224,7 +2289,7 @@ def _ingest_ros2_message(
                     if len(frames) >= max_premerge:
                         state["truncated_frames"] = True
                         return
-                    if "action" in parsed:
+                    if track_actions and "action" in parsed:
                         act_list = state.setdefault("ros_action_indices", [])
                         if isinstance(act_list, list):
                             act_list.append(len(frames))
@@ -2860,6 +2925,7 @@ def _walk_mcap_records(
                 seq=msg_seq,
                 runtime_raw_frames=runtime_raw_frames,
                 schema_id=schema_id,
+                track_actions=not timing_only,
             )
             if timing is not None:
                 if len(frames) > previous_frames:
@@ -2895,7 +2961,12 @@ def _walk_mcap_records(
                     "`--ignore-non-kinematic` skips recognized auxiliary topics only after chunk decompression."
                 )
             chunk_bytes = bytes(payload[rec_start : rec_start + rec_len])
-            inflated = _decompress_chunk(compression, chunk_bytes, max_bytes=min(MAX_CHUNK_BYTES, rem_budget))
+            try:
+                inflated = _decompress_chunk(compression, chunk_bytes, max_bytes=uncompressed_size)
+            except DecodeLimitError as exc:
+                if uncompressed_size == min(MAX_CHUNK_BYTES, rem_budget):
+                    raise
+                raise ValueError(f"MCAP chunk exceeds declared uncompressed_size. {exc}") from exc
             if (uncompressed_size > 0 or len(inflated) > 0) and len(inflated) != uncompressed_size:
                 raise ValueError("MCAP chunk uncompressed_size does not match actual inflated length.")
             if uncompressed_crc != 0 and (zlib.crc32(inflated) & 0xFFFFFFFF) != uncompressed_crc:
@@ -3642,12 +3713,9 @@ def _parse_ros2_db3_bytes(
         if conn is None:
             fd, tmp_name = tempfile.mkstemp(prefix="wf_db3_", suffix=".db3")
             tmp_path = Path(tmp_name)
-            try:
-                with open(fd, "wb") as handle:
-                    handle.write(raw_bytes)
-            except Exception:
-                raise
-            conn = sqlite3.connect(f"file:{tmp_path.as_posix()}?mode=ro", uri=True)
+            with open(fd, "wb") as handle:
+                handle.write(raw_bytes)
+            conn = sqlite3.connect(f"{tmp_path.as_uri()}?mode=ro", uri=True)
 
         tables = {
             row[0]
@@ -3661,19 +3729,11 @@ def _parse_ros2_db3_bytes(
             )
 
         topic_cols = {row[1] for row in conn.execute("PRAGMA table_info(topics)").fetchall()}
-        if "serialization_format" in topic_cols:
-            topic_rows = conn.execute(
-                "SELECT id, name, type, serialization_format FROM topics ORDER BY id ASC"
-            ).fetchall()
-        else:
-            topic_rows = [
-                (tid, name, mtype, "cdr")
-                for tid, name, mtype in conn.execute(
-                    "SELECT id, name, type FROM topics ORDER BY id ASC"
-                ).fetchall()
-            ]
-        for tid_raw, topic_name_raw, msg_type_raw, ser_fmt_raw in topic_rows:
-            tid = int(tid_raw)
+        fmt = "serialization_format" if "serialization_format" in topic_cols else "'cdr'"
+        topic_rows = conn.execute(f"SELECT id, name, type, {fmt} FROM topics ORDER BY id ASC")
+        for tid, topic_name_raw, msg_type_raw, ser_fmt_raw in topic_rows:
+            if type(tid) is not int or tid in channels:
+                raise ValueError("Invalid or duplicate ROS 2 .db3 topic ID.")
             topic_name = str(topic_name_raw or f"channel_{tid}")
             msg_type = str(msg_type_raw or "")
             ser_fmt = str(ser_fmt_raw or "cdr").strip().lower()
@@ -3685,18 +3745,24 @@ def _parse_ros2_db3_bytes(
             batch = cur.fetchmany(2048)
             if not batch:
                 break
-            for tid_raw, ts_raw, blob in batch:
-                tid = int(tid_raw)
-                ts_ns = int(ts_raw) if ts_raw is not None else -1
-                topic, schema_id, msg_encoding = channels.get(tid, (f"channel_{tid}", 0, "cdr"))
-                schema_name, _schema_enc = schemas.get(schema_id, ("", msg_encoding))
-                msg_bytes = bytes(blob) if blob is not None else b""
+            for tid, ts_raw, blob in batch:
+                if type(tid) is not int or tid not in channels:
+                    raise ValueError("ROS 2 .db3 message references an invalid or unknown topic ID.")
+                if ts_raw is not None and type(ts_raw) is not int:
+                    raise ValueError("Expected an integer ROS 2 .db3 timestamp.")
+                # SQLite's BLOB affinity does not enforce the storage class.
+                # bytes(integer) would allocate that many zero bytes.
+                if not isinstance(blob, bytes):
+                    raise ValueError("Expected a BLOB for ROS 2 .db3 message data.")
+                ts_ns = ts_raw if ts_raw is not None else -1
+                topic, schema_id, msg_encoding = channels[tid]
+                schema_name, _schema_enc = schemas[schema_id]
                 _ingest_ros2_message(
                     topic=topic,
                     channel_id=tid,
                     schema_name=schema_name,
                     msg_encoding=msg_encoding,
-                    msg_bytes=msg_bytes,
+                    msg_bytes=blob,
                     log_time_ns=ts_ns,
                     frames=raw_frames,
                     ros2_indices=ros2_indices,

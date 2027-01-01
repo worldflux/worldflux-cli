@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -362,3 +363,155 @@ def test_sim_check_verifies_local_external_slices_and_protects_inputs(tmp_path, 
     report = check(1)
     assert report["coverage_status"] == "INCOMPLETE"
     assert report["onnx"]["tensor_findings"][0]["reason"] == "external_range_mismatch"
+
+
+def test_model_size_checked_before_reading(tmp_path, monkeypatch):
+    model_file = tmp_path / "model.onnx"
+    model_file.write_bytes(model(node("Identity")))
+    monkeypatch.setattr("worldflux_cli.mcap_parser.MAX_RAW_INPUT_BYTES", 4)
+    with pytest.raises(ValueError, match="safety limit"):
+        inspect_onnx_file(model_file)
+
+
+@pytest.mark.parametrize("extra", [[], ["--measure"]])
+def test_budget_json_must_not_replace_model_or_external_weights(tmp_path, extra):
+    policy = tmp_path / "policy.onnx"
+    weights = tmp_path / "weights.bin"
+    weights.write_bytes(struct.pack("<2f", 1, 2))
+    policy.write_bytes(model(node("Identity") + field(5, external("w", weights.name))))
+    for path in (policy, weights):
+        original = path.read_bytes()
+        args = ["check-onnx-budget", str(policy), "--json", str(path), *extra]
+        assert run_cli(args) == 2
+        assert path.read_bytes() == original
+
+
+def _external_model(tmp_path, *refs):
+    path = tmp_path / "policy.onnx"
+    path.write_bytes(model(node("Identity") + b"".join(field(5, ref) for ref in refs)))
+    return path
+
+
+def test_external_directory_replaced_while_model_is_read(tmp_path, monkeypatch):
+    from worldflux_cli import onnx_inspector as inspector
+
+    root = tmp_path / "model"
+    root.mkdir()
+    model_path = _external_model(root, external("x", "weights.bin"))
+    (root / "weights.bin").write_bytes(bytes(8))
+    original = inspector.read_bounded_input_bytes
+
+    def replace_root(path):
+        data = original(path)
+        root.rename(tmp_path / "old")
+        root.mkdir()
+        (root / "weights.bin").write_bytes(struct.pack("<2f", float("nan"), 1))
+        return data
+
+    monkeypatch.setattr(inspector, "read_bounded_input_bytes", replace_root)
+    report = inspect_onnx_file(model_path)
+    assert report.external_data_verified is False and report.nan_inf_weight_count == 0
+
+
+def test_unreadable_tensor_path_and_hardlink_are_not_report_destinations(tmp_path):
+    blob = tmp_path / "weights.bin"
+    path = _external_model(tmp_path, external("x", blob.name, offset="invalid"))
+    with pytest.raises(ValueError, match="external ONNX tensor"):
+        inspect_onnx_file(path, report_path=blob)
+    blob.write_bytes(bytes(8))
+    alias = tmp_path / "alias"
+    alias.hardlink_to(blob)
+    path = _external_model(tmp_path, external("x", blob.name))
+    with pytest.raises(ValueError, match="external ONNX tensor"):
+        inspect_onnx_file(path, report_path=alias)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("swap", ["parent", "leaf", "short"])
+def test_external_tensor_swap_on_open(tmp_path, monkeypatch, fallback, swap):
+    folder = tmp_path / "blobs"
+    folder.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    blob = folder / "weights.bin"
+    blob.write_bytes(bytes(8))
+    other = outside / blob.name
+    other.write_bytes(struct.pack("<2f", float("nan"), 0))
+    model_path = _external_model(tmp_path, external("x", "blobs/weights.bin"))
+    original = os.open
+    if not fallback and (original not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+        pytest.skip("requires openat and O_NOFOLLOW")
+    opened = []
+
+    def swap_on_open(path, flags, *args, **kwargs):
+        if Path(path).name == blob.name:
+            if not fallback:
+                assert kwargs["dir_fd"] is not None and flags & os.O_NOFOLLOW
+                assert flags & os.O_NONBLOCK
+            if swap == "parent":
+                folder.rename(tmp_path / "old")
+                folder.symlink_to(outside, target_is_directory=True)
+            elif swap == "leaf":
+                blob.unlink()
+                blob.symlink_to(other)
+            else:
+                blob.write_bytes(b"short")
+            opened.append(path)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_on_open)
+    monkeypatch.setattr(os, "supports_dir_fd", set() if fallback else {swap_on_open})
+    report = inspect_onnx_file(model_path)
+    assert opened and report.nan_inf_weight_count == 0
+    assert report.external_data_verified == (swap == "parent" and not fallback)
+
+
+def test_external_checksum_cache_is_bound_to_opened_file(tmp_path, monkeypatch):
+    blob = tmp_path / "weights.bin"
+    blob.write_bytes(bytes(8))
+    checksum = hashlib.sha1(bytes(8), usedforsecurity=False).hexdigest()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(struct.pack("<2f", float("inf"), 0))
+    path = _external_model(tmp_path, *(external(x, blob.name, checksum=checksum) for x in "ab"))
+    original = os.fdopen
+    seen = 0
+
+    def replace_after_open(fd, *args, **kwargs):
+        nonlocal seen
+        if os.fstat(fd).st_size == 8:
+            seen += 1
+        return original(fd, *args, **kwargs)
+
+    from worldflux_cli import onnx_inspector as inspector
+    read_metadata = inspector._external_fields
+
+    def replace_before_next_tensor(entries):
+        if seen:
+            replacement.replace(blob)
+        return read_metadata(entries)
+
+    monkeypatch.setattr(os, "fdopen", replace_after_open)
+    monkeypatch.setattr(inspector, "_external_fields", replace_before_next_tensor)
+    report = inspect_onnx_file(path)
+    assert seen == 2 and report.external_data_verified is False
+    assert report.nan_inf_weight_count == 0
+    assert report.tensor_findings[0]["reason"] == "external_checksum_mismatch"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_external_tensor_fifo_and_directory_are_not_opened_as_streams(tmp_path, monkeypatch):
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "folder").mkdir()
+    model_path = _external_model(tmp_path, external("f", "fifo"), external("d", "folder"))
+    original = os.open
+
+    def checked(path, flags, *args, **kwargs):
+        if Path(path).name == "fifo":
+            assert flags & os.O_NONBLOCK
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {checked})
+    report = inspect_onnx_file(model_path)
+    assert report.external_data_verified is False
+    assert [f["reason"] for f in report.tensor_findings] == ["external_file_unavailable"] * 2

@@ -399,3 +399,12 @@ def test_missing_clock_never_falls_back_to_row_position():
     missing = _audit(rows, chunk_size=1)
     assert not missing["passed"] and missing["timing_status"] == "NOT_EVALUATED"
     assert missing["frame_interval_count"] == 0
+
+
+def test_overflowing_action_delta_keeps_clock_observation_but_is_not_a_timed_transition():
+    rows = [{"timestamp": i / 100, "action": [a]} for i, a in enumerate([1e308, -1e308])]
+    result = _audit(rows, chunk_size=1)
+    assert result["integrity_counts"] == {"invalid_action_delta": 1}
+    assert result["timing_observation_count"] == 1
+    assert result["timed_transition_count"] == result["total_transitions"] == 0
+    assert not result["passed"]

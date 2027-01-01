@@ -12,13 +12,9 @@ import statistics
 from typing import Any
 
 from .command_response import adjacent, scan_responses
-from .lerobot_audit import audit_lerobot_dataset_checks
+from .lerobot_audit import _is_finite_num, audit_lerobot_dataset_checks
 
 _MAX_RESPONSE_PAIRS = 8_000_000
-
-
-def _is_finite_num(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
 
 
 def _opt_num(*vals: Any) -> float | None:
@@ -26,6 +22,22 @@ def _opt_num(*vals: Any) -> float | None:
         if _is_finite_num(v):
             return float(v)
     return None
+
+
+def _population_stddev(values: list[float]) -> float:
+    """Keep variance in range even when the unscaled squares exceed binary64."""
+    lo, hi = min(values), max(values)
+    if lo == hi:
+        return 0.0
+    # Subtract a nearby endpoint before scaling to preserve small differences.
+    # Across zero the full range can overflow, so scale from zero instead.
+    origin = 0.0 if lo < 0 < hi else lo
+    scale = max(-lo, hi) if lo < 0 < hi else hi - lo
+    scaled = [(v - origin) / scale for v in values]
+    mean = math.fsum(scaled) / len(scaled)
+    variance = math.fsum((x - mean) ** 2 for x in scaled) / len(scaled)
+    # A population in [-1, 1] has variance <= 1, even at the float limit.
+    return scale * math.sqrt(min(variance, 1.0))
 
 
 def _round_hu(value: float, ndigits: int) -> float:
@@ -342,7 +354,7 @@ def curate_frames(
     saturated_action_dims: list[int] = []
     for d in range(base_action_dim):
         vals = finite_action_by_dim[d]
-        if len(vals) >= 2 and statistics.pstdev(vals) < 1e-8:
+        if len(vals) >= 2 and _population_stddev(vals) < 1e-8:
             zero_variance_action_dims.append(d)
         elif d not in gripper_set and d not in detected_grippers and d not in velocity_dims and len(vals) >= 10:
             lo = min(vals)
@@ -370,7 +382,7 @@ def curate_frames(
                 for r in state_rows
                 if r["state"] is not None and r["valid_s"] is not None and r["valid_s"][d]
             ]
-            if len(s_vals) >= 2 and statistics.pstdev(s_vals) < 1e-8:
+            if len(s_vals) >= 2 and _population_stddev(s_vals) < 1e-8:
                 zero_variance_state_dims.append(d)
 
     # A coordinate held at the same position on both sides can simply be a
@@ -477,7 +489,9 @@ def curate_frames(
                 prev_acc = None
             else:
                 vel = [(cur_a[d] - prev_a[d]) / dt for d in active_cont]
-                v_mag = math.sqrt(sum(v * v for v in vel))
+                v_mag = math.hypot(*vel)
+                if not math.isfinite(v_mag):
+                    raise ValueError("Action velocity exceeds the numeric range.")
                 if v_mag > peak_vel:
                     peak_vel = v_mag
                     peak_position = i
@@ -487,7 +501,9 @@ def curate_frames(
                 if prev_vel is not None and len(prev_vel) == len(vel):
                     acc = [(vel[k] - prev_vel[k]) / dt for k in range(len(vel))]
                     if prev_acc is not None and len(prev_acc) == len(acc):
-                        j_mag = math.sqrt(sum(((acc[k] - prev_acc[k]) / dt) ** 2 for k in range(len(acc))))
+                        j_mag = math.hypot(*((a - b) / dt for a, b in zip(acc, prev_acc)))
+                        if not math.isfinite(j_mag):
+                            raise ValueError("Action jerk exceeds the numeric range.")
                         jerk_mags.append(j_mag)
                     prev_acc = acc
                 prev_vel = vel
@@ -503,7 +519,10 @@ def curate_frames(
                 max_ds_all = max(abs(cur_r["state"][d] - prev_r["state"][d]) for d in range(pair_dim))
                 if max_da_all < vel_threshold and max_ds_all < vel_threshold:
                     for d in range(pair_dim):
-                        joint_diffs[d].append(cur_a[d] - cur_r["state"][d])
+                        offset = cur_a[d] - cur_r["state"][d]
+                        if not math.isfinite(offset):
+                            raise ValueError("Calibration offset exceeds the numeric range.")
+                        joint_diffs[d].append(offset)
 
         hold = holds.evidence(source_counts[ep_id])
         response_summary, response, peak_response = scan_responses(
@@ -549,7 +568,9 @@ def curate_frames(
                 for k in range(pose_len)
             ]
             for ep in episodes_raw:
-                dist = math.sqrt(sum((ep["final_action"][k] - mean_final[k]) ** 2 for k in range(pose_len)))
+                dist = math.dist(ep["final_action"][:pose_len], mean_final)
+                if not math.isfinite(dist):
+                    raise ValueError("Final pose distance exceeds the numeric range.")
                 ep["final_pose_dist"] = _round_hu(dist, 4)
         else:
             for ep in episodes_raw:
@@ -588,9 +609,9 @@ def curate_frames(
             worst_verdict = "ok"
             for d in range(pair_dim):
                 diffs_d = joint_diffs[d]
-                raw_mean = sum(diffs_d) / len(diffs_d)
+                raw_mean = statistics.mean(diffs_d)
                 mean_off = _round_hu(raw_mean, 4)
-                std_off = _round_hu(statistics.pstdev(diffs_d), 4)
+                std_off = _round_hu(_population_stddev(diffs_d), 4)
                 abs_off = abs(mean_off)
                 if abs_off >= 0.15:
                     j_verdict = "significant_offset"

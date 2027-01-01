@@ -9,11 +9,14 @@ ABI version 3 guarantees:
 
 from __future__ import annotations
 
-from array import array
 import ctypes
-from ctypes import POINTER, Structure, byref, c_double, c_int32, c_int64, c_size_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
+from ctypes import (
+    POINTER, Structure, byref, c_double, c_int32, c_int64, c_size_t, c_uint8, c_uint16,
+    c_uint32, c_uint64, c_void_p,
+)
 import json
 import math
+import operator
 import os
 from pathlib import Path
 import sys
@@ -33,6 +36,9 @@ WF_OK = 0
 WF_ERR_INVALID_ARG = 1
 WF_ERR_INVALID_INPUT = 2
 WF_ERR_INTERNAL_PANIC = 3
+_MAX_JSON_BYTES = 128 * 1024 * 1024
+_MAX_SUMMARY_BYTES = 16 * 1024 * 1024
+_SIZE_MAX = c_size_t(-1).value
 
 
 class NativeInvalidInputError(ValueError):
@@ -82,13 +88,13 @@ def _load_native_lib() -> ctypes.CDLL | None:
         _LOADED_ABI_VERSION = None
         _LOADED_FEATURES = 0
         return None
-    saw_candidate = False
     last_reason = "library_not_found"
     for cand in _candidate_lib_paths():
-        if not cand.is_file():
-            continue
-        saw_candidate = True
         try:
+            # A bare filename passed to dlopen can search unrelated directories.
+            cand = cand.absolute()
+            if not cand.is_file():
+                continue
             lib = ctypes.CDLL(str(cand))
             lib.wf_abi_version.argtypes = []
             lib.wf_abi_version.restype = c_uint32
@@ -113,7 +119,7 @@ def _load_native_lib() -> ctypes.CDLL | None:
                 POINTER(_KinematicsStats),
             ]
             lib.wf_audit_kinematics_f64.restype = c_int32
-            lib.wf_sha256_bytes.argtypes = [c_void_p, c_size_t, c_void_p]
+            lib.wf_sha256_bytes.argtypes = [c_void_p, c_size_t, POINTER(c_uint8)]
             lib.wf_sha256_bytes.restype = c_int32
             lib.wf_crc32_bytes.argtypes = [c_void_p, c_size_t, POINTER(c_uint32)]
             lib.wf_crc32_bytes.restype = c_int32
@@ -127,7 +133,7 @@ def _load_native_lib() -> ctypes.CDLL | None:
                 c_void_p, c_size_t,                            # has_frame_idx, len
                 c_void_p, c_size_t,                            # timestamps, len
                 c_void_p, c_size_t,                            # has_ts, len
-                c_void_p, c_size_t,                            # cont_idx, n_cont
+                POINTER(c_uint32), c_size_t,                   # cont_idx, n_cont
                 c_double, c_double,                            # action_unit_scale, lerobot_ts_scale
                 POINTER(c_void_p), POINTER(c_size_t),
             ]
@@ -142,8 +148,8 @@ def _load_native_lib() -> ctypes.CDLL | None:
             lib.wf_decode_cdr_joint_state_json.restype = c_int32
             lib.wf_walk_mcap_chunk_ros2_json.argtypes = [
                 c_void_p, c_size_t,
-                c_void_p, c_size_t,
-                c_void_p, c_size_t,
+                POINTER(c_uint16), c_size_t,
+                POINTER(c_uint8), c_size_t,
                 c_int64,
                 POINTER(c_void_p), POINTER(c_size_t),
             ]
@@ -160,10 +166,10 @@ def _load_native_lib() -> ctypes.CDLL | None:
             _LOADED_ABI_VERSION = abi
             _LOADED_FEATURES = features
             return lib
-        except (OSError, AttributeError) as exc:
+        except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError) as exc:
             last_reason = f"load_error:{type(exc).__name__}:{exc}"
             continue
-    _LOAD_REASON = last_reason if saw_candidate else "library_not_found"
+    _LOAD_REASON = last_reason
     _LOADED_PATH = None
     _LOADED_ABI_VERSION = None
     _LOADED_FEATURES = 0
@@ -192,65 +198,125 @@ def native_status() -> dict[str, Any]:
     }
 
 
-def _check_json_rc(rc: int, out_ptr: c_void_p, out_len: c_size_t, context: str) -> dict[str, Any]:
+def _check_rc(rc: int, context: str) -> None:
     if rc == WF_OK:
-        if not out_ptr.value or out_len.value == 0:
-            raise NativeInternalError(f"{context}: native library returned empty buffer")
-        try:
-            payload = ctypes.string_at(out_ptr.value, out_len.value)
-            parsed = json.loads(payload.decode("utf-8"))
-        finally:
-            _LIB.wf_free_buffer(out_ptr, out_len.value)  # type: ignore[union-attr]
-        if not isinstance(parsed, dict):
-            raise NativeInternalError(f"{context}: native JSON output was not an object")
-        return parsed
-    if out_ptr.value and out_len.value:
-        _LIB.wf_free_buffer(out_ptr, out_len.value)  # type: ignore[union-attr]
+        return
     if rc == WF_ERR_INVALID_ARG:
         raise NativeInvalidInputError(f"{context}: invalid native argument (rc=1)")
     if rc == WF_ERR_INVALID_INPUT:
-        raise NativeInvalidInputError(f"{context}: malformed or rejected MCAP input (rc=2)")
+        kind = "MCAP input" if "mcap" in context else "input"
+        raise NativeInvalidInputError(f"{context}: malformed or rejected {kind} (rc=2)")
     if rc == WF_ERR_INTERNAL_PANIC:
         raise NativeInternalError(f"{context}: native core panicked (rc=3)")
     raise NativeInternalError(f"{context}: unexpected native return code {rc}")
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"unexpected JSON constant {value}")
+
+
+def _call_json(
+    lib: ctypes.CDLL, context: str, *args: Any, restore_nf: bool = False
+) -> dict[str, Any]:
+    """Use the allocating library for cleanup, even if the optional backend changes."""
+    out_ptr = c_void_p()
+    out_len = c_size_t()
+    function = getattr(lib, f"wf_{context}")
+    try:
+        rc = int(function(*args, byref(out_ptr), byref(out_len)))
+        _check_rc(rc, context)
+        if not out_ptr.value or not out_len.value:
+            raise NativeInternalError(f"{context}: native library returned empty buffer")
+        limit = _MAX_SUMMARY_BYTES if context.startswith("mcap_summary_") else _MAX_JSON_BYTES
+        if out_len.value > limit or out_ptr.value > _SIZE_MAX - out_len.value:
+            raise NativeInternalError(f"{context}: invalid native buffer range")
+        payload = ctypes.string_at(out_ptr.value, out_len.value)
+    finally:
+        if out_ptr.value:
+            lib.wf_free_buffer(out_ptr, out_len.value)
+
+    # Release Rust's allocation before parsing, when Python objects also occupy memory.
+    try:
+        parsed = json.loads(
+            payload.decode("utf-8"),
+            parse_constant=_reject_constant,
+            object_hook=_restore_tag if restore_nf else None,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise NativeInternalError(f"{context}: invalid native JSON") from exc
+    if not isinstance(parsed, dict):
+        raise NativeInternalError(f"{context}: native JSON output was not an object")
+    return parsed
+
+
+def _integer(value: int, name: str, low: int = 0, high: int = _SIZE_MAX) -> int:
+    # ctypes silently truncates Python integers to the destination C width.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise NativeInvalidInputError(f"{name} must be an integer")
+    value = operator.index(value)
+    if not low <= value <= high:
+        raise NativeInvalidInputError(f"{name} must be in [{low}, {high}]")
+    return value
+
+
+def _number(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise NativeInvalidInputError(f"{name} must be a number")
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise NativeInvalidInputError(f"{name} must be a number") from exc
+
+
+def _view(data: bytes | bytearray | memoryview) -> memoryview:
+    try:
+        return memoryview(data)
+    except (TypeError, ValueError, BufferError) as exc:
+        raise NativeInvalidInputError("expected a readable byte buffer") from exc
+
+
+def _as_c_bytes(data: bytes | bytearray | memoryview) -> bytes:
+    # Keep exact bytes zero-copy. Snapshot mutable, strided and subclass buffers
+    # before ctypes releases the GIL. A subclass can also override __len__.
+    return data if type(data) is bytes else _view(data).tobytes()
+
+
 def count_nonfinite_weights(dtype: int, blob: bytes | bytearray | memoryview) -> int | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    mv = memoryview(blob)
-    if mv.nbytes == 0:
+    if not isinstance(dtype, int) or isinstance(dtype, bool):
+        raise NativeInvalidInputError("dtype must be an integer")
+    dtype = operator.index(dtype)
+    if not -(1 << 31) <= dtype < (1 << 31):
+        # Unknown ONNX dtypes count as zero, including those wider than int32.
         return 0
-    if mv.c_contiguous and isinstance(blob, bytes):
-        buf: Any = blob
-        blen = len(blob)
-    else:
-        raw_bytes = mv.tobytes()
-        buf = raw_bytes
-        blen = len(raw_bytes)
-    res = int(_LIB.wf_count_nonfinite_weights(int(dtype), buf, blen))
+    raw = _as_c_bytes(blob)
+    if not raw:
+        return 0
+    res = int(lib.wf_count_nonfinite_weights(dtype, raw, len(raw)))
     if res < 0:
         raise NativeInternalError(f"wf_count_nonfinite_weights failed (rc={res})")
     return res
 
 
 def mcap_summary_json(raw_bytes: bytes) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(_LIB.wf_mcap_summary_json(raw_bytes, len(raw_bytes), byref(out_ptr), byref(out_len)))
-    return _check_json_rc(rc, out_ptr, out_len, "mcap_summary_json")
+    raw = _as_c_bytes(raw_bytes)
+    return _call_json(lib, "mcap_summary_json", raw, len(raw))
 
 
 def mcap_summary_file(path: str | Path) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    encoded = os.fspath(path).encode("utf-8")
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(_LIB.wf_mcap_summary_file(encoded, len(encoded), byref(out_ptr), byref(out_len)))
-    return _check_json_rc(rc, out_ptr, out_len, "mcap_summary_file")
+    try:
+        encoded = str.encode(os.fspath(path), "utf-8")
+    except (TypeError, UnicodeError) as exc:
+        raise NativeInvalidInputError("expected a UTF-8 file path") from exc
+    return _call_json(lib, "mcap_summary_file", encoded, len(encoded))
 
 
 def audit_kinematics_f64(
@@ -260,24 +326,21 @@ def audit_kinematics_f64(
     stale_eps: float = 1e-6,
 ) -> dict[str, Any] | None:
     # Validate inputs strictly BEFORE checking _LIB availability so contract is uniform.
-    if isinstance(n_frames, bool) or not isinstance(n_frames, int) or n_frames < 0:
-        raise NativeInvalidInputError("n_frames must be a non-negative integer")
-    if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
-        raise NativeInvalidInputError("dim must be a non-negative integer")
-    if isinstance(stale_eps, bool):
-        raise NativeInvalidInputError("stale_eps must be a non-negative number")
-    eps = float(stale_eps)
+    n_frames = _integer(n_frames, "n_frames")
+    dim = _integer(dim, "dim")
+    eps = _number(stale_eps, "stale_eps")
     if math.isnan(eps) or eps < 0.0:
         raise NativeInvalidInputError("stale_eps must be non-negative and not NaN")
 
-    mv = memoryview(flat_f64_bytes)
+    mv = _view(flat_f64_bytes)
     expected_bytes = n_frames * dim * 8
     if mv.nbytes != expected_bytes:
         raise NativeInvalidInputError(
             f"flat_f64_bytes length {mv.nbytes} does not match n_frames*dim*8 ({expected_bytes})"
         )
 
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
     if n_frames == 0 or dim == 0:
         return {
@@ -289,10 +352,10 @@ def audit_kinematics_f64(
             "overflow_pairs": 0,
         }
 
-    raw = flat_f64_bytes if (isinstance(flat_f64_bytes, bytes) and mv.c_contiguous) else mv.tobytes()
+    raw = flat_f64_bytes if type(flat_f64_bytes) is bytes else mv.tobytes()
     out = _KinematicsStats()
     rc = int(
-        _LIB.wf_audit_kinematics_f64(
+        lib.wf_audit_kinematics_f64(
             raw,
             len(raw),
             n_frames,
@@ -301,12 +364,7 @@ def audit_kinematics_f64(
             byref(out),
         )
     )
-    if rc == WF_ERR_INVALID_ARG:
-        raise NativeInvalidInputError("audit_kinematics_f64: invalid native argument (rc=1)")
-    if rc == WF_ERR_INTERNAL_PANIC:
-        raise NativeInternalError("audit_kinematics_f64: native core panicked (rc=3)")
-    if rc != WF_OK:
-        raise NativeInternalError(f"audit_kinematics_f64: unexpected return code {rc}")
+    _check_rc(rc, "audit_kinematics_f64")
     return {
         "nonfinite_count": int(out.nonfinite_count),
         "max_step_l2": float(out.max_step_l2),
@@ -317,56 +375,55 @@ def audit_kinematics_f64(
     }
 
 
+def _restore_tag(obj: dict[str, Any]) -> Any:
+    if len(obj) == 1 and "__nf" in obj:
+        tag = obj["__nf"]
+        if tag == "nan":
+            return math.nan
+        if tag == "inf":
+            return math.inf
+        if tag == "-inf":
+            return -math.inf
+    return obj
+
+
 def _restore_nf(obj: Any) -> Any:
     if isinstance(obj, dict):
-        if len(obj) == 1 and "__nf" in obj:
-            tag = obj["__nf"]
-            if tag == "nan":
-                return math.nan
-            if tag == "inf":
-                return math.inf
-            if tag == "-inf":
-                return -math.inf
-        return {k: _restore_nf(v) for k, v in obj.items()}
+        return _restore_tag({k: _restore_nf(v) for k, v in obj.items()})
     if isinstance(obj, list):
         return [_restore_nf(v) for v in obj]
     return obj
 
 
-def _as_c_bytes(data: bytes | bytearray | memoryview) -> tuple[bytes, int]:
-    mv = memoryview(data)
-    if mv.nbytes == 0:
-        return b"", 0
-    if isinstance(data, bytes) and mv.c_contiguous:
-        return data, len(data)
-    raw = mv.tobytes()
-    return raw, len(raw)
-
-
 def sha256_bytes(data: bytes | bytearray | memoryview) -> bytes | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    raw, blen = _as_c_bytes(data)
+    raw = _as_c_bytes(data)
     out = (c_uint8 * 32)()
-    rc = int(_LIB.wf_sha256_bytes(raw if blen else None, blen, out))
-    if rc == WF_OK:
-        return bytes(out)
-    if rc == WF_ERR_INVALID_ARG:
-        raise NativeInvalidInputError("sha256_bytes: invalid native argument (rc=1)")
-    raise NativeInternalError(f"sha256_bytes: native failure (rc={rc})")
+    _check_rc(int(lib.wf_sha256_bytes(raw or None, len(raw), out)), "sha256_bytes")
+    return bytes(out)
 
 
 def crc32_bytes(data: bytes | bytearray | memoryview) -> int | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    raw, blen = _as_c_bytes(data)
-    out = c_uint32(0)
-    rc = int(_LIB.wf_crc32_bytes(raw if blen else None, blen, byref(out)))
-    if rc == WF_OK:
-        return int(out.value)
-    if rc == WF_ERR_INVALID_ARG:
-        raise NativeInvalidInputError("crc32_bytes: invalid native argument (rc=1)")
-    raise NativeInternalError(f"crc32_bytes: native failure (rc={rc})")
+    raw = _as_c_bytes(data)
+    out = c_uint32()
+    _check_rc(int(lib.wf_crc32_bytes(raw or None, len(raw), byref(out))), "crc32_bytes")
+    return int(out.value)
+
+
+def _buffer(data: bytes, expected: int, name: str) -> bytes:
+    if type(data) is bytes:
+        if len(data) != expected:
+            raise NativeInvalidInputError(f"{name} length mismatch")
+        return data
+    mv = _view(data)
+    if mv.nbytes != expected:
+        raise NativeInvalidInputError(f"{name} length mismatch")
+    return mv.tobytes()
 
 
 def lerobot_kinematics_json(
@@ -387,84 +444,66 @@ def lerobot_kinematics_json(
     action_unit_scale: float,
     lerobot_ts_scale: float,
 ) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
+    n_frames = _integer(n_frames, "n_frames")
+    dim = _integer(dim, "dim")
+    state_dim = _integer(state_dim, "state_dim")
+    action_unit_scale = _number(action_unit_scale, "action_unit_scale")
+    lerobot_ts_scale = _number(lerobot_ts_scale, "lerobot_ts_scale")
     if not math.isfinite(action_unit_scale) or action_unit_scale <= 0.0:
         raise NativeInvalidInputError("action_unit_scale must be finite and > 0")
     if not math.isfinite(lerobot_ts_scale) or lerobot_ts_scale <= 0.0:
         raise NativeInvalidInputError("lerobot_ts_scale must be finite and > 0")
-    # B02: Validate EVERY buffer byte length in Python before crossing the C ABI boundary.
-    if n_frames < 0 or dim < 0 or state_dim < 0:
-        raise NativeInvalidInputError("n_frames, dim, and state_dim must be non-negative")
-    if len(actions_bytes) != n_frames * dim * 8:
-        raise NativeInvalidInputError("actions_bytes length mismatch")
-    if len(states_bytes) != n_frames * state_dim * 8:
-        raise NativeInvalidInputError("states_bytes length mismatch")
-    if len(has_state) != n_frames or len(has_frame_idx) != n_frames or len(has_ts) != n_frames:
-        raise NativeInvalidInputError("per-frame flag buffer length mismatch")
-    if (
-        len(orig_idx_bytes) != n_frames * 8
-        or len(episodes_bytes) != n_frames * 8
-        or len(frame_idx_bytes) != n_frames * 8
-        or len(timestamps_bytes) != n_frames * 8
-    ):
-        raise NativeInvalidInputError("per-frame 64-bit buffer length mismatch")
-    cont_arr = array("I", cont_idx)
-    cont_bytes = cont_arr.tobytes()
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(
-        _LIB.wf_lerobot_kinematics_json(
-            actions_bytes if actions_bytes else None,
-            len(actions_bytes),
-            n_frames,
-            dim,
-            states_bytes if states_bytes else None,
-            len(states_bytes),
-            state_dim,
-            has_state if has_state else None,
-            len(has_state),
-            orig_idx_bytes if orig_idx_bytes else None,
-            n_frames,
-            episodes_bytes if episodes_bytes else None,
-            n_frames,
-            frame_idx_bytes if frame_idx_bytes else None,
-            n_frames,
-            has_frame_idx if has_frame_idx else None,
-            len(has_frame_idx),
-            timestamps_bytes if timestamps_bytes else None,
-            n_frames,
-            has_ts if has_ts else None,
-            len(has_ts),
-            cont_bytes if cont_bytes else None,
-            len(cont_idx),
-            float(action_unit_scale),
-            float(lerobot_ts_scale),
-            byref(out_ptr),
-            byref(out_len),
-        )
+
+    actions = _buffer(actions_bytes, n_frames * dim * 8, "actions_bytes")
+    states = _buffer(states_bytes, n_frames * state_dim * 8, "states_bytes")
+    hs = _buffer(has_state, n_frames, "has_state")
+    orig = _buffer(orig_idx_bytes, n_frames * 8, "orig_idx_bytes")
+    episodes = _buffer(episodes_bytes, n_frames * 8, "episodes_bytes")
+    frames = _buffer(frame_idx_bytes, n_frames * 8, "frame_idx_bytes")
+    hfi = _buffer(has_frame_idx, n_frames, "has_frame_idx")
+    timestamps = _buffer(timestamps_bytes, n_frames * 8, "timestamps_bytes")
+    hts = _buffer(has_ts, n_frames, "has_ts")
+    if not isinstance(cont_idx, (list, tuple)) or len(cont_idx) > dim:
+        raise NativeInvalidInputError("invalid cont_idx length")
+    indices = tuple(_integer(c, "cont_idx", 0, min(dim - 1, 0xFFFFFFFF)) for c in cont_idx)
+    if len(indices) > dim or (dim and not indices):
+        raise NativeInvalidInputError("invalid cont_idx length")
+    # Use the length of the same immutable snapshot as the pointer.
+    cont = (c_uint32 * len(indices))(*indices) if indices else None
+    return _call_json(
+        lib, "lerobot_kinematics_json",
+        actions or None, len(actions), n_frames, dim,
+        states or None, len(states), state_dim,
+        hs or None, n_frames,
+        orig or None, n_frames,
+        episodes or None, n_frames,
+        frames or None, n_frames,
+        hfi or None, n_frames,
+        timestamps or None, n_frames,
+        hts or None, n_frames,
+        cont, len(indices),
+        action_unit_scale, lerobot_ts_scale,
+        restore_nf=True,
     )
-    return _restore_nf(_check_json_rc(rc, out_ptr, out_len, "lerobot_kinematics_json"))
 
 
 def decode_cdr_joint_trajectory_json(msg_bytes: bytes) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    raw, blen = _as_c_bytes(msg_bytes)
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(_LIB.wf_decode_cdr_joint_trajectory_json(raw if blen else None, blen, byref(out_ptr), byref(out_len)))
-    return _check_json_rc(rc, out_ptr, out_len, "decode_cdr_joint_trajectory_json")
+    raw = _as_c_bytes(msg_bytes)
+    return _call_json(lib, "decode_cdr_joint_trajectory_json", raw or None, len(raw))
 
 
 def decode_cdr_joint_state_json(msg_bytes: bytes) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    raw, blen = _as_c_bytes(msg_bytes)
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(_LIB.wf_decode_cdr_joint_state_json(raw if blen else None, blen, byref(out_ptr), byref(out_len)))
-    return _restore_nf(_check_json_rc(rc, out_ptr, out_len, "decode_cdr_joint_state_json"))
+    raw = _as_c_bytes(msg_bytes)
+    return _call_json(lib, "decode_cdr_joint_state_json", raw or None, len(raw), restore_nf=True)
 
 
 def walk_mcap_chunk_ros2_json(
@@ -473,29 +512,23 @@ def walk_mcap_chunk_ros2_json(
     *,
     max_messages: int = 0,
 ) -> dict[str, Any] | None:
-    if _LIB is None:
+    lib = _LIB
+    if lib is None:
         return None
-    raw, blen = _as_c_bytes(chunk_bytes)
-    n_ch = len(channel_schema_kinds)
-    if n_ch:
-        cids_arr = (c_uint16 * n_ch)(*channel_schema_kinds.keys())
-        kinds_arr = (c_uint8 * n_ch)(*channel_schema_kinds.values())
-    else:
-        cids_arr = None
-        kinds_arr = None
-    out_ptr = c_void_p()
-    out_len = c_size_t(0)
-    rc = int(
-        _LIB.wf_walk_mcap_chunk_ros2_json(
-            raw if blen else None,
-            blen,
-            cids_arr,
-            n_ch,
-            kinds_arr,
-            n_ch,
-            int(max_messages),
-            byref(out_ptr),
-            byref(out_len),
-        )
+    max_messages = _integer(max_messages, "max_messages", -(1 << 63), (1 << 63) - 1)
+    if not isinstance(channel_schema_kinds, dict) or len(channel_schema_kinds) > 65536:
+        raise NativeInvalidInputError("invalid channel map")
+    channels = tuple(channel_schema_kinds.items())
+    n_ch = len(channels)
+    if n_ch > 65536:
+        raise NativeInvalidInputError("too many channel IDs")
+    cids = (c_uint16 * n_ch)()
+    kinds = (c_uint8 * n_ch)()
+    for i, (cid, kind) in enumerate(channels):
+        cids[i] = _integer(cid, "channel ID", 0, 65535)
+        kinds[i] = _integer(kind, "schema kind", 0, 255)
+    raw = _as_c_bytes(chunk_bytes)
+    return _call_json(
+        lib, "walk_mcap_chunk_ros2_json",
+        raw or None, len(raw), cids, n_ch, kinds, n_ch, max_messages,
     )
-    return _check_json_rc(rc, out_ptr, out_len, "walk_mcap_chunk_ros2_json")

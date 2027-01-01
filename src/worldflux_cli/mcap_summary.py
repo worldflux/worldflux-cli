@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from array import array
+from bisect import bisect_left
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,45 @@ from typing import Any
 from ._native import NativeInvalidInputError, mcap_summary_file as _native_summary_file  # noqa: F401
 from .mcap_parser import MAX_RAW_INPUT_BYTES, read_bounded_input_bytes  # noqa: F401
 
+_MAX_SUMMARY_RECORDS = 1_000_000
+_MAX_DATA_RECORDS = 1_000_000
+_MAX_SUMMARY_BYTES = 128 * 1024 * 1024
+
+
+def _validate_summary_offsets(buf: bytes, start: int, group_end: int) -> None:
+    """Check groups against already validated records, including overlapping ranges."""
+    import struct
+
+    # The Summary byte limit allows relative uint32 offsets. Keep no Python
+    # object per record, and allocate these two arrays only for files with offsets.
+    positions = array("I")
+    runs = array("I")
+    pos = 0
+    previous = None
+    while pos < len(buf):
+        positions.append(pos)
+        if buf[pos] != previous:
+            runs.append(pos)
+            previous = buf[pos]
+        pos += 9 + struct.unpack_from("<Q", buf, pos + 1)[0]
+    positions.append(pos)
+    runs.append(pos)
+    for i in range(len(positions) - 1):
+        pos = positions[i]
+        if buf[pos] != 0x0E:
+            continue
+        op, first, length = struct.unpack_from("<BQQ", buf, pos + 9)
+        if first < start or first + length > group_end:
+            raise ValueError("SummaryOffset points outside MCAP v0 Summary section.")
+        first -= start
+        end = first + length
+        if (positions[bisect_left(positions, first)] != first
+                or positions[bisect_left(positions, end)] != end):
+            raise ValueError("SummaryOffset does not align to Summary record boundaries.")
+        if length and (buf[first] != op or runs[bisect_left(runs, first + 1)] < end):
+            raise ValueError("SummaryOffset group spans mismatched record opcodes.")
+
+
 def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
     """Pure-Python strictly validated, seek-first, output-bounded MCAP v0 summary (ABI v2)."""
     import struct as _st
@@ -19,12 +60,10 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
 
     magic = b"\x89MCAP0\r\n"
     max_header_bytes = 16 * 1024 * 1024
-    max_summary_bytes = 128 * 1024 * 1024
     max_metadata_bytes = 16 * 1024 * 1024
     max_summary_json_bytes = 16 * 1024 * 1024
     summary_json_core_cap = max_summary_json_bytes - 64
     max_index_checks = 65_536
-    max_data_records = 1_000_000
 
     if file_size < 75:
         raise ValueError("MCAP file too short (<75 bytes for magic + header + data end + footer + magic).")
@@ -35,20 +74,22 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
             raise ValueError("Truncated MCAP input while reading.")
         return chunk
 
-    def _pstr_utf8(buf: bytes, off: int) -> tuple[str, int]:
+    def _pstr_utf8(buf: bytes | memoryview, off: int) -> tuple[str, int]:
         if off + 4 > len(buf):
             raise ValueError("Truncated MCAP length-prefixed string.")
         (n,) = _st.unpack_from("<I", buf, off)
         end = off + 4 + n
         if end > len(buf):
             raise ValueError("Truncated MCAP string payload.")
+        if n > max_metadata_bytes:
+            raise ValueError("MCAP metadata exceeds maximum cumulative retained size.")
         try:
-            text = buf[off + 4 : end].decode("utf-8", errors="strict")
+            text = str(buf[off + 4 : end], "utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ValueError("Invalid UTF-8 in MCAP string field.") from exc
         return text, end
 
-    def _skip_pbytes(buf: bytes, off: int) -> int:
+    def _skip_pbytes(buf: bytes | memoryview, off: int) -> int:
         if off + 4 > len(buf):
             raise ValueError("Truncated MCAP length-prefixed bytes.")
         (n,) = _st.unpack_from("<I", buf, off)
@@ -73,6 +114,7 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
     hp = _read_exact(hlen)
     profile, n1 = _pstr_utf8(hp, 0)
     library, _n2 = _pstr_utf8(hp, n1)
+    del hp
     # MCAP v0 spec allows forward-compatible trailing bytes at the end of known record types.
 
     fh.seek(footer_pos)
@@ -126,7 +168,7 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
     observed_start_ns: int | None = None
     observed_end_ns: int | None = None
 
-    def _parse_schema(pl: bytes) -> None:
+    def _parse_schema(pl: bytes | memoryview) -> None:
         nonlocal metadata_bytes
         if len(pl) < 2:
             raise ValueError("Truncated Schema id.")
@@ -134,12 +176,13 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
         sname, s1 = _pstr_utf8(pl, 2)
         senc, s2 = _pstr_utf8(pl, s1)
         _skip_pbytes(pl, s2)
-        metadata_bytes += len(sname.encode("utf-8")) + len(senc.encode("utf-8")) + 32
+        # Count UTF-8 wire bytes, excluding the id and two length prefixes.
+        metadata_bytes += s2 - 10 + 32
         if metadata_bytes > max_metadata_bytes:
             raise ValueError("MCAP metadata exceeds maximum cumulative retained size.")
         schemas[sid] = {"name": sname, "encoding": senc}
 
-    def _parse_channel(pl: bytes) -> None:
+    def _parse_channel(pl: bytes | memoryview) -> None:
         nonlocal metadata_bytes
         if len(pl) < 4:
             raise ValueError("Truncated Channel header.")
@@ -153,23 +196,20 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
         meta_end = meta_start + meta_len
         if meta_end > len(pl):
             raise ValueError("Truncated Channel metadata payload.")
-        added = len(topic.encode("utf-8")) + len(cenc.encode("utf-8")) + 32
-        mp = meta_start
-        meta_view = pl[:meta_end]
-        while mp < meta_end:
-            mk, m1 = _pstr_utf8(meta_view, mp)
-            mv, m2 = _pstr_utf8(meta_view, m1)
-            added += len(mk.encode("utf-8")) + len(mv.encode("utf-8")) + 8
-            mp = m2
-        metadata_bytes += added
+        metadata_bytes += c2 - 12 + meta_len + 32
         if metadata_bytes > max_metadata_bytes:
             raise ValueError("MCAP metadata exceeds maximum cumulative retained size.")
+        mp = meta_start
+        meta_view = memoryview(pl)[:meta_end]
+        while mp < meta_end:
+            _, m1 = _pstr_utf8(meta_view, mp)
+            _, mp = _pstr_utf8(meta_view, m1)
         channels[cid] = {"topic": topic, "schema_id": sid, "encoding": cenc}
 
     if summary_start > 0:
         has_summary = True
         summary_len = footer_pos - summary_start
-        if summary_len > max_summary_bytes:
+        if summary_len > _MAX_SUMMARY_BYTES:
             raise ValueError("MCAP v0 Summary section exceeds maximum allowed size.")
         fh.seek(summary_start)
         sbuf = _read_exact(summary_len)
@@ -183,24 +223,27 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
         summary_group_end = summary_offset_start if summary_offset_start > 0 else footer_pos
         metadata_index_checks: list[tuple[int, int]] = []
         chunk_index_checks: list[tuple[int, int]] = []
-        record_boundaries: set[int] = set()
-        record_ops: list[tuple[int, int]] = []
-        summary_offset_checks: list[tuple[int, int, int]] = []
+        offset_aligned = summary_offset_start in (0, footer_pos)
+        has_offsets = False
+        summary_records = 0
         smv = memoryview(sbuf)
         pos = 0
         while pos < summary_len:
             abs_pos = summary_start + pos
-            record_boundaries.add(abs_pos)
+            summary_records += 1
+            if summary_records > _MAX_SUMMARY_RECORDS:
+                raise ValueError("MCAP v0 Summary section exceeds maximum record limit.")
+            if abs_pos == summary_offset_start:
+                offset_aligned = True
             if pos + 9 > summary_len:
                 raise ValueError("Truncated record header in MCAP v0 Summary section.")
             op = sbuf[pos]
-            record_ops.append((abs_pos, op))
             (rlen,) = _st.unpack_from("<Q", sbuf, pos + 1)
             pos += 9
             rend = pos + rlen
             if rend > summary_len:
                 raise ValueError("Truncated record payload in MCAP v0 Summary section.")
-            pl = smv[pos:rend].tobytes() if op in (0x03, 0x04, 0x08, 0x0B, 0x0D, 0x0E) else b""
+            pl = smv[pos:rend]
             if op == 0x03:
                 _parse_schema(pl)
             elif op == 0x04:
@@ -265,43 +308,27 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
                     raise ValueError("Truncated SummaryOffset record in MCAP v0 Summary.")
                 if summary_offset_start > 0 and abs_pos < summary_offset_start:
                     raise ValueError("SummaryOffset record appears before summary_offset_start.")
-                g_op, g_start, g_len = _st.unpack_from("<BQQ", pl, 0)
-                if g_start < summary_start or g_start + g_len > summary_group_end:
-                    raise ValueError("SummaryOffset points outside MCAP v0 Summary section.")
-                summary_offset_checks.append((g_op, g_start, g_len))
+                has_offsets = True
             elif op == 0x02:
                 raise ValueError("Unexpected Footer record inside MCAP v0 Summary section.")
             pos = rend
-        record_boundaries.add(footer_pos)
-
-        import bisect as _bisect
-
-        # N01: Precompute contiguous same-opcode run ends in O(N) reverse pass so SummaryOffset checks are O(log N).
-        m = len(record_ops)
-        group_end = [m] * m
-        for i in range(m - 2, -1, -1):
-            group_end[i] = group_end[i + 1] if record_ops[i][1] == record_ops[i + 1][1] else i + 1
-
-        if summary_offset_start > 0 and summary_offset_start not in record_boundaries:
+        if not offset_aligned:
             raise ValueError("MCAP v0 Footer summary_offset_start does not align to a record boundary.")
-        record_positions = [rp for rp, _ in record_ops]
-        for g_op, g_start, g_len in summary_offset_checks:
-            g_end = g_start + g_len
-            if g_start not in record_boundaries or g_end not in record_boundaries:
-                raise ValueError("SummaryOffset does not align to Summary record boundaries.")
-            if g_len > 0:
-                start_idx = _bisect.bisect_left(record_positions, g_start)
-                end_idx = _bisect.bisect_left(record_positions, g_end)
-                if start_idx >= m or record_ops[start_idx][1] != g_op or end_idx > group_end[start_idx]:
-                    raise ValueError("SummaryOffset group spans mismatched record opcodes.")
+        if has_offsets:
+            _validate_summary_offsets(sbuf, summary_start, summary_group_end)
+        if summary_records:
+            del pl
+        del smv, sbuf
 
-        # B01: Seek-walk top-level Data section record headers (9B each, zero payload reads).
-        data_records: dict[int, tuple[int, int]] = {}
+        # Retain only requested index entries. Pop every matching reference
+        # while walking top-level headers, never indexing the entire data section.
+        chunk_index_checks.sort(reverse=True)
+        metadata_index_checks.sort(reverse=True)
         data_rec_count = 0
         dpos = header_end
         while dpos < data_section_end:
             data_rec_count += 1
-            if data_rec_count > max_data_records:
+            if data_rec_count > _MAX_DATA_RECORDS:
                 raise ValueError("MCAP v0 data section exceeds maximum top-level record limit.")
             if dpos + 9 > data_section_end:
                 raise ValueError("Truncated record header in MCAP v0 data section.")
@@ -317,23 +344,25 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
             if dop == 0x02:
                 raise ValueError("Unexpected Footer record inside MCAP v0 data section.")
             if dop in (0x06, 0x0C):
-                data_records[dpos] = (dop, 9 + drlen)
+                checks = chunk_index_checks if dop == 0x06 else metadata_index_checks
+                while checks and checks[-1] == (dpos, 9 + drlen):
+                    checks.pop()
             dpos = drend
 
-        for chunk_off, chunk_len in chunk_index_checks:
-            entry = data_records.get(chunk_off)
-            if entry is None or entry[0] != 0x06 or entry[1] != chunk_len or chunk_len < 49:
-                raise ValueError("ChunkIndex does not point to a real top-level Chunk (0x06) record.")
-
-        for m_off, m_len in metadata_index_checks:
-            entry = data_records.get(m_off)
-            if entry is None or entry[0] != 0x0C or entry[1] != m_len:
-                raise ValueError("MetadataIndex does not point to a real top-level Metadata (0x0C) record.")
+        if chunk_index_checks:
+            raise ValueError("ChunkIndex does not point to a real top-level Chunk (0x06) record.")
+        if metadata_index_checks:
+            raise ValueError("MetadataIndex does not point to a real top-level Metadata (0x0C) record.")
     else:
         data_end_pos = footer_pos - 13
         fh.seek(header_end)
         pos = header_end
+        data_rec_count = 0
+        metadata_read = 0
         while pos < data_end_pos:
+            data_rec_count += 1
+            if data_rec_count > _MAX_DATA_RECORDS:
+                raise ValueError("MCAP v0 data section exceeds maximum top-level record limit.")
             if pos + 9 > data_end_pos:
                 raise ValueError("Truncated record header in MCAP v0 data section.")
             rec_hdr = _read_exact(9)
@@ -343,14 +372,17 @@ def _python_mcap_summary_stream(fh: Any, file_size: int) -> dict[str, Any]:
             rend = payload_pos + rlen
             if rend > data_end_pos:
                 raise ValueError("Truncated record payload in MCAP v0 data section.")
-            if op == 0x03:
+            if op in (0x03, 0x04):
+                # Schema bodies are not retained, but reading them still costs I/O.
                 if rlen > max_metadata_bytes:
-                    raise ValueError("MCAP v0 Schema record exceeds limit.")
-                _parse_schema(_read_exact(rlen))
-            elif op == 0x04:
-                if rlen > max_metadata_bytes:
-                    raise ValueError("MCAP v0 Channel record exceeds limit.")
-                _parse_channel(_read_exact(rlen))
+                    raise ValueError("MCAP v0 Schema or Channel record exceeds limit.")
+                metadata_read += rlen
+                if metadata_read > _MAX_SUMMARY_BYTES:
+                    raise ValueError("MCAP v0 data metadata exceeds maximum scan size.")
+                if op == 0x03:
+                    _parse_schema(_read_exact(rlen))
+                else:
+                    _parse_channel(_read_exact(rlen))
             elif op == 0x05:
                 if rlen < 22:
                     raise ValueError("Truncated Message record in MCAP v0 data section.")
@@ -481,13 +513,18 @@ def _python_mcap_summary_file(path: Path) -> dict[str, Any]:
         raise ValueError(f"Refusing to read symlink MCAP file: {path}")
     if not _stat.S_ISREG(st.st_mode):
         raise ValueError(f"MCAP path is not a regular file: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
-        with os.fdopen(fd, "rb") as fh:
-            return _python_mcap_summary_stream(fh, os.fstat(fh.fileno()).st_size)
-    except Exception:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
         raise
+    with fh:
+        opened = os.fstat(fh.fileno())
+        if not _stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened):
+            raise ValueError("MCAP input changed while opening the file.")
+        return _python_mcap_summary_stream(fh, opened.st_size)
 
 
 def _python_mcap_summary_json(data: bytes) -> dict[str, Any]:

@@ -10,8 +10,9 @@ use std::env;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 use worldflux_core::abi_v3::{
-    decode_cdr_joint_state_json, decode_cdr_joint_trajectory_json, lerobot_kinematics_json,
-    sha256_bytes, walk_mcap_chunk_ros2_json, SCHEMA_JOINT_STATE, SCHEMA_JOINT_TRAJECTORY,
+    decode_cdr_joint_state, decode_cdr_joint_state_json, decode_cdr_joint_trajectory_json,
+    lerobot_kinematics_json, sha256_bytes, walk_mcap_chunk_ros2_json, write_joint_state_json,
+    SCHEMA_JOINT_STATE, SCHEMA_JOINT_TRAJECTORY,
     SCHEMA_ODOMETRY, SCHEMA_TWIST, SCHEMA_TWIST_STAMPED,
 };
 use worldflux_core::{audit_kinematics_f64_bytes, count_nonfinite_weights, mcap_summary_json};
@@ -188,6 +189,24 @@ fn seed_joint_state_cdr() -> Vec<u8> {
     cdr
 }
 
+fn seed_motion_cdr(kind: u8) -> Vec<u8> {
+    let mut cdr = vec![0, 1, 0, 0];
+    if kind != SCHEMA_TWIST {
+        cdr.extend([0; 8]); // stamp
+        cdr.extend([1, 0, 0, 0, 0, 0, 0, 0]); // frame ID and padding
+    }
+    let words = if kind == SCHEMA_ODOMETRY {
+        cdr.extend([1, 0, 0, 0, 0, 0, 0, 0]); // child frame ID
+        7 + 36 + 6 + 36
+    } else {
+        6
+    };
+    for value in [0.0, -0.0, f64::MAX, f64::NAN, f64::from_bits(1)].into_iter().cycle().take(words) {
+        cdr.extend(value.to_le_bytes());
+    }
+    cdr
+}
+
 fn main() {
     let mut seed: u64 = 20261228;
     let mut iters: usize = 200_000;
@@ -206,6 +225,9 @@ fn main() {
     let mcap_seed = seed_valid_mcap();
     let jt_seed = seed_joint_traj_cdr();
     let js_seed = seed_joint_state_cdr();
+    let twist = seed_motion_cdr(SCHEMA_TWIST);
+    let stamped = seed_motion_cdr(SCHEMA_TWIST_STAMPED);
+    let odometry = seed_motion_cdr(SCHEMA_ODOMETRY);
     let mut buf = Vec::with_capacity(4096);
 
     let mut mcap_ok: u64 = 0;
@@ -259,7 +281,16 @@ fn main() {
                             inv_fails += 1;
                         }
                     }
-                    if let Ok(j) = decode_cdr_joint_state_json(&buf) {
+                    let direct = decode_cdr_joint_state_json(&buf);
+                    let owned = decode_cdr_joint_state(&buf).map(|js| {
+                        let mut json = String::new();
+                        write_joint_state_json(&mut json, &js);
+                        json
+                    });
+                    if direct != owned {
+                        inv_fails += 1;
+                    }
+                    if let Ok(j) = direct {
                         js_ok += 1;
                         if !j.starts_with('{') || !j.ends_with('}') {
                             inv_fails += 1;
@@ -270,16 +301,23 @@ fn main() {
                     let mut chunk = Vec::new();
                     chunk.push(0x05);
                     let mut msg = Vec::new();
-                    let cid = ((rng.next_u64() % 6) as u16) + 1;
+                    let (cid, seed) = match rng.gen_range(6) {
+                        0 => (1u16, &js_seed),
+                        1 => (2, &jt_seed),
+                        2 => (3, &twist),
+                        3 => (4, &stamped),
+                        4 => (u16::MAX, &odometry),
+                        _ => (0, &js_seed), // unknown channel
+                    };
                     msg.extend_from_slice(&cid.to_le_bytes());
                     msg.extend_from_slice(&1u32.to_le_bytes());
                     msg.extend_from_slice(&1000u64.to_le_bytes());
                     msg.extend_from_slice(&1000u64.to_le_bytes());
-                    rng.mutate(if cid % 2 == 0 { &jt_seed } else { &js_seed }, &mut buf);
+                    rng.mutate(seed, &mut buf);
                     msg.extend_from_slice(&buf);
                     chunk.extend_from_slice(&(msg.len() as u64).to_le_bytes());
                     chunk.extend_from_slice(&msg);
-                    let cids = [1u16, 2, 3, 4, 5];
+                    let cids = [1u16, 2, 3, 4, u16::MAX];
                     let kinds = [
                         SCHEMA_JOINT_STATE,
                         SCHEMA_JOINT_TRAJECTORY,
@@ -289,9 +327,16 @@ fn main() {
                     ];
                     if let Ok(j) = walk_mcap_chunk_ros2_json(&chunk, &cids, &kinds, 64) {
                         chunk_ok += 1;
-                        if !j.starts_with("{\"records\":[") || !j.ends_with("]}") {
+                        let fallback = j.contains("\"fb\":true");
+                        if !j.starts_with("{\"records\":[") || !j.ends_with("]}")
+                            || (cid == 0 && !fallback)
+                            || (fallback && j != format!("{{\"records\":[{{\"fb\":true,\"op\":5,\"at\":0,\"len\":{}}}]}}", msg.len()))
+                        {
                             inv_fails += 1;
                         }
+                    } else {
+                        // The MCAP envelope is always valid, only CDR is mutated.
+                        inv_fails += 1;
                     }
                 }
                 _ => {
